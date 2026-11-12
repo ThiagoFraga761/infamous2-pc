@@ -147,6 +147,10 @@ extern "C" int coop_call_addr(struct ppu_context* c, uint32_t addr)
     case 0x002D07CCu: func_002D07CC(c); break;   /* render driver (mgr 0xA26C80) */
     case 0x00440808u: func_00440808(c); break;   /* CView::vf21: the view's per-frame snapshot (view) */
     case 0x0043E370u: func_0043E370(c); break;   /* CView::SetFov(view, f1), through ppu_native's wrap */
+    /* the power menu per player (docs/coop/SPLIT_MENU.md) */
+    case 0x001768B8u: func_001768B8(c); break;   /* CHeroGunSkill::vf8 (gun) */
+    case 0x001BADB8u: func_001BADB8(c); break;   /* open menu (record, joyid) */
+    case 0x001B873Cu: func_001B873C(c); break;   /* find the CMenu of a record (record) -> r3 */
     default: return 0;
     }
     COOP_DRAIN(c);

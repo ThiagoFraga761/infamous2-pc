@@ -110,7 +110,7 @@ static const ppu_native_desc s_funcs[] = {
 
 /* ---- registry ----------------------------------------------------------- */
 
-#define PPU_NATIVE_MAX 32
+#define PPU_NATIVE_MAX 64   /* coop.c alone registers 27 with the menu2 hooks, the bleed observers 6 more */
 static ppu_native_desc s_tab[PPU_NATIVE_MAX];
 static int s_n;
 static int s_mode = -1;
@@ -749,7 +749,9 @@ static int compare_run(int i, ppu_context* ctx)
 template <int I> static int compare_thunk(ppu_context* ctx) { return compare_run(I, ctx); }
 template <int... I> struct thunks { static constexpr int (*tab[])(ppu_context*) = {compare_thunk<I>...}; };
 static constexpr auto& s_thunks = thunks<0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-                                          21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31>::tab;
+                                          21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39,
+                                          40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58,
+                                          59, 60, 61, 62, 63>::tab;
 static_assert(sizeof s_thunks / sizeof s_thunks[0] == PPU_NATIVE_MAX, "one compare thunk per slot");
 
 /* ---- the hook's lookup -------------------------------------------------- */
