@@ -66,6 +66,7 @@ PROBES = [
     0x00237AB0,
     0x0014E914,     # CHero::CHero  (co-op observer, port/coop.c)
     0x001E0900,     # CNpc::CNpc    (co-op observer, port/coop.c)
+    0x000DF64C,     # a frame-level function of the main loop (co-op puppet tick, port/coop.c)
 ]
 
 # func_00314BC8's inner loop, ~85% of the function and ~5% of the main thread

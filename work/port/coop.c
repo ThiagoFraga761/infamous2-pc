@@ -34,11 +34,15 @@ static void dump_vecs(const char* tag, uint32_t base, uint32_t from, uint32_t to
 extern int ppu_native_register(uint32_t addr, int (*fn)(ppu_context*));
 
 static volatile uint32_t g_hero;
+static volatile uint32_t g_hero_ms;   /* when the hero was built */
+static volatile int g_game_tid;      /* the thread that built the hero: the game loop */
 #define NPC_MAX 512
 static volatile uint32_t g_npc[NPC_MAX];
 static volatile int g_nnpc;
 
-static int on_hero_ctor(ppu_context* c) { g_hero = (uint32_t)c->gpr[3]; fprintf(stderr, "[coop] CHero ctor this=0x%08X\n", g_hero); return 0; }
+#include <sys/syscall.h>
+static uint32_t ms_now_c(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint32_t)(t.tv_sec * 1000u + t.tv_nsec / 1000000u); }
+static int on_hero_ctor(ppu_context* c) { g_game_tid = (int)syscall(SYS_gettid); g_hero = (uint32_t)c->gpr[3]; g_hero_ms = ms_now_c(); fprintf(stderr, "[coop] CHero ctor this=0x%08X\n", g_hero); return 0; }
 static int on_npc_ctor(ppu_context* c)
 {
     uint32_t t = (uint32_t)c->gpr[3];
@@ -57,6 +61,7 @@ static int g_puppet_on;
 static volatile uint32_t g_puppet;
 static __thread int t_in_puppet;
 static uint64_t g_last_ns;
+static uint64_t g_puppet_gap_ns = 100000000ull;   /* PS3RECOMP_COOP_GAP_MS */
 
 static uint64_t now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
 static float rdpos(uint32_t o, int i) { return rdf(o + 0x90 + 4 * i); }
@@ -129,15 +134,18 @@ static uint32_t pick_puppet(uint32_t hero)
     return best;
 }
 
-static int on_get_pos(ppu_context* c)
+static int puppet_tick(ppu_context* c)
 {
     if (!g_puppet_on || t_in_puppet) return 0;
-    uint32_t hero = g_hero, obj = (uint32_t)c->gpr[3];
-    if (!hero || obj != hero) return 0;
+    uint32_t hero = g_hero;
+    if (!hero || (int)syscall(SYS_gettid) != g_game_tid) return 0;   /* one thread only: set_pos races the world update otherwise */
+    /* the hero is built while the save still loads; set_pos on an NPC the world has not
+     * taken yet hangs the game. Wait until the world has been running a while. */
+    if (ms_now_c() - g_hero_ms < 30000u) return 0;
     static int first = 1;
     if (first) { first = 0; fprintf(stderr, "[coop] get_pos(hero) hook live\n"); }
     uint64_t t = now_ns();
-    if (t - g_last_ns < 16000000ull) return 0;
+    if (t - g_last_ns < g_puppet_gap_ns) return 0;
     g_last_ns = t;
     if (!g_puppet) {
         g_puppet = pick_puppet(hero);
@@ -145,20 +153,28 @@ static int on_get_pos(ppu_context* c)
         return 0;
     }
     if (rd32(g_puppet) < 0x800000 || rd32(g_puppet) > 0x940000) { g_puppet = 0; return 0; }
-    ppu_context tmp = *c;
-    tmp.gpr[3] = g_puppet;
+    /* The thread's own context, saved and put back: a copy is a second "thread" to the
+     * atomics layer (reservations, SPU coherence marks) and left the main loop spinning. */
+    ppu_context saved = *c;
+    ppu_context* tp = c;
+    tp->gpr[3] = g_puppet;
     float p[4];
     if (g_recv_on) {
         if (ms_now() - g_rx_ms > 2000) return 0;      /* the other side went quiet */
         p[0] = g_rx[0]; p[1] = g_rx[1]; p[2] = g_rx[2]; p[3] = 1.0f;
+        /* Two characters in the same spot are two colliders inside each other: the
+         * solver hung the game. Keep the puppet at least 2 m from the local hero. */
+        float dx = p[0] - rdpos(hero, 0), dy = p[1] - rdpos(hero, 1);
+        if (dx * dx + dy * dy < 200.0f * 200.0f) { p[0] = rdpos(hero, 0) + 200.0f; p[1] = rdpos(hero, 1); }
     } else {
         p[0] = rdpos(hero, 0) + 400.0f; p[1] = rdpos(hero, 1); p[2] = rdpos(hero, 2); p[3] = 1.0f;
     }
-    uint8_t* v = (uint8_t*)&tmp.vr[2];
+    uint8_t* v = (uint8_t*)&tp->vr[2];
     for (int i = 0; i < 4; i++) { uint32_t u; memcpy(&u, &p[i], 4); v[4*i] = u >> 24; v[4*i+1] = u >> 16; v[4*i+2] = u >> 8; v[4*i+3] = u; }
     t_in_puppet = 1;
-    coop_call_set_pos(&tmp);
+    coop_call_set_pos(tp);
     t_in_puppet = 0;
+    *c = saved;
     return 0;
 }
 
@@ -183,7 +199,7 @@ __attribute__((constructor)) static void coop_register(void)
     fprintf(stderr, "[coop] observers registered\n");
     ppu_native_register(0x0014E914u, on_hero_ctor);
     ppu_native_register(0x001E0900u, on_npc_ctor);
-    { const char* p = getenv("PS3RECOMP_COOP_PUPPET"); if (p && p[0] == '1') { g_puppet_on = 1; ppu_native_register(0x0046B568u, on_get_pos); } }
+    { const char* p = getenv("PS3RECOMP_COOP_PUPPET"); if (p && p[0] == '1') { g_puppet_on = 1; { const char* g = getenv("PS3RECOMP_COOP_GAP_MS"); if (g && atoi(g) > 0) g_puppet_gap_ns = (uint64_t)atoi(g) * 1000000ull; } ppu_native_register(0x000DF64Cu, puppet_tick); } }
 }
 
 void coop_start(void)

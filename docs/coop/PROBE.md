@@ -22,3 +22,20 @@ Parado ficou fixo (-48229.54, 9247.45, 0.137). Andando em linha reta variou de
 forma contínua (x de -48883 a -54538 em 8 s, ~800 por segundo; a unidade parece
 ser o centímetro). Durante combate os valores saltam: o herói dá dash, pulo e
 recuo, não é erro de leitura.
+
+## Fantoche e rede (medido, 12/11/2026)
+
+`PS3RECOMP_COOP_PUPPET=1` move um NPC (o `CNpc` mais próximo, vtable 0x8E0908)
+chamando o `CXo::set_pos` (0x46C884) do próprio jogo, uma vez a cada 100 ms
+(`PS3RECOMP_COOP_GAP_MS`), a partir do início de `func_000DF64C`, na thread que
+criou o herói, 30 s depois da criação (o save ainda carrega antes disso).
+`PS3RECOMP_COOP_SEND=ip:porta` e `PS3RECOMP_COOP_RECV=porta` ligam a posição
+do herói de uma instância à outra por UDP (Tailscale).
+
+Três jeitos de chamar `set_pos` que travaram a thread principal (laço de
+`lwarx/stwcx` que nunca termina): de dentro do `get_pos`, em outra thread, e
+com uma cópia do `ppu_context`. O que funcionou: o contexto real da thread,
+guardado antes e restaurado depois, num ponto limpo do laço principal.
+
+PC e ROG viram um ao outro andando, como um civil deslizando em pose.
+Falta: animação, aparência do Cole, direção, e tudo que não é posição.
