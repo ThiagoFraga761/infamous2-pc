@@ -42,6 +42,7 @@ Inalteradas; as principais:
 |---|---|
 | `PS3RECOMP_COOP_MODE=stream` | dois jogadores numa máquina (clone + pad 1); liga PROBE, PUPPET, CLONE, SKILLS |
 | `PS3RECOMP_COOP_MODE=net` | rede (NET_V2): `PS3RECOMP_COOP_SEND=<ip:porta>`, `PS3RECOMP_COOP_RECV=<porta>`; `PS3RECOMP_COOP_NET_PAD=0` volta ao pad-sombra |
+| `PS3RECOMP_COOP_HOST=<porta>` / `--join ip[:porta]` (`PS3RECOMP_COOP_JOIN`) | online no mundo do host: hospedar (com `MODE=stream` e `REMOTE=host`) / abrir como convidado; ou pelo ícone de Wi-Fi ([REMOTE_SESSION.md](REMOTE_SESSION.md)) |
 | `PS3RECOMP_COOP_VIEW2=1` + `PS3RECOMP_COOP_SPLIT=1` | tela dividida ([SPLIT_SCREEN.md](SPLIT_SCREEN.md)); `_SPLIT_SS`, `_SPLIT_MAXASPECT`, `_SPLIT_LAG`, `_SPLIT_PROBE` |
 | `PS3RECOMP_COOP_MENU2` | menu de poderes por jogador (padrão: ligado com o split); `_MENU2_LOADOUT`, `_MENU2_HIDE`, `_MENU2_SLOTS` |
 | `PS3RECOMP_COOP_LEASH`, `_INIT`, `_SITE`, `_PINSAVE`, `_MIRROR`, `_STICK_FLIP`, `_YAW_DEG`, `_GAP_MS`, `_BLEED`, `_HERO_DUMP` | ajustes e diagnóstico do clone (ver os docs desta pasta) |

@@ -332,6 +332,31 @@ int main()
         remove(p7.c_str());
     }
 
+    /* [coop]: defaults, round trip (IPv6 address and a name included), bad values fall back */
+    {
+        const std::string p8 = std::string(dir) + "/coop.ini";
+        port_settings a; port_settings_defaults(&a);
+        CHECK(a.coop_port == 47100 && a.coop_quality == 1 && a.coop_split == 0 && a.coop_icon == 1);
+        CHECK(a.coop_overlay_video == 0 && a.coop_peer[0] == 0);
+        CHECK(port_settings_save(&a, p8.c_str()) == 0);              /* the empty address too */
+        port_settings b;
+        CHECK(port_settings_load(&b, p8.c_str()) == 1 && !memcmp(&a, &b, sizeof a));
+        a.coop_port = 50000; a.coop_quality = 2; a.coop_split = 1; a.coop_icon = 0; a.coop_overlay_video = 1;
+        snprintf(a.coop_peer, sizeof a.coop_peer, "[fd7a:115c:a1e0::1]:47100");
+        CHECK(port_settings_save(&a, p8.c_str()) == 0);
+        CHECK(port_settings_load(&b, p8.c_str()) == 1 && !memcmp(&a, &b, sizeof a));
+        snprintf(a.coop_peer, sizeof a.coop_peer, "amigo.tail1234.ts.net");
+        CHECK(port_settings_save(&a, p8.c_str()) == 0);
+        CHECK(port_settings_load(&b, p8.c_str()) == 1 && !strcmp(b.coop_peer, "amigo.tail1234.ts.net"));
+        FILE* g = fopen(p8.c_str(), "w");
+        fputs("[coop]\nport = 80\nquality = 7\nsplit = 2\nicon = x\npeer = a b c\noverlay_in_video = 1\n", g);
+        fclose(g);
+        CHECK(port_settings_load(&b, p8.c_str()) == 1);
+        CHECK(b.coop_port == 47100 && b.coop_quality == 1 && b.coop_split == 0 && b.coop_icon == 1);
+        CHECK(b.coop_peer[0] == 0 && b.coop_overlay_video == 1);
+        remove(p8.c_str());
+    }
+
     remove(path.c_str());
     printf(fails ? "settings_test: %d FAILED\n" : "settings_test: ok\n", fails);
     return fails != 0;

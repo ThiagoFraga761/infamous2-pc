@@ -797,8 +797,23 @@ int main(int argc, char** argv)
 #ifndef _WIN32
     log_pump_start();
 #endif
+#ifdef INFAMOUS_COOP
+    /* JOIN mode (online co-op in the host's world, docs/coop/REMOTE_SESSION.md): a thin client,
+     * no ELF, no game. --join ip[:port], --join=..., or PS3RECOMP_COOP_JOIN (the panel's
+     * "Conectar" starts the process again with it). */
+    { const char* join = getenv("PS3RECOMP_COOP_JOIN");
+      for (int i = 1; i < argc; i++) {
+          if (!strcmp(argv[i], "--join")) join = i + 1 < argc ? argv[i + 1] : "";
+          else if (!strncmp(argv[i], "--join=", 7)) join = argv[i] + 7;
+      }
+      if (join) return port_coop_join_main(argc, argv, join); }
+#endif
     if (argc < 2) {
+#ifdef INFAMOUS_COOP
+        printf("usage: %s <PPU ELF>   |   %s --join <host ip[:port]>\n", argv[0], argv[0]);
+#else
         printf("usage: %s <PPU ELF>\n", argv[0]);
+#endif
         return 2;
     }
 
@@ -1001,6 +1016,7 @@ int main(int argc, char** argv)
 #ifdef INFAMOUS_COOP
     port_split_wait_shape();   /* co-op split screen: the halves' shape from the real window */
     coop_start();
+    port_coop_boot();          /* online co-op: the friend's pad on port 1; PS3RECOMP_COOP_HOST hosts */
 #else
     if (const char* m = getenv("PS3RECOMP_COOP_MODE"))
         if (*m) fprintf(stderr, "[coop] PS3RECOMP_COOP_MODE=%s, but this build has no co-op mod "

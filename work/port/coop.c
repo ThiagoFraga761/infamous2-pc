@@ -3,6 +3,7 @@
  * and the float vectors around the transform, so a move in the game shows
  * which offsets are the position. Nothing is written to the guest. */
 #include "coop_compat.h"   /* first: winsock2.h before anything pulls in windows.h */
+#include "coop_remote.h"   /* cv_host_alternate: online co-op streams P2's view (docs/coop/REMOTE_VIDEO.md) */
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1116,9 +1117,22 @@ static void menu2_tick(void)
     }
 }
 
+/* docs/coop/REMOTE_VIDEO.md: PS3RECOMP_COOP_REMOTE=host. While a friend receives P2's view
+ * (cv_host_alternate) and the local split is off, the frames alternate the same way; the backend
+ * sends the odd ones to the encoder and keeps them off this window (rsx_capture.h HIDDEN). */
+static int g_remote_on, g_remote_alt, g_alt_broken;
 static int on_render_driver(ppu_context* c)
 {
-    if (!g_split_on || t_in_rdrv || coop_tid() != g_game_tid || (uint32_t)c->gpr[3] != RMGR) return 0;
+    if (t_in_rdrv || coop_tid() != g_game_tid || (uint32_t)c->gpr[3] != RMGR) return 0;
+    const int remote = g_remote_on && !g_split_on && !g_alt_broken && cv_host_alternate();
+    if (remote != g_remote_alt) {
+        g_remote_alt = remote;
+        if (!remote && !g_split_on) g_rsx_split_view = -1;   /* the whole window again, nothing hidden */
+        g_split_k = 0;
+        fprintf(stderr, "[coop] remote: %s\n", remote ? "stream up: odd frames render through v2 for the friend"
+                                                       : "stream down: P1's view every frame");
+    }
+    if (!g_split_on && !remote) return 0;
     const uint32_t v1 = rd32(DEF_VIEW), v2 = g_v2;
     const char* why = split_check(v1, v2);
     if (why != g_split_why) {
@@ -1148,12 +1162,12 @@ static int on_render_driver(ppu_context* c)
     }
     if (!ran) {     /* nothing ran: the lifted body runs after this returns 0, with the lists as they were */
         fprintf(stderr, "[coop] split: 0x002D07CC is not in coop_call_addr: split off\n");
-        g_split_on = 0; g_rsx_split_view = -1;
+        g_split_on = 0; g_alt_broken = 1; g_rsx_split_view = -1;
         return 0;
     }
     if (!clean) {   /* the frame changed the list or the default view under us: ours are back, and split stops */
         fprintf(stderr, "[coop] split: the render driver changed the list during a v2 frame: split off\n");
-        g_split_on = 0; g_rsx_split_view = -1;
+        g_split_on = 0; g_alt_broken = 1; g_rsx_split_view = -1;
         return 1;
     }
     if (!why) {
@@ -1445,6 +1459,11 @@ __attribute__((constructor)) static void coop_register(void)
     { const char* si = getenv("PS3RECOMP_COOP_SITE"); if (si && si[0] == '0') g_site_mode = 0; }
     { const char* in = getenv("PS3RECOMP_COOP_INIT"); if (in && in[0] == '0') g_script_init = 0; }
     { const char* v2 = getenv("PS3RECOMP_COOP_VIEW2"); g_view2_on = v2 && v2[0] == '1'; if (g_view2_on) fprintf(stderr, "[coop] view2: E1 on (second CView + camera on pad 1, out of the render list)\n"); }
+    { const char* rm = getenv("PS3RECOMP_COOP_REMOTE");
+      if (rm && !strcmp(rm, "host")) {
+          g_remote_on = 1;
+          if (!g_view2_on) { g_view2_on = 1; fprintf(stderr, "[coop] view2: E1 on for the online co-op stream (PS3RECOMP_COOP_REMOTE=host)\n"); }
+      } }
     { const char* sp = getenv("PS3RECOMP_COOP_SPLIT");
       if (sp && sp[0] == '1') {
           if (!g_view2_on) fprintf(stderr, "[coop] split: needs PS3RECOMP_COOP_VIEW2=1: off\n");
@@ -1461,6 +1480,11 @@ __attribute__((constructor)) static void coop_register(void)
               fprintf(stderr, "[coop] split: M2 on (A-alt, top P1 / bottom P2, flip tag lag %d, leash %.0f cm); waits for view2\n", g_split_lag, g_leash);
           }
       } }
+    if (g_remote_on && !g_split_on) {
+        if (!getenv("PS3RECOMP_COOP_LEASH")) g_leash = 8000.0f;   /* P2 has its own camera */
+        ppu_native_register(0x002D07CCu, on_render_driver);
+        fprintf(stderr, "[coop] remote: P2's view alternates with P1's while a friend receives the stream (leash %.0f cm)\n", g_leash);
+    }
     /* docs/coop/SPLIT_MENU.md: the power menu per player; on by default with the split screen */
     { const char* m2 = getenv("PS3RECOMP_COOP_MENU2");
       g_m2_on = m2 ? m2[0] == '1' : g_split_on;

@@ -46,6 +46,14 @@ typedef struct port_settings {
     int kbm_invert_y;       /* PS3RECOMP_KBM_INVERT_Y */
     int kbm_deadzone;       /* the stick's starting deflection, percent 0..60: PS3RECOMP_KBM_DEADZONE */
     char kbm_map[512];      /* "Key=ACTION ..." over the default layout: PS3RECOMP_KBM_MAP */
+    /* [coop]: online co-op in the host's world (coop_session.c, the Wi-Fi icon's panel).
+     * Kept with or without the co-op mod in the build, so the file round-trips. */
+    int coop_port;          /* UDP port hosted on / joined at by default, 1024..65535 (47100) */
+    char coop_peer[128];    /* the friend's address last joined ("ip[:port]", "[v6]:port", a name) */
+    int coop_quality;       /* video preset: 0 light (540p30), 1 balanced (720p60), 2 high (1080p60) */
+    int coop_split;         /* host: split screen on the host's own window */
+    int coop_icon;          /* the Wi-Fi icon always, not only during a session */
+    int coop_overlay_video; /* host: the icon and panel also in the friend's picture */
 } port_settings;
 
 /* The defaults: today's play.sh -- 720p, a window, mailbox, black bars,

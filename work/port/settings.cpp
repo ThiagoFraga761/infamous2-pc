@@ -62,6 +62,11 @@ void port_settings_defaults(port_settings* s)
     s->kbm_sens = 100;
     s->kbm_invert_y = 0;
     s->kbm_deadzone = 20;
+    s->coop_port = 47100;
+    s->coop_quality = 1;
+    s->coop_split = 0;
+    s->coop_icon = 1;
+    s->coop_overlay_video = 0;
 }
 
 static std::string trim(const std::string& t)
@@ -179,6 +184,18 @@ int port_settings_load(port_settings* s, const char* path)
             else if (k == "invert_y") set_int(&s->kbm_invert_y, v, 0, 1);
             else if (k == "deadzone") set_hundredths(&s->kbm_deadzone, v, 0, 60);
             else if (k == "map") snprintf(s->kbm_map, sizeof s->kbm_map, "%s", v.c_str());
+        } else if (section == "coop") {
+            if (k == "port") set_int(&s->coop_port, v, 1024, 65535);
+            else if (k == "peer") {
+                /* an address, never anything that could end the line or the field */
+                bool ok = v.size() < sizeof s->coop_peer;
+                for (char ch : v) if ((unsigned char)ch < 0x21 || ch == ';' || ch == '#') ok = false;
+                if (ok) snprintf(s->coop_peer, sizeof s->coop_peer, "%s", v.c_str());
+            }
+            else if (k == "quality") set_int(&s->coop_quality, v, 0, 2);
+            else if (k == "split") set_int(&s->coop_split, v, 0, 1);
+            else if (k == "icon") set_int(&s->coop_icon, v, 0, 1);
+            else if (k == "overlay_in_video") set_int(&s->coop_overlay_video, v, 0, 1);
         }
     }
     fclose(f);
@@ -262,13 +279,21 @@ int port_settings_save(const port_settings* in, const char* path)
             "sensitivity = %.2f ; mouse, 0.10..5.00\n"
             "invert_y = %d\n"
             "deadzone = %.2f    ; where the stick starts on the smallest motion, 0..0.60\n"
-            "map = %s ; Key=BUTTON over the default layout, e.g. F=SQUARE Q=NONE\n",
+            "map = %s ; Key=BUTTON over the default layout, e.g. F=SQUARE Q=NONE\n"
+            "\n[coop]\n"
+            "port = %d          ; UDP port to host on / join at (the video uses this + 1)\n"
+            "peer = %s ; the friend's address last joined\n"
+            "quality = %d       ; friend's video: 0 = light (540p30), 1 = balanced (720p60), 2 = high (1080p60)\n"
+            "split = %d         ; host: split screen on this window too\n"
+            "icon = %d          ; the Wi-Fi icon always (0: only during a session)\n"
+            "overlay_in_video = %d ; host: the icon and panel also in the friend's picture\n",
             s->scale, s->fullscreen, s->vsync, s->stretch, s->display,
             k_aa_names[s->post_aa], k_up_names[s->upscale], k_down_names[s->downscale],
             sharpen_text(s->sharpen).c_str(), s->fov, s->ultrawide,
             s->voice, s->text, s->fps_limit, s->fps_counter, s->record_thread, s->async_effects,
             s->skip_launcher, s->fullres_particles, s->aniso, s->mods_on,
-            s->kbm, s->kbm_sens / 100.0, s->kbm_invert_y, s->kbm_deadzone / 100.0, s->kbm_map);
+            s->kbm, s->kbm_sens / 100.0, s->kbm_invert_y, s->kbm_deadzone / 100.0, s->kbm_map,
+            s->coop_port, s->coop_peer, s->coop_quality, s->coop_split, s->coop_icon, s->coop_overlay_video);
     const int ok = fclose(f) == 0;
 #ifdef _WIN32
     /* The CRT's rename() refuses an existing target. */

@@ -30,4 +30,15 @@ void port_resolve_aspect_auto(void);
  * environment is read by anyone else; a no-op without the split. */
 void port_split_wait_shape(void);
 
+#ifdef INFAMOUS_COOP
+/* Online co-op in the host's world (coop_session.c): the friend's pad onto port 1, the
+ * settings into the session, and PS3RECOMP_COOP_HOST=<port> hosting from the start. main,
+ * after coop_start. */
+void port_coop_boot(void);
+/* JOIN mode: the friend's thin client. No game: a window with the host's picture of P2, the
+ * local pad sent to the host, the Wi-Fi icon and its panel. Returns the process's exit code.
+ * addr may be empty (the panel opens to type one). */
+int  port_coop_join_main(int argc, char** argv, const char* addr);
+#endif
+
 #endif

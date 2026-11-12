@@ -254,7 +254,7 @@ option(INFAMOUS_COOP "Build the co-op / split-screen mod (port/coop*.c)" OFF)
 set(COOP_SOURCES "")
 set(COOP_HOOKED_SOURCES main.cpp ui.cpp)
 if(INFAMOUS_COOP)
-    foreach(src IN ITEMS coop.c coop_net.c coop_follow.c coop_netplay.c)
+    foreach(src IN ITEMS coop.c coop_net.c coop_follow.c coop_netplay.c coop_video.c coop_session.c)
         if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${src}")
             list(APPEND COOP_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/${src}")
         endif()
@@ -262,6 +262,59 @@ if(INFAMOUS_COOP)
     target_sources(${PROJECT_NAME} PRIVATE ${COOP_SOURCES})
     if(WIN32)
         target_link_libraries(${PROJECT_NAME} PRIVATE ws2_32)
+    endif()
+    # Online co-op video (coop_video.c, docs/coop/REMOTE_VIDEO.md): H.264 through FFmpeg's
+    # libavcodec when pkg-config finds it. Without it coop_video.c still builds (the session
+    # links against it) and logs why there is no video. The include directories and the
+    # define go on coop_video.c alone, the libraries on the link line: nothing else's
+    # compile command changes. COOP_HAVE_VIDEO tells the other coop sources it is linked.
+    set(_cv "${CMAKE_CURRENT_SOURCE_DIR}/coop_video.c")
+    if(_cv IN_LIST COOP_SOURCES)
+        set_property(SOURCE ${COOP_SOURCES} APPEND PROPERTY COMPILE_DEFINITIONS COOP_HAVE_VIDEO=1)
+        find_package(PkgConfig QUIET)
+        if(PKG_CONFIG_FOUND)
+            pkg_check_modules(COOP_FFMPEG QUIET libavcodec libavutil)
+        endif()
+        if(COOP_FFMPEG_FOUND)
+            set_property(SOURCE "${_cv}" APPEND PROPERTY COMPILE_DEFINITIONS COOP_HAVE_FFMPEG=1)
+            if(COOP_FFMPEG_INCLUDE_DIRS)
+                set_property(SOURCE "${_cv}" APPEND PROPERTY INCLUDE_DIRECTORIES ${COOP_FFMPEG_INCLUDE_DIRS})
+            endif()
+            target_link_libraries(${PROJECT_NAME} PRIVATE ${COOP_FFMPEG_LINK_LIBRARIES})
+            message(STATUS "Co-op video:     H.264 via FFmpeg libavcodec ${COOP_FFMPEG_libavcodec_VERSION}")
+        else()
+            message(STATUS "Co-op video:     no FFmpeg (pkg-config libavcodec libavutil): online co-op without video")
+        endif()
+    endif()
+    # Online co-op session (coop_session.c, docs/coop/REMOTE_SESSION.md). It compares build ids
+    # with the friend's: the commit this tree was configured at. ui.cpp's JOIN window shows
+    # coop_video's picture when it is linked.
+    set(PORT_BUILD_ID "dev")
+    find_package(Git QUIET)
+    if(GIT_FOUND)
+        execute_process(COMMAND "${GIT_EXECUTABLE}" rev-parse --short=10 HEAD
+                        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+                        OUTPUT_VARIABLE _git_head OUTPUT_STRIP_TRAILING_WHITESPACE
+                        RESULT_VARIABLE _git_rc ERROR_QUIET)
+        if(_git_rc EQUAL 0 AND _git_head)
+            set(PORT_BUILD_ID "${_git_head}")
+        endif()
+    endif()
+    message(STATUS "Co-op online:    build id ${PORT_BUILD_ID}")
+    # The JOIN window's overlay: ImGui's SDL_Renderer backend, over coop_video's SDL_Renderer.
+    # The SDL headers on this one source only: on the target they would change every lifted
+    # TU's compile command.
+    get_target_property(_rt_defs ps3recomp_runtime INTERFACE_COMPILE_DEFINITIONS)
+    set(_sdlr "${PS3RECOMP_DIR}/libs/thirdparty/imgui/backends/imgui_impl_sdlrenderer2.cpp")
+    if(EXISTS "${_sdlr}" AND _rt_defs AND "PS3RECOMP_UI" IN_LIST _rt_defs)
+        find_package(SDL2 QUIET)
+        target_sources(${PROJECT_NAME} PRIVATE "${_sdlr}")
+        if(TARGET SDL2::SDL2)
+            set_property(SOURCE "${_sdlr}" APPEND PROPERTY INCLUDE_DIRECTORIES
+                         "$<TARGET_PROPERTY:SDL2::SDL2,INTERFACE_INCLUDE_DIRECTORIES>")
+        elseif(SDL2_INCLUDE_DIRS)
+            set_property(SOURCE "${_sdlr}" APPEND PROPERTY INCLUDE_DIRECTORIES "${SDL2_INCLUDE_DIRS}")
+        endif()
     endif()
     if("${CMAKE_CURRENT_SOURCE_DIR}/ec5f_native.c" IN_LIST SPU_SOURCES)
         list(APPEND COOP_HOOKED_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/ec5f_native.c")
@@ -377,6 +430,13 @@ endif()
 if(INFAMOUS_COOP)
     set_property(SOURCE ${COOP_HOOKED_SOURCES} ${COOP_SOURCES} APPEND PROPERTY
                  COMPILE_DEFINITIONS INFAMOUS_COOP=1)
+    set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/coop_session.c" APPEND PROPERTY
+                 COMPILE_DEFINITIONS "PORT_BUILD_ID=\"${PORT_BUILD_ID}\"")
+    # ui.cpp's JOIN window shows coop_video's picture when it is linked (here, after ui.cpp's
+    # PORT_HAVE_PNG replaced its definitions).
+    if("${CMAKE_CURRENT_SOURCE_DIR}/coop_video.c" IN_LIST COOP_SOURCES)
+        set_property(SOURCE ui.cpp APPEND PROPERTY COMPILE_DEFINITIONS COOP_HAVE_VIDEO=1)
+    endif()
 endif()
 
 # The runtime is C++, and on Apple also Objective-C. Letting CMake infer the
