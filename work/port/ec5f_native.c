@@ -811,6 +811,8 @@ static void job_init(J* j, spu_context* ctx)
     j->stk = LQ(ctx->ls + j->stk_ls); j->r10 = ctx->gpr[10];
 }
 
+extern volatile int g_coop_split_probe;
+void coop_split_probe_ec5f(const uint8_t* in);
 static _Thread_local J* t_j;
 static _Thread_local int t_bypass;
 static int s_mode = -1;
@@ -889,6 +891,8 @@ static int ec5f_main(spu_context* ctx)
 
     const uint64_t t0 = s_mode == 2 ? now_ns() : 0;
     job_init(j, ctx);
+    /* co-op split screen: which view's camera this job draws with (port/coop.c) */
+    if (g_coop_split_probe && !j->fallback) coop_split_probe_ec5f(j->IN);
     run(j);
     const uint64_t t1 = s_mode == 2 ? now_ns() : 0;
     if (j->fallback) {

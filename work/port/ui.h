@@ -26,5 +26,8 @@ int port_ui_start_screen(void);
  * have to agree, so this runs in main before any thread that reads the
  * environment starts. */
 void port_resolve_aspect_auto(void);
+/* Co-op split screen: wait for the window's shape (rsx_window_shape_hook) before the
+ * environment is read by anyone else; a no-op without the split. */
+void port_split_wait_shape(void);
 
 #endif
