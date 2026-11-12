@@ -104,6 +104,12 @@ extern int32_t g_sys_process_exit_code;
 /* Host-provided symbols the runtime and the HLE libraries link against. */
 uint8_t* vm_base = nullptr;
 extern "C" void coop_start(void);
+extern "C" void coop_call_set_pos(struct ppu_context* c) { func_0046C884(c); }
+extern "C" void coop_call_set_heading(struct ppu_context* c) { func_0046EE28(c); }
+/* the hero clone: CProxySite-style spawn from an existing record, and the weak-list slot pair */
+extern "C" void coop_call_spawn(struct ppu_context* c) { func_001B2494(c); }
+extern "C" void coop_call_weak_remove(struct ppu_context* c) { func_004A38E0(c); }
+extern "C" void coop_call_weak_add(struct ppu_context* c) { func_004A3770(c); }
 extern uint32_t ppu_vm_size;                  /* ppu_loader.cpp: the OOB guard */
 
 /* Guest-callback dispatch. g_ps3_guest_caller is the hook the HLE runtime
