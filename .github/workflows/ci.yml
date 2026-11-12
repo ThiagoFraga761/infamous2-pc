@@ -9,11 +9,20 @@
 # lifter. A full game build runs only on a self-hosted runner that has the
 # lift (the `game` job, off until the repository variable SELF_HOSTED_BUILD
 # is "true").
+#
+# On every platform the port's own sources are also compiled without the
+# lift (work/port/liftless: main.cpp, the native stand-ins, the UI, the SPU
+# kernels on x86-64), with the co-op mod off and on (-DINFAMOUS_COOP), and
+# the archives and tests go up as artifacts. The `kit` job then packs the
+# builder kit per platform -- sources and launchers a player runs against
+# their own disc, never anything built from the game -- and a tag v* attaches
+# those kits to a GitHub release.
 name: CI
 
 on:
   push:
     branches: [ main ]
+    tags: [ 'v*' ]
   pull_request:
   workflow_dispatch:
 
@@ -36,7 +45,17 @@ jobs:
       - name: Tracked files pass check_clean
         run: scripts/check_clean.sh --tracked
       - name: Shell scripts parse
-        run: for f in scripts/*.sh work/*.sh work/tests/*.sh work/port/tools/*.sh; do bash -n "$f" || exit 1; done
+        run: |
+          for f in scripts/*.sh scripts/kit/*.sh scripts/kit/*.command work/*.sh work/tests/*.sh \
+                   work/port/tools/*.sh work/port/tests/*.sh; do
+            [ -e "$f" ] || continue
+            bash -n "$f" || exit 1
+          done
+      - name: Workflow and launchers are well-formed
+        run: |
+          python3 -c 'import yaml' 2>/dev/null || sudo apt-get install -y -q python3-yaml
+          python3 -c 'import sys, yaml; [yaml.safe_load(open(f)) for f in sys.argv[1:]]' .github/workflows/*.yml
+          pwsh -NoProfile -Command '$t = $null; $e = $null; [System.Management.Automation.Language.Parser]::ParseFile("scripts/kit/build-from-my-disc.ps1", [ref]$t, [ref]$e) | Out-Null; if ($e) { $e; exit 1 }'
       - name: Python tools compile
         run: python3 -m py_compile work/tools/*.py
       - name: The patch is not empty and has no binary hunks
@@ -85,10 +104,14 @@ jobs:
         run: |
           bash runtime/spu/tests/run_spu_runtime_tests.sh | tee spu.log
           ! grep -q FAIL spu.log
-      - name: Port settings
+      - name: Port sources without the lift, co-op mod off and on (+ settings and coop_net tests)
         run: |
-          g++ -std=c++17 -O1 -Iwork/port work/port/tests/settings_test.cpp work/port/settings.cpp -o settings_test
-          ./settings_test
+          for m in OFF ON; do
+            cmake -S work/port/liftless -B "liftless-$m" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+              -DPS3RECOMP_DIR="$GITHUB_WORKSPACE/ps3recomp" -DPS3RECOMP_RSX_VULKAN=ON -DINFAMOUS_COOP=$m
+            cmake --build "liftless-$m"
+            ctest --test-dir "liftless-$m" --output-on-failure
+          done
       - name: Vulkan draw scenes under the validation layer
         working-directory: ps3recomp
         env:
@@ -103,6 +126,17 @@ jobs:
             ! grep -q "VUID" run.log || { echo "::error::validation message in ${m:-default}"; fail=1; }
           done
           exit $fail
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: build-linux-x86_64
+          if-no-files-found: warn
+          retention-days: 14
+          path: |
+            ps3recomp/build/libps3recomp_runtime.a
+            ps3recomp/build/ps3recomp_host
+            liftless-*/lib*.a
+            liftless-*/coop_net_test
 
   # The toolkit's runtime library with our patch on Windows (MinGW-w64, the
   # toolkit's own Windows path) and macOS arm64. They prove it compiles and
@@ -125,11 +159,16 @@ jobs:
             mingw-w64-ucrt-x86_64-cmake
             mingw-w64-ucrt-x86_64-ninja
             mingw-w64-ucrt-x86_64-SDL2
+            mingw-w64-ucrt-x86_64-python
+            mingw-w64-ucrt-x86_64-vulkan-headers
+            mingw-w64-ucrt-x86_64-glslang
       - name: Toolkit with the patch applied
         run: |
           git clone --filter=blob:none "$UPSTREAM" ps3recomp
           git -C ps3recomp checkout --quiet "$BASE"
           git -C ps3recomp apply "$GITHUB_WORKSPACE/work/patches/ps3recomp.patch"
+          git clone --quiet --depth 1 --branch "$IMGUI_TAG" https://github.com/ocornut/imgui.git \
+            ps3recomp/libs/thirdparty/imgui
       - name: Configure
         working-directory: ps3recomp
         run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
@@ -138,6 +177,26 @@ jobs:
         run: cmake --build build
       - name: The library exists
         run: test -s ps3recomp/build/libps3recomp_runtime.a
+      # The port's Windows path: MinGW with the Vulkan backend and the UI.
+      - name: Port sources without the lift, co-op mod off and on (+ coop_net test)
+        run: |
+          ws=$(cygpath -m "$GITHUB_WORKSPACE")   # D:/a/...: a path CMake (a native program) reads
+          for m in OFF ON; do
+            cmake -S work/port/liftless -B "liftless-$m" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+              -DPS3RECOMP_DIR="$ws/ps3recomp" -DPS3RECOMP_RSX_VULKAN=ON -DINFAMOUS_COOP=$m
+            cmake --build "liftless-$m"
+            ctest --test-dir "liftless-$m" --output-on-failure
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: build-windows-x86_64-mingw
+          if-no-files-found: warn
+          retention-days: 14
+          path: |
+            ps3recomp/build/libps3recomp_runtime.a
+            liftless-*/lib*.a
+            liftless-*/coop_net_test.exe
 
   toolkit-macos:
     name: macOS arm64 (toolkit runtime library)
@@ -157,9 +216,94 @@ jobs:
       - name: Build
         working-directory: ps3recomp
         run: cmake --build build
-      - name: The library is arm64
+      - name: The library is arm64 and carries the Metal backend
         working-directory: ps3recomp
-        run: lipo -info build/libps3recomp_runtime.a | grep -q arm64
+        run: |
+          lipo -info build/libps3recomp_runtime.a | grep -q arm64
+          nm build/libps3recomp_runtime.a 2>/dev/null | grep -q " T _rsx_metal_backend_init$"
+      - name: Port sources without the lift, co-op mod off and on (+ settings and coop_net tests)
+        run: |
+          for m in OFF ON; do
+            cmake -S work/port/liftless -B "liftless-$m" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+              -DPS3RECOMP_DIR="$GITHUB_WORKSPACE/ps3recomp" -DINFAMOUS_COOP=$m
+            cmake --build "liftless-$m"
+            ctest --test-dir "liftless-$m" --output-on-failure
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: build-macos-arm64-metal
+          if-no-files-found: warn
+          retention-days: 14
+          path: |
+            ps3recomp/build/libps3recomp_runtime.a
+            ps3recomp/build/ps3recomp_host
+            liftless-*/lib*.a
+            liftless-*/coop_net_test
+
+  # The builder kit a player downloads: this repository's sources, the
+  # toolkit already patched (with Dear ImGui) and the platform's launchers
+  # (build-from-my-disc.sh / .command / .ps1+.bat). It holds nothing of the
+  # game: the player's machine lifts their own EBOOT.elf and compiles.
+  # scripts/kit/make_kit.sh puts every file through check_clean's rules.
+  kit:
+    name: Builder kit (${{ matrix.platform }})
+    needs: [ hygiene, toolkit-linux, toolkit-windows, toolkit-macos ]
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        platform: [ linux, windows, macos ]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0          # git describe names the kit
+      - name: Toolkit with the patch applied
+        run: |
+          git clone --filter=blob:none "$UPSTREAM" ps3recomp-kit
+          git -C ps3recomp-kit checkout --quiet "$BASE"
+          git -C ps3recomp-kit apply "$GITHUB_WORKSPACE/work/patches/ps3recomp.patch"
+          git clone --quiet --depth 1 --branch "$IMGUI_TAG" https://github.com/ocornut/imgui.git \
+            ps3recomp-kit/libs/thirdparty/imgui
+      - name: Pack
+        run: scripts/kit/make_kit.sh ${{ matrix.platform }} "$RUNNER_TEMP/kit" --toolkit ps3recomp-kit
+      - uses: actions/upload-artifact@v4
+        with:
+          name: infamous2-kit-${{ matrix.platform }}
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/kit/*.tar.gz
+            ${{ runner.temp }}/kit/*.zip
+
+  # A tag v* (git tag v0.3.0 && git push --tags) publishes the kits as a
+  # release. Only the kits: no runtime build, nothing from the game.
+  release:
+    name: Release the kits
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [ kit ]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: infamous2-kit-*
+          path: kits
+          merge-multiple: true
+      - name: Create or update the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          ls -la kits
+          notes="docs/RELEASE_NOTES_${TAG}.md"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" kits/* --clobber
+          elif [ -f "$notes" ]; then
+            gh release create "$TAG" kits/* --title "$TAG" --notes-file "$notes"
+          else
+            gh release create "$TAG" kits/* --title "$TAG" --generate-notes
+          fi
 
   # The whole game, on a machine of yours that has the disc's lift. Never on a
   # GitHub-hosted runner. Set the repository variable SELF_HOSTED_BUILD to

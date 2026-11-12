@@ -40,10 +40,11 @@ compilação por recompilação estática com o
 reimplementado, e a GPU (RSX) roda os shaders do próprio jogo traduzidos para
 Vulkan.
 
-> **Nenhum arquivo do jogo vem com este projeto, e não há binários para
-> baixar.** Para jogar, você precisa da sua própria cópia, tirada do seu PS3. O
-> build transforma o **seu** executável em código na **sua** máquina, e esse
-> código não pode ser distribuído.
+> **Nenhum arquivo do jogo vem com este projeto, e não há o jogo compilado
+> para baixar.** Para jogar, você precisa da sua própria cópia, tirada do seu
+> PS3. O que se baixa é o **kit de build** ([Releases](https://github.com/ThiagoFraga761/infamous2-pc/releases)):
+> ele transforma o **seu** executável em código na **sua** máquina, e esse
+> código não pode ser distribuído. Veja [Como jogar](#como-jogar).
 
 | | |
 |---|---|
@@ -186,8 +187,9 @@ repositório. O passo a passo está em
 
 ## Como compilar
 
-Não há binários para baixar: o código traduzido é o do jogo e só pode existir
-na sua máquina.
+Não há o jogo compilado para baixar: o código traduzido é o do jogo e só pode
+existir na sua máquina. O jeito mais curto é o kit de build (abaixo, em
+[Como jogar](#como-jogar)); a partir do repositório:
 
 ```sh
 scripts/setup.sh    # ps3recomp no commit base + o patch deste port, Dear ImGui, venv Python
@@ -206,6 +208,38 @@ scripts/build.sh    # compila em work/port/build-vk
   está em [docs/ESTRUTURA.md](docs/ESTRUTURA.md).
 
 ## Como jogar
+
+### Kit de build: baixar e jogar
+
+Cada [release](https://github.com/ThiagoFraga761/infamous2-pc/releases) tem um
+kit por sistema (`infamous2-kit-linux-*.tar.gz`, `-macos-*.tar.gz`,
+`-windows-*.zip`). O kit **não traz o jogo**: traz o código do port, o
+ps3recomp já com o patch e um script que faz tudo a partir do **seu** dump.
+
+1. Tenha o dump do seu disco com `PS3_GAME/USRDIR/EBOOT.elf` descriptografado
+   (RPCS3: *Utilities → Decrypt PS3 Binaries*) e o firmware do PS3 instalado no
+   RPCS3 ([docs/ARQUIVOS_NECESSARIOS.md](docs/ARQUIVOS_NECESSARIOS.md)).
+2. Extraia o kit e rode:
+
+| Sistema | Comando | Precisa de |
+|---|---|---|
+| Linux | `./build-from-my-disc.sh /caminho/do/dump` | os pacotes de [Requisitos](#requisitos); o script diz o comando da sua distro se faltar algo |
+| Windows | duplo clique em `build-from-my-disc.bat` | [MSYS2](https://www.msys2.org) (o script oferece instalar via winget e instala os pacotes) |
+| macOS | duplo clique em `build-from-my-disc.command` | Xcode Command Line Tools e [Homebrew](https://brew.sh) (o script oferece instalar os pacotes) |
+
+O script confere o dump (recusa o `EBOOT.BIN` criptografado e um executável que
+não seja o BCUS98125 01.00), as ferramentas, a CPU (AVX2/AVX-512) e a RAM;
+traduz o código do seu `EBOOT.elf`; compila; e deixa o `Jogar.sh` /
+`Jogar.command` / `Jogar.bat` ao lado dele. Opções: `--coop` (o mod de co-op),
+`--check` (só confere), `--lift-only`, `--jobs <n>`. Precisa de internet uma
+vez (os pacotes Python do ps3recomp).
+
+> Windows e macOS: o kit compila, mas o jogo **nunca foi rodado** nesses
+> sistemas (veja [Problemas conhecidos](#problemas-conhecidos)). No Mac com
+> Apple Silicon o backend é Metal e os jobs SPU escritos à mão (x86) ficam de
+> fora: o código SPU traduzido roda no lugar.
+
+### A partir do repositório
 
 ```sh
 work/play.sh            # janela + controle + som, com o menu principal
@@ -289,6 +323,20 @@ padrão.
 |---|---|
 | **F1** ou **Esc** | abre e fecha o menu |
 | **F11** ou **Alt+Enter** | tela cheia / janela |
+
+## Mod de co-op (tela dividida e rede)
+
+O co-op é um **mod**, fora do build padrão:
+
+```sh
+scripts/build.sh --coop          # ou: build-from-my-disc.sh --coop / .bat -Coop
+work/coop-stream.sh              # dois jogadores numa máquina (tela dividida com PS3RECOMP_COOP_SPLIT=1)
+work/coop-pc.sh / coop-rog.sh    # dois PCs pela rede
+```
+
+Sem `--coop` o executável não tem nada do co-op e as variáveis
+`PS3RECOMP_COOP_*` são ignoradas. As chaves e o que mudar no código para
+Windows/macOS: [docs/coop/MOD_BUILD.md](docs/coop/MOD_BUILD.md).
 
 ## Idioma
 
@@ -572,6 +620,9 @@ Ryzen 7 9800X3D + Radeon RX 9070 XT, Fedora 44, rendering at 1280×720:
 
 ## Building
 
+The quickest way is the builder kit (see [Playing](#playing)). From the
+repository:
+
 ```sh
 scripts/setup.sh    # ps3recomp at its base commit + this port's patch, Dear ImGui, Python venv
 scripts/lift.sh     # translate the PPU and SPU code of YOUR EBOOT.elf
@@ -584,6 +635,23 @@ scripts/build.sh    # build into work/port/build-vk
 and push. The repository map is in [docs/ESTRUTURA.md](docs/ESTRUTURA.md).
 
 ## Playing
+
+### Builder kit: download and play
+
+Each [release](https://github.com/ThiagoFraga761/infamous2-pc/releases) has a
+kit per system (`infamous2-kit-linux-*.tar.gz`, `-macos-*.tar.gz`,
+`-windows-*.zip`). The kit holds **no game**: the port's code, ps3recomp with
+its patch, and a script that does the rest from **your** dump. Dump your disc,
+decrypt `PS3_GAME/USRDIR/EBOOT.BIN` to `EBOOT.elf` (RPCS3: *Utilities →
+Decrypt PS3 Binaries*), install the PS3 firmware in RPCS3, then run
+`./build-from-my-disc.sh <dump folder>` (Linux), `build-from-my-disc.bat`
+(Windows, uses [MSYS2](https://www.msys2.org)) or `build-from-my-disc.command`
+(macOS, Xcode tools + [Homebrew](https://brew.sh)). It checks the dump, the
+tools, the CPU and the RAM, translates your executable, compiles, and leaves
+`Jogar.sh` / `Jogar.command` / `Jogar.bat` beside it. `--coop` adds the co-op
+mod, `--check` only checks. Windows and macOS builds have never been run.
+
+### From the repository
 
 ```sh
 work/play.sh            # window + controller + sound, with the main menu
@@ -620,6 +688,14 @@ work/play.sh --title    # straight to inFAMOUS 2's new-game screen
   - **Enter**/**P** START, **Tab** SELECT, **arrows** or **1-4** the D-pad.
   - `[keyboard] map` in `settings.ini` rebinds keys (`F=SQUARE Q=NONE`).
   - **F11**/**Alt+Enter** toggles full screen.
+
+## Co-op mod
+
+Co-op (split screen and network) is a mod, outside the default build:
+`scripts/build.sh --coop` (or `build-from-my-disc.sh --coop`), then
+`work/coop-stream.sh` (one machine) or `work/coop-pc.sh` / `coop-rog.sh`
+(network). Without it the `PS3RECOMP_COOP_*` variables do nothing. Switches
+and porting notes: [docs/coop/MOD_BUILD.md](docs/coop/MOD_BUILD.md).
 
 ## Language
 

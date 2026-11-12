@@ -1,0 +1,176 @@
+# The port's own sources, compiled without the game's lift.
+#
+# work/port/CMakeLists.txt builds the game and needs work/src/recomp, the lift
+# of the player's own disc, which never leaves their machine. This project
+# compiles everything else the port is made of -- main.cpp, the native PPU
+# stand-ins, the settings, the launcher UI, the hand-written SPU kernels, the
+# co-op mod -- against a STAND-IN ppu_recomp.h: the lifter's own preamble
+# (tools/make_smoke_elf.py writes it from ppu_lifter.py's HEADER_PREAMBLE)
+# plus a declaration for every func_<address> those sources call. Nothing is
+# linked into a game; the archives prove the sources compile on this host,
+# and the tests run.
+#
+#   cmake -S work/port/liftless -B build-liftless -G Ninja \
+#         -DPS3RECOMP_DIR=<patched toolkit> [-DINFAMOUS_COOP=ON]
+#   cmake --build build-liftless && ctest --test-dir build-liftless
+cmake_minimum_required(VERSION 3.20)
+project(InfamousPortLiftless LANGUAGES C CXX)
+
+set(CMAKE_C_STANDARD 17)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+get_filename_component(PORT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
+if(NOT DEFINED PS3RECOMP_DIR)
+    message(FATAL_ERROR "-DPS3RECOMP_DIR=<ps3recomp with work/patches/ps3recomp.patch applied>")
+endif()
+get_filename_component(PS3RECOMP_DIR "${PS3RECOMP_DIR}" ABSOLUTE)
+option(INFAMOUS_COOP "Also compile the co-op / split-screen mod" OFF)
+
+add_subdirectory("${PS3RECOMP_DIR}" "${CMAKE_BINARY_DIR}/ps3recomp_sdk" EXCLUDE_FROM_ALL)
+
+# ---------------------------------------------------------------------------
+# The stand-in ppu_recomp.h
+# ---------------------------------------------------------------------------
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
+set(STUB_DIR "${CMAKE_BINARY_DIR}/stub_lift")
+file(MAKE_DIRECTORY "${STUB_DIR}")
+execute_process(
+    COMMAND "${Python3_EXECUTABLE}" "${PS3RECOMP_DIR}/tools/make_smoke_elf.py"
+            --out "${STUB_DIR}/smoke.elf" --header "${STUB_DIR}/preamble.h"
+    RESULT_VARIABLE _rc OUTPUT_QUIET)
+if(NOT _rc EQUAL 0)
+    message(FATAL_ERROR "tools/make_smoke_elf.py failed (${_rc})")
+endif()
+file(READ "${STUB_DIR}/preamble.h" _stub)
+set(_names "")
+foreach(src IN ITEMS main.cpp ppu_native.cpp)
+    file(READ "${PORT_DIR}/${src}" _txt)
+    string(REGEX MATCHALL "func_[0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F]" _found "${_txt}")
+    list(APPEND _names ${_found})
+endforeach()
+list(REMOVE_DUPLICATES _names)
+list(SORT _names)
+string(APPEND _stub "\n/* liftless: the lifted functions the port's sources name */\n")
+foreach(n IN LISTS _names)
+    string(APPEND _stub "void ${n}(ppu_context* ctx);\n")
+endforeach()
+file(WRITE "${STUB_DIR}/ppu_recomp.h.new" "${_stub}")
+configure_file("${STUB_DIR}/ppu_recomp.h.new" "${STUB_DIR}/ppu_recomp.h" COPYONLY)
+list(LENGTH _names _n)
+message(STATUS "Stand-in lift:   ${STUB_DIR}/ppu_recomp.h (${_n} lifted functions declared)")
+
+set(PORT_INCLUDES
+    "${STUB_DIR}"
+    "${PS3RECOMP_DIR}/include"
+    "${PS3RECOMP_DIR}/runtime/ppu"
+    "${PS3RECOMP_DIR}/runtime/spu"
+    "${PS3RECOMP_DIR}/runtime/memory"
+    "${PS3RECOMP_DIR}/runtime/syscalls"
+    "${PS3RECOMP_DIR}/runtime/prx"
+    "${PS3RECOMP_DIR}/runtime/platform"
+    "${PS3RECOMP_DIR}/libs/video"
+    "${PORT_DIR}")
+if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+    set(PORT_WARN -Wall -Wextra -Wno-unused-parameter -fno-strict-aliasing -fwrapv)
+endif()
+
+# ---------------------------------------------------------------------------
+# The port's sources (as work/port/CMakeLists.txt lists them)
+# ---------------------------------------------------------------------------
+add_library(infamous_port STATIC
+    "${PORT_DIR}/main.cpp"
+    "${PORT_DIR}/settings.cpp"
+    "${PORT_DIR}/ui.cpp"
+    "${PORT_DIR}/stubs.cpp"
+    "${PORT_DIR}/port_cpu_check.c"
+    "${PORT_DIR}/native_passes.c"
+    "${PORT_DIR}/re_trace.c"
+    "${PORT_DIR}/ppu_native.cpp")
+target_include_directories(infamous_port PRIVATE ${PORT_INCLUDES})
+target_link_libraries(infamous_port PRIVATE ps3recomp_runtime)   # its usage requirements
+target_compile_options(infamous_port PRIVATE ${PORT_WARN})
+
+# The hand-written SPU kernels: x86-64 only (SSE/AVX intrinsics), built the
+# way the port builds them. job2025_kernels_native.c is left out: its bodies
+# are generated from the lifted job module. x86-64-v4, scripts/build.sh's default:
+# edge_kernels_native.c is AVX-512 only. Compiled, never run here.
+set(SPU_NATIVE "")
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+    foreach(src IN ITEMS ec5f_native.c job2025_native.c edge_kernels_native.c
+                         jobbc11_native.c job207_native.c job220_native.c)
+        list(APPEND SPU_NATIVE "${PORT_DIR}/${src}")
+    endforeach()
+    add_library(infamous_spu_native STATIC ${SPU_NATIVE})
+    target_include_directories(infamous_spu_native PRIVATE ${PORT_INCLUDES})
+    target_link_libraries(infamous_spu_native PRIVATE ps3recomp_runtime)
+    target_compile_definitions(infamous_spu_native PRIVATE
+        SPU_USE_DISPATCH_MT SPU_WRCH_INLINE SPU_LS_NO_DEBUG)
+    target_compile_options(infamous_spu_native PRIVATE -O2 -march=x86-64-v4 ${PORT_WARN})
+    message(STATUS "SPU kernels:     ${CMAKE_SYSTEM_PROCESSOR}, compiled")
+else()
+    message(STATUS "SPU kernels:     not on ${CMAKE_SYSTEM_PROCESSOR} (x86-64 intrinsics)")
+endif()
+
+# ---------------------------------------------------------------------------
+# The co-op mod
+# ---------------------------------------------------------------------------
+enable_testing()
+find_package(Threads REQUIRED)
+if(INFAMOUS_COOP)
+    set(COOP_SOURCES "")
+    foreach(src IN ITEMS coop.c coop_net.c coop_follow.c coop_netplay.c)
+        if(EXISTS "${PORT_DIR}/${src}")
+            list(APPEND COOP_SOURCES "${PORT_DIR}/${src}")
+        endif()
+    endforeach()
+    # coop.c is POSIX-only until it goes through coop_compat.h
+    # (docs/coop/MOD_BUILD.md). Off Linux, leave it out with a warning rather
+    # than fail the rest of the mod; once it includes the header it is in.
+    if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        file(STRINGS "${PORT_DIR}/coop.c" _compat REGEX "#include \"coop_compat.h\"")
+        if(NOT _compat)
+            list(REMOVE_ITEM COOP_SOURCES "${PORT_DIR}/coop.c")
+            message(WARNING "coop.c does not include coop_compat.h yet: not compiled on "
+                            "${CMAKE_SYSTEM_NAME} (docs/coop/MOD_BUILD.md)")
+        endif()
+    endif()
+    add_library(infamous_coop STATIC ${COOP_SOURCES})
+    target_include_directories(infamous_coop PRIVATE ${PORT_INCLUDES})
+    target_link_libraries(infamous_coop PRIVATE ps3recomp_runtime)
+    target_compile_definitions(infamous_coop PRIVATE INFAMOUS_COOP=1)
+    target_compile_options(infamous_coop PRIVATE ${PORT_WARN})
+    set_property(SOURCE "${PORT_DIR}/main.cpp" "${PORT_DIR}/ui.cpp" APPEND PROPERTY
+                 COMPILE_DEFINITIONS INFAMOUS_COOP=1)
+    if(SPU_NATIVE)
+        set_property(SOURCE "${PORT_DIR}/ec5f_native.c" APPEND PROPERTY
+                     COMPILE_DEFINITIONS INFAMOUS_COOP=1)
+    endif()
+    list(LENGTH COOP_SOURCES _cn)
+    message(STATUS "Co-op mod:       ON (${_cn} source(s))")
+
+    # The network layer's own tests: loopback UDP, no game.
+    set(_net_test "${PORT_DIR}/tests/coop_net_test.c" "${PORT_DIR}/coop_net.c")
+    if(EXISTS "${PORT_DIR}/coop_follow.c")
+        list(APPEND _net_test "${PORT_DIR}/coop_follow.c")
+    endif()
+    add_executable(coop_net_test ${_net_test})
+    target_compile_definitions(coop_net_test PRIVATE COOP_NET_TEST)
+    target_link_libraries(coop_net_test PRIVATE Threads::Threads)
+    if(NOT WIN32)
+        target_link_libraries(coop_net_test PRIVATE m)
+    else()
+        target_link_libraries(coop_net_test PRIVATE ws2_32)
+    endif()
+    add_test(NAME coop_net COMMAND coop_net_test)
+else()
+    message(STATUS "Co-op mod:       off")
+endif()
+
+# The settings file round trip (POSIX: the test makes its directory with mkdtemp).
+if(UNIX)
+    add_executable(settings_test "${PORT_DIR}/tests/settings_test.cpp" "${PORT_DIR}/settings.cpp")
+    target_include_directories(settings_test PRIVATE "${PORT_DIR}")
+    add_test(NAME settings COMMAND settings_test)
+endif()

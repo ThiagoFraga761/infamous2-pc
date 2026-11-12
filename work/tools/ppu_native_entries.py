@@ -96,6 +96,8 @@ PROBES = [
     0x001BADB8,     # open a menu by record (co-op menu2: whose gun opens the power menu, docs/coop/SPLIT_MENU.md)
     0x00084A90,     # one factor of the world clock (co-op menu2: no slow-down while a power menu is open)
     0x002C4A20,     # CRadialMenu::vf75 activate (co-op menu2: the radial takes the owner's pad)
+    0x001BA9D8,     # CMenu::vf77 activate (co-op menu2: the power menu's input focus on the owner's pad)
+    0x00426A70,     # CUno::vf43 one widget's draw for a view (co-op menu2: the menu only in the owner's view)
 ]
 
 # func_00314BC8's inner loop, ~85% of the function and ~5% of the main thread

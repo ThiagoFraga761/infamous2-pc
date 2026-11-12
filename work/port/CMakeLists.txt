@@ -154,19 +154,29 @@ if(PORT_ENABLE_SPU)
         # header's float fix-ups, so it is built with the same -march.
         list(APPEND SPU_SOURCES ${SPU_LIFTED}
              "${PS3RECOMP_DIR}/runtime/spu/spu_dispatch_mt.c"
-             "${PS3RECOMP_DIR}/runtime/spu/spu_cold.c"
-             # ec5f_native.c: the render-list job's main, natively. It runs on
-             # the SPU's float helpers, so it is built like a lifted TU.
-             "${CMAKE_CURRENT_SOURCE_DIR}/ec5f_native.c"
-             "${CMAKE_CURRENT_SOURCE_DIR}/job2025_native.c"
-             "${CMAKE_CURRENT_SOURCE_DIR}/edge_kernels_native.c"
-             "${CMAKE_CURRENT_SOURCE_DIR}/jobbc11_native.c"
-             "${CMAKE_CURRENT_SOURCE_DIR}/job207_native.c"
-             "${CMAKE_CURRENT_SOURCE_DIR}/job220_native.c")
+             "${PS3RECOMP_DIR}/runtime/spu/spu_cold.c")
+        # The hand-written SPU jobs (ec5f_native.c: the render-list job's main,
+        # natively; it runs on the SPU's float helpers, so it is built like a
+        # lifted TU). SSE/AVX intrinsics, so x86-64 only; each registers itself
+        # from a constructor over the lifted job, so a host without them (macOS
+        # arm64) runs the lifted SPU code instead.
+        if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+            set(PORT_SPU_NATIVE ON)
+            list(APPEND SPU_SOURCES
+                 "${CMAKE_CURRENT_SOURCE_DIR}/ec5f_native.c"
+                 "${CMAKE_CURRENT_SOURCE_DIR}/job2025_native.c"
+                 "${CMAKE_CURRENT_SOURCE_DIR}/edge_kernels_native.c"
+                 "${CMAKE_CURRENT_SOURCE_DIR}/jobbc11_native.c"
+                 "${CMAKE_CURRENT_SOURCE_DIR}/job207_native.c"
+                 "${CMAKE_CURRENT_SOURCE_DIR}/job220_native.c")
+        else()
+            set(PORT_SPU_NATIVE OFF)
+            message(STATUS "  (${CMAKE_SYSTEM_PROCESSOR}: the hand-written SPU jobs are x86-64 only -- lifted SPU code)")
+        endif()
         # The animation kernels' bodies are generated from the lifted job
         # module (game code, so not in the repository): tools/gen_anim_kernels.sh.
         set(_anim_bin "${SPU_DIR}/jobmods/jobmod_2025343b09d0_eFE70.bin")
-        if(EXISTS "${_anim_bin}")
+        if(PORT_SPU_NATIVE AND EXISTS "${_anim_bin}")
             set(ANIM_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/anim_gen")
             add_custom_command(
                 OUTPUT "${ANIM_GEN_DIR}/job2025_kernels_gen.h" "${ANIM_GEN_DIR}/job2025_kernels_wide.h"
@@ -219,14 +229,48 @@ add_executable(${PROJECT_NAME}
     port_cpu_check.c
     native_passes.c
     re_trace.c
-    coop.c
-    coop_net.c
     ppu_native.cpp          # native stand-ins for lifted PPU code (tools/ppu_native_entries.py)
     ${PS3RECOMP_SCAFFOLD}
     ${HLE_NID_TABLE}
     ${RECOMP_SOURCES}
     ${SPU_SOURCES}
 )
+
+# ---------------------------------------------------------------------------
+# The co-op / split-screen mod (optional, off by default)
+# ---------------------------------------------------------------------------
+# A mod, not part of the port: -DINFAMOUS_COOP=ON compiles port/coop*.c and
+# the few hooks the rest of the port has for it (main.cpp's coop_call_* shims
+# and coop_start, ui.cpp's split-screen shape, ec5f_native.c's split probe).
+# OFF, none of that is in the binary and the PS3RECOMP_COOP_* variables do
+# nothing. The lift's PPU_NATIVE_HOOKs for coop's addresses
+# (tools/ppu_native_entries.py PROBES) stay either way: with nothing
+# registered each is one null test, and the lift does not change with the mod.
+#
+# INFAMOUS_COOP=1 goes on the hooked sources only, never on the target: a
+# definition on the target changes every lifted TU's compile command (tens of
+# minutes of rebuild for a switch they never read). docs/coop/MOD_BUILD.md.
+option(INFAMOUS_COOP "Build the co-op / split-screen mod (port/coop*.c)" OFF)
+set(COOP_SOURCES "")
+set(COOP_HOOKED_SOURCES main.cpp ui.cpp)
+if(INFAMOUS_COOP)
+    foreach(src IN ITEMS coop.c coop_net.c coop_follow.c coop_netplay.c)
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${src}")
+            list(APPEND COOP_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/${src}")
+        endif()
+    endforeach()
+    target_sources(${PROJECT_NAME} PRIVATE ${COOP_SOURCES})
+    if(WIN32)
+        target_link_libraries(${PROJECT_NAME} PRIVATE ws2_32)
+    endif()
+    if("${CMAKE_CURRENT_SOURCE_DIR}/ec5f_native.c" IN_LIST SPU_SOURCES)
+        list(APPEND COOP_HOOKED_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/ec5f_native.c")
+    endif()
+    list(LENGTH COOP_SOURCES _coop_n)
+    message(STATUS "Co-op mod:       ON (${_coop_n} source(s))")
+else()
+    message(STATUS "Co-op mod:       off (-DINFAMOUS_COOP=ON builds it)")
+endif()
 
 # The lifted SPU sources use bare #include "spu_context.h". Scope that include
 # directory (and their flags) to those TUs alone: adding it to the whole target
@@ -325,6 +369,14 @@ if(PNG_FOUND)
     set_source_files_properties(ui.cpp PROPERTIES
         COMPILE_DEFINITIONS PORT_HAVE_PNG=1
         INCLUDE_DIRECTORIES "${_png_inc}")
+endif()
+
+# After every set_source_files_properties above: those replace a source's
+# COMPILE_DEFINITIONS (ui.cpp's PORT_HAVE_PNG, the SPU sources' list), this
+# appends to them.
+if(INFAMOUS_COOP)
+    set_property(SOURCE ${COOP_HOOKED_SOURCES} ${COOP_SOURCES} APPEND PROPERTY
+                 COMPILE_DEFINITIONS INFAMOUS_COOP=1)
 endif()
 
 # The runtime is C++, and on Apple also Objective-C. Letting CMake infer the

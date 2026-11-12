@@ -393,3 +393,18 @@ Sem mudar o pacote: a v1 já tem `stick_x/y` (i8) e `buttons` (u16), hoje mandad
 Risco conhecido: a porta 1 também é onde um segundo controle físico cairia. No modo net a injeção vence (é
 aplicada depois do SDL); se alguém plugar um segundo pad, ele é ignorado na porta 1. [code] na ordem do
 `pad_poll_backend`.
+
+### 8.1 Estado (12/11/2026): M1 implementado, não testado no jogo
+
+- Fork `libs/input/cellPad.c`: `cellPad_remote_set` / `cellPad_remote_clear` / `cellPad_host_peek`. Porta alimentada
+  é aplicada depois do SDL a cada varredura; relatório com mais de 500 ms vira neutro e a porta continua conectada
+  (não "desconecta"). A captura do menu do port não zera porta alimentada.
+- Pacote: **versão 2 = 72 B** (v1 + `rstick_x/y`, `cam_yaw` u16, `input_seq`); o pacote de 96 B da seção 4 passa a ser
+  a versão 3. Botões: OR dos frames publicados entre dois envios (remetente) e OR dos pacotes aceitos entre duas
+  leituras (`coop_net_latest`, receptor).
+- Câmera: conferido no lift. `func_0018A824` = `atan2(-sx, sy) + atan2(view+0x74, view+0x70)` (via `func_005DA930`,
+  o mesmo usado para o heading `atan2(obj+0xB4, obj+0xB0)`); `func_0043FD40` usa o mesmo vetor (ramo normal).
+  O log `[coop net] cam check` mede o erro stick->mundo contra a velocidade do herói local.
+- `work/port/coop_follow.{h,c}` (puro, testado) + `work/port/coop_netplay.c` (lado do jogo). Snap: `set_pos` ->
+  `set_HEADING` (mapa de sinal/offset medido no primeiro snap) -> `CStep::vf24` -> `SNAP_TO_GROUND` se o remoto está
+  no chão. `PS3RECOMP_COOP_NET_PAD=0` volta ao shadow pad antigo.

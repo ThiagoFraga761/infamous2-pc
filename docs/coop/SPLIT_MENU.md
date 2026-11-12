@@ -161,3 +161,55 @@ cima, o pad 1 não mexe na roda. (b) P2 abre: o mesmo ao contrário, a roda nave
 | opacidade lida dentro do driver de render | guess (`frames hidden` + olho decidem) |
 | script do menu equipa pelo nativo 0x9AF | guess (`the menu's script asked for the hero` decide) |
 | comportamento em jogo de M1..M5 | não medido |
+
+---
+
+## 7. Primeiro teste ao vivo (12/11, `work/runs/play-20261112-185418.log`) e a segunda versão
+
+O que o log e a memória (só leitura, `/proc/<pid>/mem`, jogo rodando) mostraram:
+
+| Fato | Marca |
+|---|---|
+| 690 = lista rápida de poderes (`IS_PAUSE_MENU 0`, a câmera lenta é o nativo 0x948 no slot 11, chamado todo quadro: 0.961, 0.934, 0.893... rampa) | measured |
+| 691 = tela de poderes/XP (`IS_PAUSE_MENU 1`, `USE_PAUSE_BACKGROUND 1`; o script grava slot 11 = 0.0) | measured |
+| os dois `CMenu` com `joyid` (`+0x348`) = **0**: a entrada do menu fica no pad 0 qualquer que seja o dono; não há `CRadialMenu` debaixo deles (nenhuma linha `radial`) | measured |
+| `+0x2C4` = 1 nos dois menus **fechados**: o teste de aberto da v1 (`+0x30E || +0x2C4 > 0`) nunca dava fechado — nenhuma linha `closed`, dono preso, e o `IS_PAUSE_MENU` do 691 ficou **zerado na sessão** (a v1 trocou de menu sem devolver) | measured |
+| filhos por `+0x1C`: 690 → 6 `CTextListWidget` + `CFill` + `CAnimationUi`; 691 → `CColumnLayout`, um sub-`CMenu` (0x4930C710), 14 `CTextBox`, `CTextBoxCounter`, `CAnimationMenuItem`s | measured |
+| "P2 opened" em toda abertura: o tick da gun do clone (pad `[H2+0x2B4]` = pad 1) chamou `func_001BADB8`. Com `coop-stream.sh` (`PS3RECOMP_PAD_FIRST_PORT=1`) **o primeiro controle é o P2** e o teclado é o P1: a atribuição bate com quem apertou no controle; a sensação de "tudo no P1" vinha do menu ouvir o pad 0 | code + measured |
+| a opacidade 0 no `CMenu` não esconde os filhos: cada `CUno` testa o próprio `+0x2D8` | measured (print) |
+
+Desenho (`CUno::vf43`, 0x426A70) **[code]**: é o desenho de um widget para a view em `r4`
+(`[r4+0x288] & 1`), chamado pela interface `+0x100` slot 2 (`func_00686C48` = `this-0x100` → `vf43`);
+testa `vf79`, desenha as juntas (`func_00178F44`) e os `CTextBox` da lista `+0x110` (classes 213..216,
+`func_00380894`). Pular o `vf43` de um widget pula ele e os textos dele.
+
+Mudanças da v2 (`coop.c`):
+
+- dois registros independentes (`g_m2[0]` = 690, `g_m2[1]` = 691), cada um com dono, pausa salva,
+  contadores; um jogador por vez (o outro é recusado, log **sem limite**);
+- aberto = só `+0x30E`;
+- **pad**: gancho em `CMenu::vf77` (0x1BA9D8): o menu e todo `CMenu` debaixo dele recebem
+  `joyid = dono-1` antes do `func_001BA658` registrar o foco (`func_001B88D8`); no fechamento voltam ao
+  valor do jogo (os inativos);
+- **metade**: gancho em `CUno::vf43`: widget debaixo de um menu aberto, desenhado para a view do outro
+  (`r4 == v2` → P2, `r4 == v1` → P1; outra view dentro do driver → a view do quadro), é pulado. A
+  opacidade saiu;
+- abertura loga a gun, o pad dela e `+0x1C` dos dois pads (prova de quem apertou) e `joyid a -> b`;
+- relógio: 4 linhas por abertura, o resto só conta; custo por chamada: 2 testes e um laço de 2.
+
+Linhas novas esperadas:
+
+```
+[coop] menu2: P2 opened menu 690 0x4930CE00 (gun of 0x4A490BB0, its pad 0x00A05F60) | pad0 +1C 0x... pad1 +1C 0x... | IS_PAUSE_MENU 0 ... | joyid 0 -> 1 | open 1 | ...
+[coop] menu2: CMenu 0x4930CE00 (record 690) under menu 690 -> joyid 1 (was 0)
+[coop] menu2: menu 690 widget 0x4933CE20 drawn for view 0x49291A00 (v1, in driver 1) -> skipped
+[coop] menu2: menu 690 0x4930CE00 of P2 closed (game closed it) after 1800 ms | ... | draws skipped on P1's view 640, P2's 0 | ...
+```
+
+Ordem da linha `joyid`: o log de abertura sai depois do corpo, então mostra o valor já trocado.
+Se aparecer `drawn outside the render driver ... left drawn`, o UI é desenhado depois do driver (no
+mesmo quadro): ligar o gate ao `g_m2_cur_k` também fora do driver (o quadro ainda é o mesmo até o flip).
+
+Lacunas que ficam: o `CFill` (escurecer/desfoque, filho do 690) não é `CUno` e não passa no `vf43`:
+pode aparecer nas duas metades; o 691 ficou com `IS_PAUSE_MENU` = 0 na sessão rodando (volta ao
+reiniciar o jogo).

@@ -12,13 +12,15 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DIR="${PS3RECOMP_DIR:-$ROOT/ps3recomp}"
 PY="${PYTHON:-$ROOT/.venv/bin/python}"
+[ -x "$PY" ] || [ -n "${PYTHON:-}" ] || PY="$ROOT/.venv/Scripts/python.exe"   # a venv made by a Windows Python
 ELF="${1:-$ROOT/disc/PS3_GAME/USRDIR/EBOOT.elf}"
 # The addresses in this port are those of BCUS98125 version 01.00.
 EXPECT=bd4569d249e901449f2e0f6e3a289387af48cb02f637ba8ef950c13c5eb8c2a0
 
 [ -f "$ELF" ] || { echo "no decrypted executable at $ELF (see README: Dump and decrypt)" >&2; exit 1; }
 [ -d "$DIR/tools" ] || { echo "no toolkit at $DIR -- run scripts/setup.sh" >&2; exit 1; }
-got=$(sha256sum "$ELF" | cut -c1-64)
+if command -v sha256sum >/dev/null; then got=$(sha256sum "$ELF" | cut -c1-64)
+else got=$(shasum -a 256 "$ELF" | cut -c1-64); fi   # macOS
 if [ "$got" != "$EXPECT" ]; then
     echo "warning: $ELF is not the BCUS98125 01.00 executable this port was made for" >&2
     echo "         (sha256 $got); the lift may build but the port will not run it" >&2

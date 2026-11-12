@@ -2,17 +2,14 @@
  * PS3RECOMP_COOP_PROBE=1 prints, twice a second, the hero pointer candidates
  * and the float vectors around the transform, so a move in the game shows
  * which offsets are the position. Nothing is written to the guest. */
+#include "coop_compat.h"   /* first: winsock2.h before anything pulls in windows.h */
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
-#include <unistd.h>
 #include <time.h>
 #include <math.h>
-#include <sys/socket.h>
-#include <netinet/in.h>
-#include <arpa/inet.h>
 
 extern uint8_t* vm_base;
 
@@ -41,8 +38,7 @@ static volatile int g_game_tid;      /* the thread that built the hero: the game
 static volatile uint32_t g_npc[NPC_MAX];
 static volatile int g_nnpc;
 
-#include <sys/syscall.h>
-static uint32_t ms_now_c(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint32_t)(t.tv_sec * 1000u + t.tv_nsec / 1000000u); }
+static uint32_t ms_now_c(void) { return coop_mono_ms(); }
 static __thread int t_in_spawn;          /* make_clone is building the clone: its CHero is not a new world */
 static void coop_world_reset(void);
 static uint32_t g_pairs_dropped;
@@ -56,11 +52,10 @@ static int on_hero_ctor(ppu_context* c)
     uint32_t h = (uint32_t)c->gpr[3];
     if (g_hero && t_in_spawn) { fprintf(stderr, "[coop] CHero ctor (clone): 0x%08X\n", h); return 0; }
     if (g_hero) { fprintf(stderr, "[coop] CHero ctor again: 0x%08X, new world (hero 1 was 0x%08X)\n", h, g_hero); coop_world_reset(); }
-    g_game_tid = (int)syscall(SYS_gettid); g_hero = h; g_hero_ms = ms_now_c();
+    g_game_tid = coop_tid(); g_hero = h; g_hero_ms = ms_now_c();
     fprintf(stderr, "[coop] CHero ctor this=0x%08X\n", g_hero);
     return 0;
 }
-#include <execinfo.h>
 #include "coop_net.h"
 static volatile uint32_t g_hero_rec;
 static __thread uint32_t t_last_rec;     /* the record the generic Create-by-id was last given */
@@ -73,7 +68,7 @@ static int on_hero_create(ppu_context* x)
         fprintf(stderr, "[coop] hero record = 0x%08X\n", g_hero_rec);
         for (int i = 0; i < 17; i += 4) fprintf(stderr, "[coop]   rec+%02X: %08X %08X %08X %08X\n", i * 4, rd32(g_hero_rec + i * 4), rd32(g_hero_rec + i * 4 + 4), rd32(g_hero_rec + i * 4 + 8), rd32(g_hero_rec + i * 4 + 12));
     }
-    void* bt[24]; int n = backtrace(bt, 24);
+    void* bt[24]; int n = coop_backtrace(bt, 24);
     fprintf(stderr, "[coop] CHero::Create heap(r3)=0x%08X r4=0x%08X r5=0x%08X r6=0x%08X\n", (uint32_t)x->gpr[3], (uint32_t)x->gpr[4], (uint32_t)x->gpr[5], (uint32_t)x->gpr[6]);
     for (int i = 0; i < n; i++) fprintf(stderr, "[coop]   bt %d %p\n", i, bt[i]);
     return 0;
@@ -146,6 +141,10 @@ extern void coop_call_step_reset(ppu_context*);   /* CStep::vf24 0x34B918, r3 = 
 extern void coop_call_snap_ground(ppu_context*);  /* CSo::SNAP_TO_GROUND 0x4DC1C4, r3 = obj */
 extern int coop_call_addr(ppu_context*, uint32_t addr);
 extern void coop_call_script_init(ppu_context*);  /* func_001B0BCC, r3 = obj: the record's init script (CLONE_SPAWN_INIT.md step 6) */
+/* coop_netplay.c (NET_V2 M1): in net mode the clone runs on pad 1, fed from the network */
+extern int  coop_netplay_on(void);
+extern void coop_netplay_publish(uint32_t hero);
+extern void coop_netplay_tick(ppu_context* c, uint32_t hero, uint32_t clone);
 /* PS3RECOMP_COOP_MODE: "stream" = one world, the second player is a real second controller on port 1
  * (Sunshine/Moonlight, or any pad); "net" = two worlds, positions over UDP (coop_net). */
 static int g_mode;   /* 0 off, 1 stream, 2 net */
@@ -161,7 +160,7 @@ static float g_yaw, g_yaw_x, g_yaw_y; static int g_yaw_have;
 static float g_yaw_off;   /* PS3RECOMP_COOP_YAW_DEG: where the game's zero heading points */
 static uint64_t g_puppet_gap_ns = 100000000ull;   /* PS3RECOMP_COOP_GAP_MS */
 
-static uint64_t now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
+static uint64_t now_ns(void) { return coop_mono_ns(); }
 static float rdpos(uint32_t o, int i) { return rdf(o + 0x90 + 4 * i); }
 
 
@@ -178,7 +177,7 @@ static volatile uint32_t g_rx_seq, g_rx_ms;
 #define RXH 32
 static volatile float g_rh[RXH][2]; static volatile uint32_t g_rh_ms[RXH]; static volatile int g_rh_n;
 
-static uint32_t ms_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint32_t)(t.tv_sec * 1000u + t.tv_nsec / 1000000u); }
+static uint32_t ms_now(void) { return coop_mono_ms(); }
 
 static void* net_send(void* arg)
 {
@@ -188,15 +187,16 @@ static void* net_send(void* arg)
     *colon = 0;
     struct sockaddr_in to = {0}; to.sin_family = AF_INET; to.sin_port = htons((uint16_t)atoi(colon + 1));
     if (inet_pton(AF_INET, buf, &to.sin_addr) != 1) { fprintf(stderr, "[coop] bad ip %s\n", buf); return NULL; }
-    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    coop_sock_t fd = coop_udp_open();
+    if (fd == COOP_BAD_SOCK) { fprintf(stderr, "[coop] no udp socket\n"); return NULL; }
     uint32_t seq = 0;
     fprintf(stderr, "[coop] sending hero position to %s:%d\n", buf, atoi(colon + 1));
     for (;;) {
-        usleep(16000);
+        coop_sleep_us(16000);
         uint32_t h = g_hero;
         if (!h || !ok(h, 0x2BC0)) continue;
         coop_pkt p = { COOP_MAGIC, seq++, rdpos(h, 0), rdpos(h, 1), rdpos(h, 2) };
-        sendto(fd, &p, sizeof p, 0, (struct sockaddr*)&to, sizeof to);
+        coop_sendto(fd, &p, sizeof p, &to);
     }
     return NULL;
 }
@@ -204,14 +204,15 @@ static void* net_send(void* arg)
 static void* net_recv(void* arg)
 {
     int port = atoi((const char*)arg);
-    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    coop_sock_t fd = coop_udp_open();
+    if (fd == COOP_BAD_SOCK) { fprintf(stderr, "[coop] no udp socket\n"); return NULL; }
     struct sockaddr_in a = {0}; a.sin_family = AF_INET; a.sin_port = htons((uint16_t)port); a.sin_addr.s_addr = htonl(INADDR_ANY);
     if (bind(fd, (struct sockaddr*)&a, sizeof a) != 0) { fprintf(stderr, "[coop] cannot bind udp %d\n", port); return NULL; }
     fprintf(stderr, "[coop] listening on udp %d\n", port);
     for (;;) {
         coop_pkt p;
-        ssize_t n = recv(fd, &p, sizeof p, 0);
-        if (n != (ssize_t)sizeof p || p.magic != COOP_MAGIC) continue;
+        long n = coop_recv(fd, &p, sizeof p);
+        if (n != (long)sizeof p || p.magic != COOP_MAGIC) continue;
         if (p.seq < g_rx_seq && g_rx_seq - p.seq < 1000) continue;   /* old, out of order */
         g_rx[0] = p.x; g_rx[1] = p.y; g_rx[2] = p.z; g_rx_seq = p.seq; g_rx_ms = ms_now();
         { int k = g_rh_n % RXH; g_rh[k][0] = p.x; g_rh[k][1] = p.y; g_rh_ms[k] = g_rx_ms; g_rh_n++; }
@@ -377,9 +378,11 @@ static int obs_damage(ppu_context* x)
 /* docs/coop/SPLIT_MENU.md: the power menu of one player (state shared with the menu2 block
  * further down, next to the split screen) */
 static int g_m2_on;               /* PS3RECOMP_COOP_MENU2 */
-static volatile uint32_t g_m2_menu;   /* the CMenu (record 690/691) open now, 0 = none */
-static volatile int g_m2_owner;       /* 1 = P1, 2 = P2 */
-static uint32_t g_m2_menu_hero_asks;
+/* one entry per power menu record: [0] = 690 (the quick power list), [1] = 691 (the power screen) */
+typedef struct { volatile uint32_t menu; volatile int owner; uint8_t pause_saved; int pause_cleared;
+                 uint32_t open_ms, clamped, refused, hidden[2], hero_asks, gate_said;
+                 uint32_t joy_menu[6]; int32_t joy_was[6]; int njoy; } m2_entry;
+static m2_entry g_m2[2];
 /* o is the menu, or a widget hanging under it (parent chain +0x1C) */
 static int under_obj(uint32_t o, uint32_t top)
 {
@@ -397,8 +400,12 @@ static int on_get_hero(ppu_context* x)
     if (t_hero_native || !cl || h1 != g_hero) return 0;
     const uint32_t self = script_self();
     /* SPLIT_MENU.md M4: the power menu's script equips "the hero"; P2's menu equips P2 */
-    const int menu_p2 = g_m2_on && g_m2_owner == 2 && g_m2_menu && under_obj(self, g_m2_menu);
-    if (menu_p2 && g_m2_menu_hero_asks++ < 8) fprintf(stderr, "[coop] menu2: the menu's script asked for the hero (self 0x%08X): gave P2\n", self);
+    int menu_p2 = 0;
+    for (int i = 0; g_m2_on && i < 2 && !menu_p2; i++)
+        if (g_m2[i].owner == 2 && g_m2[i].menu && under_obj(self, g_m2[i].menu)) {
+            menu_p2 = 1;
+            if (g_m2[i].hero_asks++ < 4) fprintf(stderr, "[coop] menu2: menu %d's script asked for the hero (self 0x%08X): gave P2\n", 690 + i, self);
+        }
     if (!menu_p2 && world_of(self) != 2) return 0;
     uint64_t lr = x->lr;
     { uint32_t be = __builtin_bswap32(cl); memcpy(vm_base + 0xA011A4u, &be, 4); }
@@ -870,11 +877,12 @@ static const char* split_check(uint32_t v1, uint32_t v2)
  * [+0x49C], which its ctor sets to 0 and nothing changes, a CMenu with IS_PAUSE_MENU (+0x350) sets
  * the world clock's pause factor (slot 3 = 0.0 through func_00084A90) and pauses the sound, a script
  * native (0x948, func_0004D1A0) sets slot 11, and the menu draws in every frame, so in both halves.
- * M1 owner: the gun vf8 wrap knows whose gun asks; the other player's open is refused while one is
- *    open. M2 pad: the radial gets the owner's pad. M3 clock: while open, slots 3/11/14 (mask) stay
- *    1.0 and IS_PAUSE_MENU is cleared. M4 loadout: S+0x1C0 (15 slots) holds P2's own copy around
- *    P2's gun and while P2's menu is open. M5 render: on the other player's frames the menu and its
- *    radials get opacity (+0x2D8) 0 for the render driver call. */
+ * M1 owner: the gun vf8 wrap knows whose gun asks; the other player's open is refused while one has
+ *    a power menu open. M2 pad: CMenu::vf77 gives the power menu and its sub-menus the owner's joyid
+ *    before they register their input focus (and a CRadialMenu, if any, the owner's pad). M3 clock:
+ *    while open, slots 3/11/14 (mask) stay 1.0 and IS_PAUSE_MENU is cleared. M4 loadout: S+0x1C0
+ *    (15 slots) holds P2's own copy around P2's gun and while P2's menu is open. M5 render: CUno::vf43
+ *    (one widget's draw, for the view in r4) is skipped for the menu's widgets on the other view. */
 #define SAVE_S        0x9F7620u
 #define LOADOUT_OFF   0x1C0u
 #define LOADOUT_N     15u
@@ -883,18 +891,20 @@ static const char* split_check(uint32_t v1, uint32_t v2)
 #define CLOCK         0x9BFC70u
 static uint32_t g_m2_slot_mask = (1u << 3) | (1u << 11) | (1u << 14);
 static int g_m2_loadout_on = 1, g_m2_hide_on = 1;
-static uint32_t g_m2_open_ms, g_m2_clamped, g_m2_blocked, g_m2_hidden[2];
-static uint8_t g_m2_pause_saved; static int g_m2_pause_cleared;
-static uint32_t g_m2_radial[4]; static int g_m2_nradial;
 static uint8_t g_lo_p2[LOADOUT_N * 4]; static int g_lo_p2_have;
 static int g_lo_in = 1;           /* whose loadout S holds now */
 static __thread uint32_t t_gun_owner;
 static __thread int t_in_gun;
+static volatile uint32_t g_m2_v1; static volatile int g_m2_cur_k;   /* set by on_render_driver */
 
 static int menu_record(uint32_t m) { uint32_t r = ok(m, 0x18) ? rd32(m + 0x14) : 0; return ok(r, 0x14) ? (int)rd32(r + 0x10) : -1; }
 static int is_power_menu(uint32_t m) { int id; return ok(m, 0x370) && rd32(m) == VT_CMENU && ((id = menu_record(m)) == 690 || id == 691); }
-static int menu_is_open(uint32_t m) { return ok(m, 0x370) && (vm_base[m + 0x30E] || (int32_t)rd32(m + 0x2C4) > 0); }   /* CUno::get_IS_TRIGGERED */
+/* CUno +0x30E: CUno::vf75 sets it on activation [code]; +0x2C4 (the other half of IS_TRIGGERED) reads
+ * 1 on both menus while closed [measured 12/11], so it is not an open test */
+static int menu_is_open(uint32_t m) { return ok(m, 0x370) && vm_base[m + 0x30E] != 0; }
 static int player_of(uint32_t h) { return h && h == g_hero ? 1 : h && h == g_puppet_ref ? 2 : 0; }
+/* the player who has a power menu open, 0 = none (one player at a time: clock and loadout are one) */
+static int m2_owner_any(void) { for (int i = 0; i < 2; i++) if (g_m2[i].menu && g_m2[i].owner) return g_m2[i].owner; return 0; }
 
 static void lo_dump(char* b, size_t n, const uint8_t* p)
 {
@@ -914,8 +924,8 @@ static void lo_use(int p)
     memcpy(t, s, sizeof t); memcpy(s, g_lo_p2, sizeof t); memcpy(g_lo_p2, t, sizeof t);   /* swap: the copy now holds the other one */
     g_lo_in = p;
 }
-/* S back to its resting holder: P2's while P2's menu is open, else P1's */
-static void lo_rest(void) { lo_use(g_m2_owner == 2 && g_m2_menu ? 2 : 1); }
+/* S back to its resting holder: P2's while P2 has a power menu open, else P1's */
+static void lo_rest(void) { lo_use(m2_owner_any() == 2 ? 2 : 1); }
 
 /* M1 + M4: CHeroGunSkill::vf8 (0x1768B8), r3 = gun, [gun+0x1C] = its hero */
 static int on_gun_tick(ppu_context* x)
@@ -937,15 +947,24 @@ static int on_gun_tick(ppu_context* x)
     return 1;
 }
 
-static void m2_close(const char* why)
+static void m2_close(int i, const char* why)
 {
-    const uint32_t m = g_m2_menu; const int p = g_m2_owner;
-    if (g_m2_pause_cleared && ok(m, 0x370)) vm_base[m + 0x350] = g_m2_pause_saved;
-    if (!t_in_gun) lo_use(1);                         /* inside a gun call its wrap puts S back after the body */
+    m2_entry* e = &g_m2[i];
+    const uint32_t m = e->menu; const int p = e->owner;
+    if (e->pause_cleared && ok(m, 0x370)) vm_base[m + 0x350] = e->pause_saved;
+    /* the joyids back as the game had them, so a later open by the game's own path reads its pad 0;
+     * a CMenu still active keeps its pad (its focus was registered there) */
+    for (int k = 0; k < e->njoy; k++) {
+        const uint32_t jm = e->joy_menu[k];
+        if (ok(jm, 0x370) && rd32(jm) == VT_CMENU && !vm_base[jm + 0x30E]) wr32(jm + 0x348, (uint32_t)e->joy_was[k]);
+        else fprintf(stderr, "[coop] menu2: CMenu 0x%08X still active at close: joyid left at %d\n", jm, ok(jm, 0x350) ? (int)rd32(jm + 0x348) : -9);
+    }
+    e->njoy = 0;
+    e->menu = 0; e->owner = 0; e->pause_cleared = 0;
+    if (!t_in_gun) lo_rest();                         /* inside a gun call its wrap puts S back after the body */
     char b[160] = ""; if (g_lo_p2_have) lo_dump(b, sizeof b, g_lo_in == 2 ? vm_base + SAVE_S + LOADOUT_OFF : g_lo_p2);
-    fprintf(stderr, "[coop] menu2: menu %d 0x%08X of P%d closed (%s) after %u ms | clock writes held at 1.0: %u | frames hidden P1 %u P2 %u | P2 loadout: %s\n",
-            menu_record(m), m, p, why, ms_now_c() - g_m2_open_ms, g_m2_clamped, g_m2_hidden[0], g_m2_hidden[1], b);
-    g_m2_menu = 0; g_m2_owner = 0; g_m2_pause_cleared = 0; g_m2_nradial = 0; g_m2_menu_hero_asks = 0;
+    fprintf(stderr, "[coop] menu2: menu %d 0x%08X of P%d closed (%s) after %u ms | clock writes held at 1.0: %u | draws skipped on P1's view %u, P2's %u | refused %u | P2 loadout: %s\n",
+            690 + i, m, p, why, ms_now_c() - e->open_ms, e->clamped, e->hidden[0], e->hidden[1], e->refused, b);
 }
 
 /* M1 + M3: func_001BADB8(record r3, joyid r4) finds the CMenu of the record and activates it */
@@ -957,12 +976,16 @@ static int on_menu_open(ppu_context* x)
     if (id != 690 && id != 691) return 0;
     const int p = player_of(t_gun_owner);
     if (!p) return 0;                                 /* not from a hero's gun: as the game does it */
-    if (g_m2_menu && g_m2_owner && g_m2_owner != p && menu_is_open(g_m2_menu)) {
-        if (g_m2_blocked++ < 20) fprintf(stderr, "[coop] menu2: P%d asked for menu %d while P%d has it open: refused\n", p, id, g_m2_owner);
+    const int i = id - 690;
+    m2_entry* e = &g_m2[i];
+    for (int j = 0; j < 2; j++) if (g_m2[j].menu && !menu_is_open(g_m2[j].menu)) m2_close(j, "closed before a new open");
+    const int other = m2_owner_any();
+    if (other && other != p) {
+        g_m2[g_m2[0].owner == other ? 0 : 1].refused++;
+        fprintf(stderr, "[coop] menu2: P%d asked for menu %d while P%d has a power menu open: refused\n", p, id, other);
         x->gpr[3] = 0;
         return 1;
     }
-    if (g_m2_menu && !menu_is_open(g_m2_menu)) m2_close("closed before a new open");
     const uint64_t lr = x->lr;
     /* the menu the body will activate: func_001B873C(record), the find it starts with */
     ppu_context s0 = *x;
@@ -970,84 +993,132 @@ static int on_menu_open(ppu_context* x)
     const uint32_t m = coop_call_addr(x, 0x001B873Cu) ? (uint32_t)x->gpr[3] : 0;
     *x = s0;
     if (!is_power_menu(m)) return 0;                  /* none of that record: the game's own path */
-    const int fresh = g_m2_menu != m;
-    if (fresh) { g_m2_menu = m; g_m2_open_ms = ms_now_c(); g_m2_clamped = 0; g_m2_hidden[0] = g_m2_hidden[1] = 0; g_m2_nradial = 0; }
+    const int fresh = e->menu != m;
+    if (fresh) { memset(e, 0, sizeof *e); e->menu = m; e->open_ms = ms_now_c(); }
     /* M3: IS_PAUSE_MENU off before the activation (CMenu::vf77 tests it there): no world pause, no
      * sound pause, no pause background, no HUD hidden for the pause; put back at close */
-    if (!g_m2_pause_cleared && vm_base[m + 0x350]) { g_m2_pause_saved = vm_base[m + 0x350]; vm_base[m + 0x350] = 0; g_m2_pause_cleared = 1; }
-    g_m2_owner = p;                                   /* before the body: its clock writes and radials are this menu's */
+    if (!e->pause_cleared && vm_base[m + 0x350]) { e->pause_saved = vm_base[m + 0x350]; vm_base[m + 0x350] = 0; e->pause_cleared = 1; }
+    e->owner = p;                                     /* before the body: its clock writes, joyid and draws are this menu's */
+    const uint32_t b0 = rd32(PAD0 + 0x1C), b1 = rd32(PAD1 + 0x1C), j0 = rd32(m + 0x348);
     t_in_open = 1; const int ran = coop_call_addr(x, 0x001BADB8u); t_in_open = 0;
-    if (!ran) { m2_close("not in coop_call_addr"); fprintf(stderr, "[coop] menu2: 0x001BADB8 is not in coop_call_addr: menu2 off\n"); g_m2_on = 0; return 0; }
+    if (!ran) { m2_close(i, "not in coop_call_addr"); fprintf(stderr, "[coop] menu2: 0x001BADB8 is not in coop_call_addr: menu2 off\n"); g_m2_on = 0; return 0; }
     x->lr = lr;
     if (fresh)
-        fprintf(stderr, "[coop] menu2: P%d opened menu %d 0x%08X | IS_PAUSE_MENU %u%s USE_PAUSE_BACKGROUND %u joyid %d | open %d | clock scale %.3f (slot3 %.3f slot11 %.3f slot14 %.3f)\n",
-                p, id, m, g_m2_pause_cleared ? g_m2_pause_saved : vm_base[m + 0x350], g_m2_pause_cleared ? " (cleared)" : "",
-                vm_base[m + 0x351], (int)rd32(m + 0x348), menu_is_open(m), rdf(CLOCK + 0x10),
+        fprintf(stderr, "[coop] menu2: P%d opened menu %d 0x%08X (gun of 0x%08X, its pad 0x%08X) | pad0 +1C 0x%08X pad1 +1C 0x%08X | IS_PAUSE_MENU %u%s USE_PAUSE_BACKGROUND %u | joyid %d -> %d | open %d | clock scale %.3f (slot3 %.3f slot11 %.3f slot14 %.3f)\n",
+                p, id, m, t_gun_owner, ok(t_gun_owner, 0x2B8) ? rd32(t_gun_owner + 0x2B4) : 0, b0, b1,
+                e->pause_cleared ? e->pause_saved : vm_base[m + 0x350], e->pause_cleared ? " (cleared)" : "",
+                vm_base[m + 0x351], (int)j0, (int)rd32(m + 0x348), menu_is_open(m), rdf(CLOCK + 0x10),
                 rdf(CLOCK + 0x34 + 4 * 3), rdf(CLOCK + 0x34 + 4 * 11), rdf(CLOCK + 0x34 + 4 * 14));
-    if (!menu_is_open(m)) m2_close("the activation left it closed");
+    if (!menu_is_open(m)) m2_close(i, "the activation left it closed");
     return 1;
 }
 
-/* M3: func_00084A90(clock, slot, f1): one factor of the world clock (game dt = real dt x the
- * product of slots 0..18). While a power menu is open in split co-op, the masked slots stay 1.0. */
-static int on_clock_slot(ppu_context* x)
+/* the open power menu entry that o hangs under, or -1 */
+static int m2_entry_of(uint32_t o)
 {
-    if (!g_m2_on || !g_m2_owner || !g_m2_menu || (uint32_t)x->gpr[3] != CLOCK) return 0;
-    const uint32_t slot = (uint32_t)x->gpr[4];
-    if (slot > 18 || !(g_m2_slot_mask >> slot & 1u) || !(x->fpr[1] < 1.0)) return 0;
-    if (g_m2_clamped++ < 8)
-        fprintf(stderr, "[coop] menu2: clock slot %u %.3f -> 1.0 (menu of P%d open) lr=0x%08X\n", slot, x->fpr[1], g_m2_owner, (uint32_t)x->lr);
-    x->fpr[1] = 1.0;
-    return 0;                                         /* the body runs with 1.0 */
+    for (int i = 0; i < 2; i++) if (g_m2[i].menu && g_m2[i].owner && under_obj(o, g_m2[i].menu)) return i;
+    return -1;
 }
 
-/* M2: CRadialMenu::vf75 (activate) registers the focus of pad [+0x49C]: the menu owner's pad */
-static int on_radial_open(ppu_context* x)
+/* M2: CMenu::vf77 (0x1BA9D8) runs on every CMenu activation, before func_001BA658 registers the menu's
+ * input focus on pad [+0x348] (func_001B88D8) [code]. Both power menus sit at joyid 0 [measured], so
+ * they listened to pad 0 whoever opened them. The power menu and every CMenu under it (691 has a
+ * sub-menu) get the owner's pad here; the deactivation releases the same pad, as the joyid does not
+ * change while it is active. */
+static int on_cmenu_activate(ppu_context* x)
 {
-    if (!g_m2_on || !g_m2_owner || !g_m2_menu) return 0;
-    const uint32_t r = (uint32_t)x->gpr[3];
-    if (!ok(r, 0x4D0) || rd32(r) != VT_CRADIAL || !under_obj(r, g_m2_menu)) return 0;
-    const uint32_t pad = (uint32_t)(g_m2_owner - 1);
-    if (rd32(r + 0x49C) != pad) wr32(r + 0x49C, pad);
-    int k = 0; for (; k < g_m2_nradial; k++) if (g_m2_radial[k] == r) break;
-    if (k == g_m2_nradial && k < 4) g_m2_radial[g_m2_nradial++] = r;
-    fprintf(stderr, "[coop] menu2: radial 0x%08X of menu %d -> pad %u (P%d)\n", r, menu_record(g_m2_menu), pad, g_m2_owner);
+    if (!g_m2_on) return 0;
+    const uint32_t m = (uint32_t)x->gpr[3];
+    if (!ok(m, 0x370) || rd32(m) != VT_CMENU) return 0;
+    const int i = m2_entry_of(m);
+    if (i < 0) return 0;
+    const int32_t want = g_m2[i].owner - 1, was = (int32_t)rd32(m + 0x348);
+    if (was == want || was < 0) return 0;              /* -1: it follows its parent's focus (func_001B8698) */
+    wr32(m + 0x348, (uint32_t)want);
+    { m2_entry* e = &g_m2[i]; int k = 0; for (; k < e->njoy; k++) if (e->joy_menu[k] == m) break;
+      if (k == e->njoy && k < 6) { e->joy_menu[k] = m; e->joy_was[k] = was; e->njoy++; } }
+    fprintf(stderr, "[coop] menu2: CMenu 0x%08X (record %d) under menu %d -> joyid %d (was %d)\n", m, menu_record(m), 690 + i, want, was);
     return 0;
 }
 
-/* once a frame: the open menu still open? (closing is the game's: the owner's pad, the script) */
-static void menu2_tick(void)
+/* M3: func_00084A90(clock, slot, f1): one factor of the world clock (game dt = real dt x the
+ * product of slots 0..18). While a power menu is open in split co-op, the masked slots stay 1.0.
+ * The menu's script calls native 0x948 (slot 11) every frame while it is open [measured]: a few
+ * compares per call, a log line only for the first 4 of an open. */
+static int on_clock_slot(ppu_context* x)
 {
-    if (!g_m2_menu) return;
-    if (!ok(g_m2_menu, 0x370) || rd32(g_m2_menu) != VT_CMENU) { m2_close("menu object gone"); return; }
-    if (!menu_is_open(g_m2_menu)) m2_close("game closed it");
+    if (!g_m2_on || (uint32_t)x->gpr[3] != CLOCK) return 0;
+    const uint32_t slot = (uint32_t)x->gpr[4];
+    if (slot > 18 || !(g_m2_slot_mask >> slot & 1u) || !(x->fpr[1] < 1.0)) return 0;
+    for (int i = 0; i < 2; i++) {
+        m2_entry* e = &g_m2[i];
+        if (!e->menu || !e->owner) continue;
+        if (e->clamped++ < 4)
+            fprintf(stderr, "[coop] menu2: clock slot %u %.3f -> 1.0 (menu %d of P%d open) lr=0x%08X\n", slot, x->fpr[1], 690 + i, e->owner, (uint32_t)x->lr);
+        x->fpr[1] = 1.0;
+        return 0;                                     /* the body runs with 1.0 */
+    }
+    return 0;
 }
 
-/* M5: around the render driver, the frame of view k (0 = P1, 1 = P2) */
-static float g_m2_op_saved[5]; static uint32_t g_m2_op_obj[5]; static int g_m2_op_n;
-static void menu2_render_begin(int k)
+/* M2 (radial): CRadialMenu::vf75 (activate) registers the focus of pad [+0x49C] */
+static int on_radial_open(ppu_context* x)
 {
-    g_m2_op_n = 0;
-    if (!g_m2_on || !g_m2_hide_on || !g_m2_menu || !g_m2_owner || g_m2_owner == k + 1) return;
-    uint32_t objs[5]; int n = 0;
-    objs[n++] = g_m2_menu;
-    for (int i = 0; i < g_m2_nradial; i++) objs[n++] = g_m2_radial[i];
-    for (int i = 0; i < n; i++) {
-        if (!ok(objs[i], 0x2DC)) continue;
-        g_m2_op_obj[g_m2_op_n] = objs[i]; g_m2_op_saved[g_m2_op_n] = rdf(objs[i] + 0x2D8); g_m2_op_n++;
-        wrf(objs[i] + 0x2D8, 0.0f);
-    }
-    if (g_m2_op_n) g_m2_hidden[k]++;
+    if (!g_m2_on) return 0;
+    const uint32_t r = (uint32_t)x->gpr[3];
+    if (!ok(r, 0x4D0) || rd32(r) != VT_CRADIAL) return 0;
+    const int i = m2_entry_of(r);
+    if (i < 0) return 0;
+    const uint32_t pad = (uint32_t)(g_m2[i].owner - 1);
+    if (rd32(r + 0x49C) != pad) { wr32(r + 0x49C, pad); fprintf(stderr, "[coop] menu2: radial 0x%08X of menu %d -> pad %u\n", r, 690 + i, pad); }
+    return 0;
 }
-static void menu2_render_end(void)
+
+/* M5: CUno::vf43 (0x426A70, reached through the UI draw interface at +0x100, slot 2) draws one widget
+ * for the view in r4: it tests visibility (vf79), draws its joints (func_00178F44) and the text boxes
+ * on its +0x110 list (func_00380894) [code]. Every CUno of a power menu (the CMenu, its
+ * CTextListWidget/CColumnLayout children, a sub-CMenu, and through them the text) is skipped when the
+ * view is not the owner's. The opacity trick of the first version left the children drawn: each
+ * widget tests its own +0x2D8 [measured: the menu in both halves]. */
+static uint32_t g_m2_gate_other;
+static int on_uno_draw(ppu_context* x)
 {
-    for (int i = 0; i < g_m2_op_n; i++) wrf(g_m2_op_obj[i] + 0x2D8, g_m2_op_saved[i]);
-    g_m2_op_n = 0;
+    if (!g_m2_on || !g_m2_hide_on || !m2_owner_any()) return 0;
+    const uint32_t o = (uint32_t)x->gpr[3], v = (uint32_t)x->gpr[4];
+    const int i = m2_entry_of(o);
+    if (i < 0) return 0;
+    m2_entry* e = &g_m2[i];
+    int k;                                            /* the view being drawn: 0 = P1's, 1 = P2's */
+    if (v && v == g_v2) k = 1;
+    else if (v && v == g_m2_v1) k = 0;
+    else if (t_in_rdrv) k = g_m2_cur_k;              /* some other view object inside the driver: the frame's */
+    else {
+        if (g_m2_gate_other++ < 4) fprintf(stderr, "[coop] menu2: widget 0x%08X of menu %d drawn outside the render driver for view 0x%08X (vt 0x%08X): left drawn\n",
+                                            o, 690 + i, v, ok(v, 4) ? rd32(v) : 0);
+        return 0;
+    }
+    if (e->gate_said++ < 2)
+        fprintf(stderr, "[coop] menu2: menu %d widget 0x%08X drawn for view 0x%08X (%s, in driver %d) -> %s\n", 690 + i, o, v,
+                v == g_v2 ? "v2" : v == g_m2_v1 ? "v1" : "other", t_in_rdrv, e->owner == k + 1 ? "drawn" : "skipped");
+    if (e->owner == k + 1) return 0;
+    e->hidden[k]++;
+    return 1;                                         /* vf43 returns nothing: skipping it draws nothing */
+}
+
+/* once a frame: the open menus still open? (closing is the game's: the owner's pad, the script) */
+static void menu2_tick(void)
+{
+    for (int i = 0; i < 2; i++) {
+        const uint32_t m = g_m2[i].menu;
+        if (!m) continue;
+        if (!ok(m, 0x370) || rd32(m) != VT_CMENU) m2_close(i, "menu object gone");
+        else if (!menu_is_open(m)) m2_close(i, "game closed it");
+    }
 }
 
 static int on_render_driver(ppu_context* c)
 {
-    if (!g_split_on || t_in_rdrv || (int)syscall(SYS_gettid) != g_game_tid || (uint32_t)c->gpr[3] != RMGR) return 0;
+    if (!g_split_on || t_in_rdrv || coop_tid() != g_game_tid || (uint32_t)c->gpr[3] != RMGR) return 0;
     const uint32_t v1 = rd32(DEF_VIEW), v2 = g_v2;
     const char* why = split_check(v1, v2);
     if (why != g_split_why) {
@@ -1064,11 +1135,10 @@ static int on_render_driver(ppu_context* c)
         wr32(DEF_VIEW, v2);
     }
     menu2_tick();
-    menu2_render_begin(k);
+    g_m2_v1 = v1; g_m2_cur_k = k;                     /* M5: the view this driver call draws */
     t_in_rdrv = 1;
     const int ran = coop_call_addr(c, 0x002D07CCu);
     t_in_rdrv = 0;
-    menu2_render_end();
     int clean = 1;
     if (k) {
         clean = rd32(RLIST) == v2 && rd32(RLIST_TAIL) == v2 && rd32(v2 + 0x2F4) == 0 && rd32(DEF_VIEW) == v2;
@@ -1184,8 +1254,11 @@ static void coop_world_reset(void)
     g_skills_log_ms = 0; g_cam_have = 0; g_yaw_have = 0;
     g_puppet_on = g_puppet_cfg; g_skills_mode = g_skills_cfg;
     /* the power menu: a new world has new objects and a loaded S (P1's loadout); P2's copy stays */
-    if (g_m2_pause_cleared && is_power_menu(g_m2_menu)) vm_base[g_m2_menu + 0x350] = g_m2_pause_saved;
-    g_m2_menu = 0; g_m2_owner = 0; g_m2_pause_cleared = 0; g_m2_nradial = 0; g_lo_in = 1;
+    for (int i = 0; i < 2; i++) {
+        if (g_m2[i].pause_cleared && is_power_menu(g_m2[i].menu)) vm_base[g_m2[i].menu + 0x350] = g_m2[i].pause_saved;
+        memset(&g_m2[i], 0, sizeof g_m2[i]);
+    }
+    g_lo_in = 1;
 }
 static void clone_wake_if_moving(ppu_context* c, uint32_t cl)
 {
@@ -1206,6 +1279,7 @@ static uint64_t g_tick_ns_sum, g_tick_n; static uint32_t g_stat_ms;
 static void publish_local(uint32_t hero)
 {
     if (!g_net_on) return;
+    if (coop_netplay_on()) { coop_netplay_publish(hero); return; }
     static float px, py, pz; static uint32_t pt; static float vx, vy, vz;
     uint32_t now = ms_now_c();
     float x = rdpos(hero, 0), y = rdpos(hero, 1), z = rdpos(hero, 2);
@@ -1223,14 +1297,14 @@ static int puppet_tick(ppu_context* c)
 {
     if (!g_puppet_on || t_in_puppet) return 0;
     uint32_t hero = g_hero;
-    if (!hero || (int)syscall(SYS_gettid) != g_game_tid) return 0;   /* one thread only: set_pos races the world update otherwise */
+    if (!hero || coop_tid() != g_game_tid) return 0;   /* one thread only: set_pos races the world update otherwise */
     menu2_tick();
     /* the hero is built while the save still loads; set_pos on an NPC the world has not
      * taken yet hangs the game. Wait until the world has been running a while. */
     if (ms_now_c() - g_hero_ms < 30000u) return 0;
     static int first = 1;
     if (first) { first = 0; fprintf(stderr, "[coop] get_pos(hero) hook live\n"); }
-    if (g_skills_log_ms && ms_now_c() - g_skills_log_ms > 5000u) { g_skills_log_ms = 0; if (g_skills_mode) { give_clone_skills(c, hero, g_puppet); if (g_mode == 1) claim_pad1(c, g_puppet); if (g_view2_on && !g_view2_done) { if (g_mode == 1) { t_in_puppet = 1; view2_setup(c, hero, g_puppet); t_in_puppet = 0; } else { g_view2_done = 1; fprintf(stderr, "[coop] view2: needs PS3RECOMP_COOP_MODE=stream: skip\n"); } } g_skills_log_ms = ms_now_c() - 3000u; g_skills_mode = 0; } log_skills(hero, g_puppet); }
+    if (g_skills_log_ms && ms_now_c() - g_skills_log_ms > 5000u) { g_skills_log_ms = 0; if (g_skills_mode) { give_clone_skills(c, hero, g_puppet); if (g_mode == 1 || coop_netplay_on()) claim_pad1(c, g_puppet); if (g_view2_on && !g_view2_done) { if (g_mode == 1) { t_in_puppet = 1; view2_setup(c, hero, g_puppet); t_in_puppet = 0; } else { g_view2_done = 1; fprintf(stderr, "[coop] view2: needs PS3RECOMP_COOP_MODE=stream: skip\n"); } } g_skills_log_ms = ms_now_c() - 3000u; g_skills_mode = 0; } log_skills(hero, g_puppet); }
     if (g_puppet && g_puppet_ref && (g_skills_log_ms == 0)) clone_wake_if_moving(c, g_puppet);
     if (g_v2) view2_log(g_puppet_ref);
     uint64_t t0_ = now_ns();
@@ -1238,6 +1312,7 @@ static int puppet_tick(ppu_context* c)
     int have = g_net_on && coop_net_remote(&rs, coop_net_now_ms());
     g_recv_on = have;
     publish_local(hero);
+    if (g_net_on && coop_netplay_on() && g_puppet_ref) { t_in_puppet = 1; coop_netplay_tick(c, hero, g_puppet_ref); t_in_puppet = 0; }
     if (g_shadow_ok && g_puppet) { if (g_pin_save) vm_base[0xA008A1u] = 1; clone_motion(hero, &rs, have, g_puppet); }   /* PS3RECOMP_COOP_PINSAVE=1: saves stay off while a clone exists */      /* every frame: the stick the clone runs on */
     g_tick_ns_sum += now_ns() - t0_; g_tick_n++;
     if (ms_now_c() - g_stat_ms >= 2000u) {
@@ -1259,12 +1334,29 @@ static int puppet_tick(ppu_context* c)
         if (g_clone_mode) { g_puppet = g_site_mode ? make_site_clone(c, hero) : 0; if (!g_puppet) g_puppet = make_clone(c, hero); }
         else g_puppet = pick_puppet(hero);
         if (g_clone_mode && !g_puppet) g_puppet_on = 0;   /* one try */
-        if (g_puppet && g_clone_mode) { g_puppet_ref = g_puppet; if (g_mode != 1) make_shadow_pad(g_puppet); log_skills(hero, g_puppet); g_skills_log_ms = ms_now_c(); }
+        if (g_puppet && g_clone_mode) {
+            g_puppet_ref = g_puppet; if (g_mode != 1 && !coop_netplay_on()) make_shadow_pad(g_puppet);
+            /* the site spawn leaves the clone at the level's hero spawn point, often under the
+             * ground here: left alone (net mode had no leash) it fell, died, and a dying CHero
+             * restarts the world for both players. Put it beside the hero at once. */
+            place_clone(c, hero, g_puppet, 250.0f);
+            fprintf(stderr, "[coop] clone placed beside the hero at spawn -> z %.0f ground 0x%08X\n", rdpos(g_puppet, 2), rd32(g_puppet + 0x390));
+            log_skills(hero, g_puppet); g_skills_log_ms = ms_now_c();
+        }
         if (g_puppet) fprintf(stderr, "[coop] puppet = NPC 0x%08X vt=0x%08X\n", g_puppet, rd32(g_puppet));
         return 0;
     }
     if (rd32(g_puppet) < 0x800000 || rd32(g_puppet) > 0x940000) { g_puppet = 0; return 0; }
     if (g_mode == 1) { stream_leash(c, hero, g_puppet); return 0; }
+    if (coop_netplay_on()) {   /* net M1: coop_netplay_tick follows and snaps, every tick */
+        /* until the link drives it, and whenever it falls under the map, keep it beside the hero */
+        float dz = rdpos(g_puppet, 2) - rdpos(hero, 2);
+        if (dz < -800.0f && rd32(g_puppet + 0x390) == 0) {
+            place_clone(c, hero, g_puppet, 250.0f);
+            fprintf(stderr, "[coop net] clone fell %.0f cm below the hero with no ground: put back beside the hero\n", -dz);
+        }
+        return 0;
+    }
     /* The thread's own context, saved and put back: a copy is a second "thread" to the
      * atomics layer (reservations, SPU coherence marks) and left the main loop spinning. */
     ppu_context saved = *c;
@@ -1318,7 +1410,7 @@ static void* probe(void* arg)
      * PS3RECOMP_COOP_HERO_DUMP=1 brings them back. */
     { const char* d = getenv("PS3RECOMP_COOP_HERO_DUMP"); if (!(d && d[0] == '1')) return NULL; }
     for (;;) {
-        usleep(500000);
+        coop_sleep_us(500000);
         if (!vm_base) continue;
         uint32_t h = g_hero;
         if (h && ok(h, 0x2BC0)) { fprintf(stderr, "[coop] hero 0x%08X\n", h); dump_vecs("hero", h, 0x80, 0xD0); }
@@ -1331,8 +1423,8 @@ static void* probe(void* arg)
 __attribute__((constructor)) static void coop_register(void)
 {
     { const char* m = getenv("PS3RECOMP_COOP_MODE");
-      if (m && !strcmp(m, "stream")) { g_mode = 1; setenv("PS3RECOMP_COOP_PROBE", "1", 1); setenv("PS3RECOMP_COOP_PUPPET", "1", 1); setenv("PS3RECOMP_COOP_CLONE", "1", 1); setenv("PS3RECOMP_COOP_SKILLS", "1", 1); }
-      else if (m && !strcmp(m, "net")) { g_mode = 2; setenv("PS3RECOMP_COOP_PROBE", "1", 1); setenv("PS3RECOMP_COOP_PUPPET", "1", 1); setenv("PS3RECOMP_COOP_CLONE", "1", 1); setenv("PS3RECOMP_COOP_SKILLS", "1", 1); } }
+      if (m && !strcmp(m, "stream")) { g_mode = 1; coop_setenv("PS3RECOMP_COOP_PROBE", "1"); coop_setenv("PS3RECOMP_COOP_PUPPET", "1"); coop_setenv("PS3RECOMP_COOP_CLONE", "1"); coop_setenv("PS3RECOMP_COOP_SKILLS", "1"); }
+      else if (m && !strcmp(m, "net")) { g_mode = 2; coop_setenv("PS3RECOMP_COOP_PROBE", "1"); coop_setenv("PS3RECOMP_COOP_PUPPET", "1"); coop_setenv("PS3RECOMP_COOP_CLONE", "1"); coop_setenv("PS3RECOMP_COOP_SKILLS", "1"); } }
     const char* e = getenv("PS3RECOMP_COOP_PROBE");
     if (!e || e[0] != '1') return;
     fprintf(stderr, "[coop] observers registered\n");
@@ -1381,7 +1473,9 @@ __attribute__((constructor)) static void coop_register(void)
           ppu_native_register(0x001BADB8u, on_menu_open);
           ppu_native_register(0x00084A90u, on_clock_slot);
           ppu_native_register(0x002C4A20u, on_radial_open);
-          fprintf(stderr, "[coop] menu2: on (power menu 690/691 per player: owner's pad, clock slots 0x%05X held at 1.0 while open, own loadout %s, hidden in the other half %s)\n",
+          ppu_native_register(0x001BA9D8u, on_cmenu_activate);
+          ppu_native_register(0x00426A70u, on_uno_draw);
+          fprintf(stderr, "[coop] menu2: on (power menu 690/691 per player: owner's pad, clock slots 0x%05X held at 1.0 while open, own loadout %s, skipped in the other view %s)\n",
                   g_m2_slot_mask, g_m2_loadout_on ? "on" : "off", g_m2_hide_on ? "on" : "off");
       } }
     ppu_native_register(0x001E0900u, on_npc_ctor);

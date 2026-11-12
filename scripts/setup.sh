@@ -34,5 +34,6 @@ if [ ! -f "$DIR/libs/thirdparty/imgui/imgui.cpp" ]; then
 fi
 
 python3 -m venv "$ROOT/.venv"
-"$ROOT/.venv/bin/pip" install --quiet -r "$DIR/requirements.txt"
+pip="$ROOT/.venv/bin/pip"; [ -x "$pip" ] || pip="$ROOT/.venv/Scripts/pip.exe"   # a venv made by a Windows Python
+"$pip" install --quiet -r "$DIR/requirements.txt"
 echo "toolkit ready: $DIR (python: $ROOT/.venv)"

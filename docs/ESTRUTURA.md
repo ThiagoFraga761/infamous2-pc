@@ -128,10 +128,12 @@ não precisa dele:
 
 | Job | O que faz | Bloqueia? |
 |---|---|---|
-| `hygiene` | `check_clean --tracked`, sintaxe dos scripts, Python compila, patch sem binário | sim |
-| `toolkit-linux` | ps3recomp no commit fixado + o patch, build com Vulkan, testes do walker, do runtime SPU e das opções, cenas Vulkan sob a validation layer (lavapipe) | sim |
-| `toolkit-windows` | biblioteca do toolkit com o patch (MinGW-w64, o caminho Windows do próprio toolkit) | sim |
-| `toolkit-macos` | biblioteca do toolkit com o patch (arm64) | sim |
+| `hygiene` | `check_clean --tracked`, sintaxe dos scripts (e do `.ps1`), YAML, Python compila, patch sem binário | sim |
+| `toolkit-linux` | ps3recomp no commit fixado + o patch, build com Vulkan, testes do walker, do runtime SPU, cenas Vulkan sob a validation layer (lavapipe); fontes do port sem o lift (`work/port/liftless`) com o mod de co-op OFF e ON, `settings_test` e `coop_net_test`; artefatos | sim |
+| `toolkit-windows` | biblioteca do toolkit com o patch (MinGW-w64); fontes do port sem o lift com Vulkan + UI, co-op OFF e ON, `coop_net_test`; artefatos | sim |
+| `toolkit-macos` | biblioteca do toolkit com o patch (arm64, backend Metal conferido); fontes do port sem o lift, co-op OFF e ON, testes; artefatos | sim |
+| `kit` | o kit de build por sistema (`scripts/kit/make_kit.sh`): fontes, ps3recomp com o patch e ImGui, os scripts `build-from-my-disc.*`; nada do jogo | sim |
+| `release` | numa tag `v*`, anexa os três kits a um release do GitHub | só em tag |
 | `game` | build completo e `run_all.sh` num runner **seu**, que tenha o lift; só roda com a variável `SELF_HOSTED_BUILD=true` e um runner com o label `ps3-lift` | só se ligado |
 
 Windows e macOS provam que o toolkit com o patch compila e linka lá. Rodar o

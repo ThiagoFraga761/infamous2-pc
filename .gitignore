@@ -17,6 +17,7 @@
 !/work/play.sh
 !/work/coop-pc.sh
 !/work/coop-rog.sh
+!/work/coop-stream.sh
 !/work/port/
 !/work/tools/
 !/work/tests/
@@ -30,6 +31,13 @@
 !/work/port/native_passes.c
 !/work/port/re_trace.c
 !/work/port/coop.c
+!/work/port/coop_net.c
+!/work/port/coop_net.h
+!/work/port/coop_follow.c
+!/work/port/coop_follow.h
+!/work/port/coop_netplay.c
+!/work/port/coop_compat.h
+!/work/port/liftless/
 !/work/port/ppu_native.cpp
 !/work/port/ppu_native.h
 !/work/port/job2025_kernels_native.c
@@ -48,6 +56,8 @@
 !/work/port/tests/
 /work/port/tests/*
 !/work/port/tests/*.cpp
+!/work/port/tests/coop_net_test.c
+!/work/port/tests/run_coop_net_test.sh
 !/work/port/tools/
 /work/port/tools/*
 !/work/port/tools/spu_cc.sh

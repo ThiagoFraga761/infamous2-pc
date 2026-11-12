@@ -5,10 +5,13 @@
 #
 #   scripts/check_clean.sh            staged files (pre-commit)
 #   scripts/check_clean.sh --tracked  all tracked files (pre-push, CI)
+#   ... | scripts/check_clean.sh --list  the paths on stdin (the builder kit)
 set -u
 cd "$(git rev-parse --show-toplevel)" || exit 2
 if [ "${1:-}" = "--tracked" ]; then
     files=$(git ls-files)
+elif [ "${1:-}" = "--list" ]; then
+    files=$(cat)                       # paths from stdin (scripts/kit/make_kit.sh)
 else
     files=$(git diff --cached --name-only --diff-filter=ACMR)
 fi

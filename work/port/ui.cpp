@@ -1101,6 +1101,7 @@ static void env_put(const char* name, const char* value)
 #endif
 }
 
+#ifdef INFAMOUS_COOP
 /* ---- co-op split screen (PS3RECOMP_COOP_SPLIT=1 with VIEW2, port/coop.c) ----
  * Each player gets half the window, top and bottom, so the picture wanted is the WINDOW's width
  * over half its height. The monitor read below is not that window: under niri (XWayland) the
@@ -1197,9 +1198,14 @@ void port_split_wait_shape(void)
     }
     while (s_split_shape.load() != 2) std::this_thread::sleep_for(std::chrono::milliseconds(1));
 }
+#else
+/* Without the co-op mod (CMake INFAMOUS_COOP) there is no split screen to shape. */
+void port_split_wait_shape(void) {}
+#endif /* INFAMOUS_COOP */
 
 void port_resolve_aspect_auto(void)
 {
+#ifdef INFAMOUS_COOP
     if (split_wanted()) {
         const char* win = getenv("PS3RECOMP_VK_WINDOW");
         if (win && win[0] && win[0] != '0') {
@@ -1210,6 +1216,7 @@ void port_resolve_aspect_auto(void)
         }
         return;
     }
+#endif
     const char* rt = getenv("PS3RECOMP_RT_ASPECT");
     const char* fa = getenv("PS3RECOMP_ASPECT");
     const bool rt_auto = rt && !strcmp(rt, "auto"), fa_auto = fa && !strcmp(fa, "auto");

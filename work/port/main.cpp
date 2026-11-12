@@ -59,6 +59,15 @@
 #include <sys/wait.h>
 #include <unistd.h>
 extern char** environ;
+/* Names the calling thread. macOS has only the one-argument form. */
+static inline void port_thread_name(const char* n)
+{
+#ifdef __APPLE__
+    pthread_setname_np(n);
+#else
+    pthread_setname_np(pthread_self(), n);
+#endif
+}
 #else
 #include <direct.h>     /* _mkdir */
 #include <errno.h>
@@ -103,6 +112,10 @@ extern int32_t g_sys_process_exit_code;
 
 /* Host-provided symbols the runtime and the HLE libraries link against. */
 uint8_t* vm_base = nullptr;
+#ifdef INFAMOUS_COOP
+/* The co-op mod (CMake -DINFAMOUS_COOP=ON, port/coop*.c, docs/coop/MOD_BUILD.md):
+ * coop_start, and the lifted functions its hooks call, which only this TU can
+ * name -- the lift's symbols have C++ linkage. */
 extern "C" void coop_start(void);
 /* a lifted function that ends in a tail jump leaves it in g_trampoline_fn for its caller to run */
 extern "C" PPU_THREAD_LOCAL void (*g_trampoline_fn)(void*);
@@ -156,6 +169,7 @@ extern "C" int coop_call_addr(struct ppu_context* c, uint32_t addr)
     COOP_DRAIN(c);
     return 1;
 }
+#endif /* INFAMOUS_COOP */
 extern uint32_t ppu_vm_size;                  /* ppu_loader.cpp: the OOB guard */
 
 /* Guest-callback dispatch. g_ps3_guest_caller is the hook the HLE runtime
@@ -344,7 +358,7 @@ static void* stall_watch(void*)
     if (ms <= 0 || !dir || !*dir) return NULL;
     const char* fdir = getenv("PS3_FREEZE_DIR");
     if (!fdir || !*fdir) fdir = dir;
-    pthread_setname_np(pthread_self(), "stall-watch");
+    port_thread_name("stall-watch");
     unsigned last = 0;
     unsigned long long since = ps3_qpc_us();
     int armed = 1, n = 0, late_due = 0;
@@ -660,7 +674,7 @@ static log_pump s_logs[2];            /* stdout, stderr */
 static void* log_reader(void* arg)
 {
     log_pump* L = (log_pump*)arg;
-    pthread_setname_np(pthread_self(), "log-read");
+    port_thread_name("log-read");
     char b[65536];
     for (;;) {
         const ssize_t n = read(L->in, b, sizeof b);
@@ -676,7 +690,7 @@ static void* log_reader(void* arg)
 static void* log_writer(void* arg)
 {
     log_pump* L = (log_pump*)arg;
-    pthread_setname_np(pthread_self(), "log-write");
+    port_thread_name("log-write");
     std::string out;
     for (;;) {
         pthread_mutex_lock(&L->lock);
@@ -737,8 +751,14 @@ static void log_pump_start(void)
          * binary again, and the pipe would outlive the threads that empty it --
          * the new process logged into a pipe nobody read. */
         int fds[2];
+#ifdef __APPLE__   /* no pipe2, no pipe sizing */
+        if (pipe(fds) != 0) return;
+        fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+        fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+#else
         if (pipe2(fds, O_CLOEXEC) != 0) return;
         fcntl(fds[1], F_SETPIPE_SZ, 1 << 20);
+#endif
         s_logs[i].out = fcntl(fd, F_DUPFD_CLOEXEC, 0);
         s_logs[i].in = fds[0];
         dup2(fds[1], fd);
@@ -978,8 +998,14 @@ int main(int argc, char** argv)
      * until the title registers its vblank and flip handlers during init. */
     g_ps3_guest_caller = harness_guest_caller;
     CreateThread(NULL, 4u * 1024 * 1024, frame_clock, NULL, 0, NULL);
+#ifdef INFAMOUS_COOP
     port_split_wait_shape();   /* co-op split screen: the halves' shape from the real window */
     coop_start();
+#else
+    if (const char* m = getenv("PS3RECOMP_COOP_MODE"))
+        if (*m) fprintf(stderr, "[coop] PS3RECOMP_COOP_MODE=%s, but this build has no co-op mod "
+                                "(configure with -DINFAMOUS_COOP=ON)\n", m);
+#endif
 #ifndef _WIN32
     { pthread_t sw; if (pthread_create(&sw, NULL, stall_watch, NULL) == 0) pthread_detach(sw); }
 #endif
