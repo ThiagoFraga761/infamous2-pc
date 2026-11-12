@@ -39,3 +39,21 @@ guardado antes e restaurado depois, num ponto limpo do laço principal.
 
 PC e ROG viram um ao outro andando, como um civil deslizando em pose.
 Falta: animação, aparência do Cole, direção, e tudo que não é posição.
+
+## Como chegar a um Cole de verdade (lido do código, nada testado)
+
+- `CHero::Create` (0x6BCEE4) é fábrica simples: `Create(heap)` aloca 0x2BC0 bytes
+  com `func_000AE198(heap, size, align)` e chama o construtor (0x14E914). Um
+  `CHero` assim nasce vazio: modelo, esqueleto e poderes vêm das propriedades
+  que o carregador do nível grava depois (`set_*`). O construtor não grava
+  nenhum global de herói.
+- `CDoppelganger` (WRAP/UNWRAP, ADD_JOINT_MAP, ADD_PARADIGM) é o mecanismo de
+  retarget de esqueleto do jogo. `CIceShell::set_DOPPELGANGER` e
+  `CPlagueManager::set_DOPPELGANGER_FACTORY` mostram que o jogo já faz um
+  segundo personagem copiar a pose do Cole.
+- Caminhos possíveis para o Cole remoto: (a) um `CHero` extra preenchido
+  copiando as propriedades do herói local; (b) um `CNpc` com o modelo do Cole,
+  recebendo a pose pela rede via `CDoppelganger`; (c) trocar o pacote de
+  personagem (`CWaitCharPacks`) do NPC fantoche.
+- Animação do herói por rede: o estado não saiu da correlação com a velocidade
+  (só contadores). Precisa ler `CAnimation` (`set_CURRENT_CLIP`, `set_MASTER_SPEED`).
