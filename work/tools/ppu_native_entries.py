@@ -84,7 +84,15 @@ PROBES = [
     0x00221DC0,     # CPoleSkill::vf5
     0x002218E0,     # CPoleSkill::vf6
     0x002218D8,     # CPoleSkill helper
+    0x002D07CC,     # the frame's render driver (co-op split screen M2: v2 swapped in on odd frames, port/coop.c)
     0x00101A88,     # pair list push_back with no bound (co-op: the site-spawned clone overflowed 0x9D66A0, docs/coop/SITE_SPAWN_CRASH.md)
+    0x004C223C,     # script native 0x9AF "the hero" (co-op F1: P2's scripts get P2, docs/coop/CLONE_INPUT_BLEED.md)
+    0x004DCB90,     # TRIGGER_POWER          (co-op O0 observer, PS3RECOMP_COOP_BLEED=1)
+    0x004DCB4C,     # FIRE_CURRENT_POWER
+    0x004DCB28,     # UNTRIGGER_CURRENT_POWER
+    0x004E3B8C,     # CParticleSystem.trigger
+    0x004566C0,     # CLightningWrap.IS_ACTIVE
+    0x0014BB94,     # CHero::vf49 damage taken
 ]
 
 # func_00314BC8's inner loop, ~85% of the function and ~5% of the main thread

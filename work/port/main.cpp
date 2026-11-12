@@ -127,12 +127,26 @@ extern "C" int coop_call_addr(struct ppu_context* c, uint32_t addr)
     switch (addr) {
     case 0x00158998u: func_00158998(c); break;   /* CHeroSite spawn: (out, site) */
     case 0x001B023Cu: func_001B023C(c); break;   /* x belongs to h */
+    case 0x004C223Cu: func_004C223C(c); break;   /* script native 0x9AF: the hero */
     case 0x001B1AC8u: func_001B1AC8(c); break;   /* UNSPAWN */
     case 0x0022A174u: func_0022A174(c); break;   /* CBarSkill::vf5 */
     case 0x00228A68u: func_00228A68(c); break;   /* CBarSkill::vf8 */
     case 0x00221DC0u: func_00221DC0(c); break;   /* CPoleSkill::vf5 */
     case 0x002218E0u: func_002218E0(c); break;   /* CPoleSkill::vf6 */
     case 0x002218D8u: func_002218D8(c); break;
+    /* split screen E1 (docs/coop/SPLIT_SCREEN.md A1..A4) */
+    case 0x006A4D74u: func_006A4D74(c); break;   /* spawn block for func_002CFF24 (desc 0x9634E0), no args -> r3 */
+    case 0x006A6B50u: func_006A6B50(c); break;   /* spawn block for CPo::vf75 (desc 0x9637A0), no args -> r3 */
+    case 0x001B2614u: func_001B2614(c); break;   /* block ref++ (+0xC) */
+    case 0x001B2624u: func_001B2624(c); break;   /* block release */
+    case 0x0043E250u: func_0043E250(c); break;   /* CView::set_joyid(view, joyid) */
+    case 0x0035EA8Cu: func_0035EA8C(c); break;   /* take view out of the render list (mgr, view) */
+    case 0x00076D14u: func_00076D14(c); break;   /* CCmStandard subject: stw r4,0x11C(r3) */
+    case 0x00086B20u: func_00086B20(c); break;   /* bind camera to view (cam, view) */
+    /* split screen M2 (A-alt): the frame's render driver, run by coop.c's wrap with v2 swapped in */
+    case 0x002D07CCu: func_002D07CC(c); break;   /* render driver (mgr 0xA26C80) */
+    case 0x00440808u: func_00440808(c); break;   /* CView::vf21: the view's per-frame snapshot (view) */
+    case 0x0043E370u: func_0043E370(c); break;   /* CView::SetFov(view, f1), through ppu_native's wrap */
     default: return 0;
     }
     COOP_DRAIN(c);
@@ -960,6 +974,7 @@ int main(int argc, char** argv)
      * until the title registers its vblank and flip handlers during init. */
     g_ps3_guest_caller = harness_guest_caller;
     CreateThread(NULL, 4u * 1024 * 1024, frame_clock, NULL, 0, NULL);
+    port_split_wait_shape();   /* co-op split screen: the halves' shape from the real window */
     coop_start();
 #ifndef _WIN32
     { pthread_t sw; if (pthread_create(&sw, NULL, stall_watch, NULL) == 0) pthread_detach(sw); }

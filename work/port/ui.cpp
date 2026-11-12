@@ -9,6 +9,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <thread>
 
 #ifdef PS3RECOMP_UI
 
@@ -1097,8 +1101,115 @@ static void env_put(const char* name, const char* value)
 #endif
 }
 
+/* ---- co-op split screen (PS3RECOMP_COOP_SPLIT=1 with VIEW2, port/coop.c) ----
+ * Each player gets half the window, top and bottom, so the picture wanted is the WINDOW's width
+ * over half its height. The monitor read below is not that window: under niri (XWayland) the
+ * full-screen window lands on whichever output the compositor picks, and a live run read a
+ * 1080x1920 portrait monitor while the window was 3440x1440 -- 16:9 targets, stretched across a
+ * 4.8:1 half. So with a window the shape comes from the real swapchain: the Vulkan backend calls
+ * rsx_window_shape_hook right after creating it, before anything sizes a target, and main waits
+ * for it (port_split_wait_shape) before any other thread runs, so the environment is written
+ * with no reader.
+ *
+ * Set (each only when not set by hand; "auto" counts as not set):
+ *   PS3RECOMP_RT_ASPECT / PS3RECOMP_ASPECT  the half's WxH when wider than 16:9 (else 16:9 with
+ *                                           bars), so the targets and both cameras (the SetFov
+ *                                           wrap's force_a; coop.c makes sure v2 goes through it)
+ *                                           take that shape
+ *   PS3RECOMP_RES_SCALE_Y                   rows/720, rows = half height x supersampling, the
+ *                                           supersampling being the one the player's own scale
+ *                                           gives a full-screen picture on this window
+ *                                           (720 x PS3RECOMP_RES_SCALE / window height), 1..2
+ * PS3RECOMP_COOP_SPLIT_SS=<k>      supersampling per half instead (0.5..3; 1 = the half's pixels)
+ * PS3RECOMP_COOP_SPLIT_MAXASPECT   narrower halves (e.g. 32:9), pillarboxed, for fewer draws */
+static std::atomic<int> s_split_shape{0};   /* 0 not wanted, 1 waiting for the window, 2 done */
+
+static bool split_wanted(void)
+{
+    const char* sp = getenv("PS3RECOMP_COOP_SPLIT");
+    const char* v2 = getenv("PS3RECOMP_COOP_VIEW2");
+    return sp && sp[0] == '1' && v2 && v2[0] == '1';
+}
+static bool env_unset_or_auto(const char* name)
+{
+    const char* v = getenv(name);
+    return !v || !*v || !strcmp(v, "auto");
+}
+
+static void split_apply_shape(int W, int H, const char* from)
+{
+    int w = W, h = H / 2;
+    if (const char* m = getenv("PS3RECOMP_COOP_SPLIT_MAXASPECT")) {
+        double a = atof(m);
+        const char* sep = strpbrk(m, ":/x");
+        if (sep && atof(sep + 1) > 0) a /= atof(sep + 1);
+        if (a > 16.0 / 9.0 && (double)w > h * a) w = (int)(h * a + 0.5);
+    }
+    const bool wide = (long long)w * 900 > (long long)h * 1616;
+    char v[32];
+    snprintf(v, sizeof v, "%dx%d", w, h);
+    if (env_unset_or_auto("PS3RECOMP_RT_ASPECT")) env_put("PS3RECOMP_RT_ASPECT", wide ? v : nullptr);
+    if (env_unset_or_auto("PS3RECOMP_ASPECT")) env_put("PS3RECOMP_ASPECT", wide ? v : nullptr);
+    /* The picture's rows: wide, the half's height; narrower than 16:9, the height a 16:9 picture
+     * as wide as the half has. Times the supersampling. */
+    const int rows_fit = wide ? h : (int)((long long)w * 9 / 16);
+    double ss = 0.0;
+    if (const char* e = getenv("PS3RECOMP_COOP_SPLIT_SS")) ss = atof(e);
+    if (!(ss > 0.0)) {
+        const char* sc = getenv("PS3RECOMP_RES_SCALE");
+        const double scale = sc && atof(sc) > 0 ? atof(sc) : 1.0;
+        ss = 720.0 * scale / (double)H;
+        if (ss < 1.0) ss = 1.0;
+        if (ss > 2.0) ss = 2.0;
+    }
+    if (ss < 0.5) ss = 0.5;
+    if (ss > 3.0) ss = 3.0;
+    const int rows = (int)(rows_fit * ss + 0.5);
+    if (!getenv("PS3RECOMP_RES_SCALE_Y")) {
+        char y[32];
+        snprintf(y, sizeof y, "%d/720", rows > 0 ? rows : 720);
+        env_put("PS3RECOMP_RES_SCALE_Y", y);
+    }
+    fprintf(stderr, "[ui] split screen (%s %dx%d): each half %s%s, %d rows (x%.2f), RT_ASPECT %s, ASPECT %s, RES_SCALE_Y %s\n",
+            from, W, H, v, wide ? "" : " (narrower than 16:9: 16:9 with bars)", rows, ss,
+            getenv("PS3RECOMP_RT_ASPECT") ? getenv("PS3RECOMP_RT_ASPECT") : "16:9",
+            getenv("PS3RECOMP_ASPECT") ? getenv("PS3RECOMP_ASPECT") : "16:9", getenv("PS3RECOMP_RES_SCALE_Y"));
+}
+
+extern "C" void rsx_window_shape_hook(uint32_t w, uint32_t h)
+{
+    int want = 1;
+    if (!s_split_shape.compare_exchange_strong(want, 3)) return;   /* not waiting, or main gave up */
+    split_apply_shape((int)w, (int)h, "window");
+    s_split_shape.store(2);
+}
+
+void port_split_wait_shape(void)
+{
+    if (s_split_shape.load() != 1) return;
+    for (int i = 0; i < 1500 && s_split_shape.load() != 2; i++)   /* 15 s */
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    int want = 1;
+    if (s_split_shape.compare_exchange_strong(want, 3)) {   /* no window came: a 16:9 one */
+        fprintf(stderr, "[ui] split screen: no window shape in 15 s\n");
+        split_apply_shape(1920, 1080, "assumed");
+        s_split_shape.store(2);
+    }
+    while (s_split_shape.load() != 2) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+}
+
 void port_resolve_aspect_auto(void)
 {
+    if (split_wanted()) {
+        const char* win = getenv("PS3RECOMP_VK_WINDOW");
+        if (win && win[0] && win[0] != '0') {
+            s_split_shape.store(1);
+            fprintf(stderr, "[ui] split screen: the halves take the window's shape when it opens\n");
+        } else {
+            split_apply_shape(1920, 1080, "no window, assumed");
+        }
+        return;
+    }
     const char* rt = getenv("PS3RECOMP_RT_ASPECT");
     const char* fa = getenv("PS3RECOMP_ASPECT");
     const bool rt_auto = rt && !strcmp(rt, "auto"), fa_auto = fa && !strcmp(fa, "auto");

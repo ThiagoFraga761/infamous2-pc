@@ -303,6 +303,94 @@ static int on_pair_push(ppu_context* x)
     return 1;
 }
 
+/* ---- CLONE_INPUT_BLEED.md O0 observers (PS3RECOMP_COOP_BLEED=1, read-only) ---- */
+#define VMSTK_DATA 0x9BF770u   /* func_00076AE0/76B08 on 0x9BF760: running script VMs {data, count} */
+#define VMSTK_N    0x9BF774u
+static uint32_t script_self(void)
+{
+    uint32_t n = rd32(VMSTK_N), data = rd32(VMSTK_DATA);
+    if (!n || n > 64 || !ok(data + 4 * (n - 1), 4)) return 0;
+    uint32_t vm = rd32(data + 4 * (n - 1));
+    return ok(vm, 8) ? rd32(vm + 4) : 0;
+}
+/* 2 = the clone's world (H2, an object of its container, or parented under one), 1 = hero 1's, 0 = other */
+static int world_of(uint32_t o)
+{
+    for (int i = 0; i < 8 && ok(o, 0x60); i++) {
+        if (g_puppet_ref && o == g_puppet_ref) return 2;
+        if (o == g_hero) return 1;
+        uint32_t x = rd32(o + 0x18);
+        if (ok(x, 0x20)) {
+            uint32_t c = rd32(x + 0x1C);
+            if (g_site_c2 && c == g_site_c2) return 2;
+            if (g_hero && c == rd32(rd32(g_hero + 0x18) + 0x1C)) return 1;
+        }
+        o = rd32(o + 0x1C);                       /* parent */
+    }
+    return 0;
+}
+static const char* W[3] = { "lvl", "P1", "P2" };
+static int obs_event(ppu_context* x)
+{
+    uint32_t id = (uint32_t)x->gpr[4];
+    if (id < 2083 || id > 2085 || !g_puppet_ref) return 0;
+    uint32_t o = (uint32_t)x->gpr[3], a = (uint32_t)x->gpr[7];
+    uint32_t own = ok(a, 8) && ok(rd32(a), 4) ? rd32(rd32(a)) : 0, pk = ok(a, 8) && ok(rd32(a + 4), 4) ? rd32(rd32(a + 4)) : 0;
+    fprintf(stderr, "[bleed] ev %u to 0x%08X(%s) owner 0x%08X(%s) powerk %d lr=0x%08X\n",
+            id, o, W[world_of(o)], own, W[world_of(own)], (int)pk, (uint32_t)x->lr);
+    return 0;
+}
+static uint32_t g_hero_asks[3];
+static int obs_hero_native(ppu_context* x)
+{
+    if (!g_hero) return 0;
+    uint32_t s = script_self(); int w = world_of(s);
+    if (g_hero_asks[w]++ < 40 || t_in_spawn)
+        fprintf(stderr, "[bleed] script asks the hero: self 0x%08X vt 0x%08X (%s) spawn %d global 0x%08X\n",
+                s, ok(s, 4) ? rd32(s) : 0, W[w], t_in_spawn, rd32(0xA011A4u));
+    return 0;
+}
+static int obs_gun_call(ppu_context* x)
+{
+    uint32_t sk = (uint32_t)x->gpr[3], own = ok(sk, 0x20) ? rd32(sk + 0x1C) : 0, s = script_self();
+    if (!g_puppet_ref) return 0;
+    fprintf(stderr, "[bleed] gun call lr=0x%08X gun of 0x%08X(%s) by self 0x%08X(%s)\n",
+            (uint32_t)x->lr, own, W[world_of(own)], s, W[world_of(s)]);
+    return 0;
+}
+static int obs_fx(ppu_context* x)
+{
+    uint32_t o = (uint32_t)x->gpr[3]; int w = world_of(o);
+    if (!g_puppet_ref || !w) return 0;
+    uint32_t s = script_self();
+    fprintf(stderr, "[bleed] fx 0x%08X vt 0x%08X (%s) by self 0x%08X(%s)\n", o, rd32(o), W[w], s, W[world_of(s)]);
+    return 0;
+}
+static int obs_damage(ppu_context* x)
+{
+    uint32_t h = (uint32_t)x->gpr[3];
+    if (g_puppet_ref && (h == g_hero || h == g_puppet_ref))
+        fprintf(stderr, "[bleed] damage to %s lr=0x%08X\n", h == g_hero ? "P1" : "P2", (uint32_t)x->lr);
+    return 0;
+}
+
+/* CLONE_INPUT_BLEED.md F1: script native 0x9AF (func_004C223C) returns "the hero". A script of
+ * P2's container asking it got hero 1 and acted on him; give it the caller's own hero. */
+static __thread int t_hero_native;
+static uint32_t g_hero_redirects;
+static int on_get_hero(ppu_context* x)
+{
+    uint32_t cl = g_puppet_ref, h1 = rd32(0xA011A4u);
+    if (t_hero_native || !cl || h1 != g_hero || world_of(script_self()) != 2) return 0;
+    uint64_t lr = x->lr;
+    { uint32_t be = __builtin_bswap32(cl); memcpy(vm_base + 0xA011A4u, &be, 4); }
+    t_hero_native = 1; coop_call_addr(x, 0x004C223Cu); t_hero_native = 0;
+    { uint32_t be = __builtin_bswap32(h1); memcpy(vm_base + 0xA011A4u, &be, 4); }
+    x->lr = lr;
+    if (g_hero_redirects++ < 20) fprintf(stderr, "[coop] script of P2 asked for the hero: gave P2 (%u)\n", g_hero_redirects);
+    return 1;
+}
+
 /* G1 (CLONE_POWERS.md P3): "x belongs to h" is asked with h = the global hero for bullets,
  * ammo and damage records. Ask again with the clone so P2's hits count as the hero's. */
 static __thread int t_own;
@@ -515,12 +603,355 @@ static void claim_pad1(ppu_context* c, uint32_t cl)
     fprintf(stderr, "[coop] stream: clone claimed pad 1 -> +2B4=0x%08X joyid=%d\n", rd32(cl + 0x2B4), (int)rd32(cl + 0x2BC));
 }
 
+/* ---- split screen E1 (docs/coop/SPLIT_SCREEN.md section 7, milestone M0), PS3RECOMP_COOP_VIEW2=1 ----
+ * A second CView on pad 1 and a second camera following the clone, kept out of the render list:
+ * nothing on screen changes, the clone's stick becomes relative to cam2. Every step checks what it
+ * reads and stops with a log line instead of going on with unexpected state. */
+#define RMGR        0xA26C80u     /* render manager */
+#define DEF_VIEW    0xA32EB8u     /* [mgr+0xC238] default view */
+#define RLIST       0xA32EC0u     /* [mgr+0xC240] render list head (link view+0x2F4) */
+#define RARRAY      0xA3326Cu     /* array of view+0x60, count 0xA33270, capacity 0xA33278 */
+#define VT_CVIEW    0x8F0FD0u
+#define VT_CCMSTD   0x8D7F18u
+#define VT_CHERO    0x8DD9F8u
+#define GAME_TOC    0x973528u
+static int g_view2_on;
+static uint32_t g_v2, g_cam2, g_view2_ms;
+static int g_view2_done;          /* one try per world */
+static volatile int g_view2_ready; /* A1..A4 all went through: v2 is on pad 1 with cam2 bound */
+
+/* a lifted function with r3..r5, the thread's context saved and put back; returns r3 */
+static uint32_t v2_call(ppu_context* c, uint32_t addr, uint32_t a, uint32_t b, uint32_t d)
+{
+    ppu_context saved = *c;
+    c->gpr[2] = GAME_TOC; c->gpr[3] = a; c->gpr[4] = b; c->gpr[5] = d;
+    uint32_t r = 0;
+    if (addr == 0x001B2494u) { coop_call_spawn(c); r = (uint32_t)c->gpr[3]; }
+    else if (coop_call_addr(c, addr)) r = (uint32_t)c->gpr[3];
+    else fprintf(stderr, "[coop] view2: 0x%08X is not in coop_call_addr\n", addr);
+    *c = saved;
+    return r;
+}
+static int in_render_list(uint32_t v, int* count)
+{
+    int n = 0, hit = 0;
+    for (uint32_t x = rd32(RLIST); x && n < 16 && ok(x, 0x300); x = rd32(x + 0x2F4), n++) if (x == v) hit = 1;
+    if (count) *count = n;
+    return hit;
+}
+static void v2_hold(uint32_t o) { wr32(o + 4, rd32(o + 4) + 1); }   /* the +4 refcount, as func_002CFF24 holds the default view */
+
+/* spawn one object the way func_002CFF24 / CPo::vf75 do: alloc block (descriptor), ref it, optional
+ * +0x10 record id, func_001B2494(block, 0, 0), release the block */
+static uint32_t v2_spawn(ppu_context* c, const char* tag, uint32_t desc, uint32_t alloc_fn, uint32_t rec_id)
+{
+    if (rd32(desc) != alloc_fn || rd32(desc + 4) != GAME_TOC) {
+        fprintf(stderr, "[coop] view2: %s descriptor 0x%08X = 0x%08X/0x%08X, expected 0x%08X/0x%08X: skip\n", tag, desc, rd32(desc), rd32(desc + 4), alloc_fn, GAME_TOC);
+        return 0;
+    }
+    uint32_t blk = v2_call(c, alloc_fn, 0, 0, 0);
+    if (!ok(blk, 0x34)) { fprintf(stderr, "[coop] view2: %s block alloc gave 0x%08X: skip\n", tag, blk); return 0; }
+    v2_call(c, 0x001B2614u, blk, 0, 0);
+    if (rec_id) wr32(blk + 0x10, rec_id);
+    uint32_t o = v2_call(c, 0x001B2494u, blk, 0, 0);
+    v2_call(c, 0x001B2624u, blk, 0, 0);
+    fprintf(stderr, "[coop] view2: %s block 0x%08X -> obj 0x%08X vt 0x%08X\n", tag, blk, o, ok(o, 4) ? rd32(o) : 0);
+    return o;
+}
+
+static void view2_setup(ppu_context* c, uint32_t h1, uint32_t cl)
+{
+    g_view2_done = 1;
+    uint32_t v1 = rd32(DEF_VIEW);
+    int n0 = 0; in_render_list(0, &n0);
+    fprintf(stderr, "[coop] view2: start | clone 0x%08X vt 0x%08X joyid %d +2B4 0x%08X | default view 0x%08X vt 0x%08X cam 0x%08X | mgr+A7EC %u | pad0 views 0x%08X pad1 views 0x%08X | render list 0x%08X n=%d array %d/%d\n",
+            cl, rd32(cl), (int)rd32(cl + 0x2BC), rd32(cl + 0x2B4), v1, ok(v1, 4) ? rd32(v1) : 0, ok(v1, 0x320) ? rd32(v1 + 0x318) : 0,
+            rd32(RMGR + 0xA7EC), rd32(PAD0 + 0x67C), rd32(PAD1 + 0x67C), rd32(RLIST), n0, (int)rd32(0xA33270u), (int)rd32(0xA33278u));
+    if (!ok(cl, 0x400) || rd32(cl) != VT_CHERO || cl == h1) { fprintf(stderr, "[coop] view2: clone is not a second CHero: skip\n"); return; }
+    if ((int)rd32(cl + 0x2BC) != 1) { fprintf(stderr, "[coop] view2: clone joyid is not 1 (pad 1 not claimed): skip\n"); return; }
+    if (!ok(v1, 0x320) || rd32(v1) != VT_CVIEW) { fprintf(stderr, "[coop] view2: default view is not a CView: skip\n"); return; }
+    if (rd32(PAD1 + 0x67C) != 0) { fprintf(stderr, "[coop] view2: pad 1 already has a view: skip\n"); return; }
+    uint32_t cam1 = rd32(v1 + 0x318);
+
+    /* A1: the core of func_002CFF24 without the store to mgr+0xC238 (and without set_joyid(.., 0)) */
+    uint32_t v2 = v2_spawn(c, "A1 view", 0x9634E0u, 0x006A4D74u, 477);
+    if (!v2) return;
+    if (!ok(v2, 0x8A00) || rd32(v2) != VT_CVIEW || v2 == v1) {
+        fprintf(stderr, "[coop] view2: A1 gave 0x%08X vt 0x%08X (default 0x%08X), not a new CView: stop\n", v2, ok(v2, 4) ? rd32(v2) : 0, v1);
+        return;
+    }
+    v2_hold(v2);
+    int n1 = 0; int listed = in_render_list(v2, &n1);
+    uint8_t f2ca = vm_base[v2 + 0x2CA];
+    fprintf(stderr, "[coop] view2: A1 v2 0x%08X vt 0x%08X ref %u | +2CA %u +288 0x%08X joyid %d +64 %d cam 0x%08X | render list head 0x%08X n=%d v2 listed %d | array count %d\n",
+            v2, rd32(v2), rd32(v2 + 4), f2ca, rd32(v2 + 0x288), (int)rd32(v2 + 0x30C), (int)rd32(v2 + 0x64), rd32(v2 + 0x318), rd32(RLIST), n1, listed, (int)rd32(0xA33270u));
+
+    /* A4: out of the render list, the way CView::vf18 leaves it (func_0035EA8C, then null the array slot),
+     * and +0x2CA cleared so a later vf18 does not unlink it a second time (func_0035EA8C on a view that
+     * is not linked would overwrite the list head). */
+    if (listed) {
+        v2_call(c, 0x0035EA8Cu, RMGR, v2, 0);
+        int idx = (int)rd32(v2 + 0x64);
+        uint32_t arr = rd32(RARRAY);
+        if (idx >= 0 && idx < (int)rd32(0xA33270u) && ok(arr + 4 * (uint32_t)idx, 4) && rd32(arr + 4 * (uint32_t)idx) == v2 + 0x60) { wr32(arr + 4 * (uint32_t)idx, 0); wr32(v2 + 0x64, 0xFFFFFFFFu); }
+        else fprintf(stderr, "[coop] view2: A4 array slot %d (arr 0x%08X) does not hold v2+0x60: left alone\n", idx, arr);
+        vm_base[v2 + 0x2CA] = 0;
+        int n2 = 0; int still = in_render_list(v2, &n2);
+        fprintf(stderr, "[coop] view2: A4 removed: head 0x%08X n=%d still listed %d\n", rd32(RLIST), n2, still);
+        if (still || rd32(RLIST) != v1) { fprintf(stderr, "[coop] view2: A4 render list not back to {default}: stop\n"); g_v2 = v2; return; }
+    } else if (f2ca) {
+        fprintf(stderr, "[coop] view2: A4 +2CA set but v2 not in the render list: stop\n"); g_v2 = v2; return;
+    }
+    g_v2 = v2;
+
+    /* A2: register on pad 1 */
+    uint32_t p0 = rd32(PAD0 + 0x67C);
+    v2_call(c, 0x0043E250u, v2, 1, 0);
+    fprintf(stderr, "[coop] view2: A2 set_joyid(v2, 1): joyid %d pad1 views 0x%08X/0x%08X pad0 views 0x%08X (was 0x%08X)\n",
+            (int)rd32(v2 + 0x30C), rd32(PAD1 + 0x67C), rd32(PAD1 + 0x680), rd32(PAD0 + 0x67C), p0);
+    if (rd32(PAD1 + 0x67C) != v2 || rd32(PAD0 + 0x67C) != p0) { fprintf(stderr, "[coop] view2: A2 pad lists not as expected: stop before the camera\n"); return; }
+
+    /* A3: CPo::vf75's body (0x28FB0C) with a null check, then func_00086B20(cam2, v2) */
+    uint32_t cam2 = v2_spawn(c, "A3 camera", 0x9637A0u, 0x006A6B50u, 0);
+    if (!cam2) return;
+    if (!ok(cam2, 0x350) || rd32(cam2) != VT_CCMSTD) {
+        fprintf(stderr, "[coop] view2: A3 cam 0x%08X vt 0x%08X is not a CCmStandard: not bound (default cam now 0x%08X, was 0x%08X)\n", cam2, ok(cam2, 4) ? rd32(cam2) : 0, rd32(v1 + 0x318), cam1);
+        return;
+    }
+    v2_hold(cam2);
+    uint32_t pre108 = rd32(cam2 + 0x108), v1cam_mid = rd32(v1 + 0x318);
+    v2_call(c, 0x00076D14u, cam2, cl, 0);
+    v2_call(c, 0x00086B20u, cam2, v2, 0);
+    g_cam2 = cam2;
+    fprintf(stderr, "[coop] view2: A3 cam2 0x%08X vt 0x%08X | +108 0x%08X -> 0x%08X +11C 0x%08X (clone 0x%08X) +114 0x%08X | v2 cam 0x%08X | default view cam 0x%08X -> 0x%08X -> 0x%08X\n",
+            cam2, rd32(cam2), pre108, rd32(cam2 + 0x108), rd32(cam2 + 0x11C), cl, rd32(cam2 + 0x114), rd32(v2 + 0x318), cam1, v1cam_mid, rd32(v1 + 0x318));
+    if (rd32(v1 + 0x318) != cam1) fprintf(stderr, "[coop] view2: WARNING the default view's camera changed (0x%08X -> 0x%08X)\n", cam1, rd32(v1 + 0x318));
+    int n3 = 0; in_render_list(0, &n3);
+    g_view2_ready = 1;
+    fprintf(stderr, "[coop] view2: done | render list head 0x%08X n=%d array %d\n", rd32(RLIST), n3, (int)rd32(0xA33270u));
+}
+
+static void view2_log(uint32_t cl)
+{
+    uint32_t v2 = g_v2, cam2 = g_cam2;
+    if (!v2 || ms_now_c() - g_view2_ms < 1000u) return;
+    g_view2_ms = ms_now_c();
+    if (!ok(v2, 0x320) || rd32(v2) != VT_CVIEW) { fprintf(stderr, "[coop] view2 v2 0x%08X lost its vtable (0x%08X): dropped\n", v2, ok(v2, 4) ? rd32(v2) : 0); g_view2_ready = 0; g_v2 = 0; g_cam2 = 0; return; }
+    float ex = rdf(v2 + 0xA0), ey = rdf(v2 + 0xA4), ez = rdf(v2 + 0xA8);
+    float cx = cl ? rdpos(cl, 0) : 0, cy = cl ? rdpos(cl, 1) : 0, cz = cl ? rdpos(cl, 2) : 0;
+    float dx = ex - cx, dy = ey - cy, dz = ez - cz;
+    int n = 0; in_render_list(0, &n);
+    int cam_ok = cam2 && ok(cam2, 0x350) && rd32(cam2) == VT_CCMSTD;
+    fprintf(stderr, "[coop] view2 eye (%.0f,%.0f,%.0f) clone (%.0f,%.0f,%.0f) d %.0f | cam2 0x%08X vol 0x%08X subj 0x%08X view 0x%08X | pad1 views 0x%08X | render head 0x%08X n=%d\n",
+            ex, ey, ez, cx, cy, cz, sqrtf(dx * dx + dy * dy + dz * dz), cam2,
+            cam_ok ? rd32(cam2 + 0x114) : 0, cam_ok ? rd32(cam2 + 0x11C) : 0, cam_ok ? rd32(cam2 + 0x108) : 0,
+            rd32(PAD1 + 0x67C), rd32(RLIST), n);
+}
+
+/* ---- split screen M2: A-alt top/bottom (docs/coop/SPLIT_SCREEN.md section 5), PS3RECOMP_COOP_SPLIT=1 ----
+ * One view per frame: even frames as the game draws them (v1), odd frames with the render list = {v2}
+ * and the default view = v2; the backend puts each flip into its half of a persistent image.
+ *
+ * Hook point: the frame's render driver func_002D07CC(mgr), called once a frame by func_001DB544
+ * (0x1DB7BC) on the game thread. What reads the default view for gameplay ran before it in the same
+ * frame -- hero stick (CPo::get_VIEW), cameras, pads -- and so did the streaming focus publish
+ * (func_002A64E4 at 0x1DB7A4), so swapping only around this call leaves hero 1's logic and the focus
+ * on P1. Inside it everything follows the list head: visibility, LOD, shadows, shadow lights,
+ * reflection, the passes. func_002CFF24 at its start returns at once while [mgr+0xA7EC] != 0 (checked),
+ * so it never replaces the swapped default view. This frame's flip comes after it on the same thread
+ * (func_000D5AC0 at 0x1DB80C -> 0x1335DC -> 0x132610 -> 0x5DD898 -> _cellGcmSetFlipCommand), which
+ * reads g_rsx_split_view (fork, cellGcmSys.c) and writes it into its FIFO flip marker, so the RSX
+ * thread sees the tag in FIFO order. PS3RECOMP_COOP_SPLIT_LAG=n (0..3, default 0) tags each flip with
+ * the view of the render n frames earlier, in case the frame turns out to be presented later than
+ * the driver that built it (P1 showing in the bottom half means LAG=1). */
+#define RLIST_TAIL  0xA32EC4u     /* [mgr+0xC244] render list tail */
+#define RDEFER      0xA32EC8u     /* [mgr+0xC248] deferred list (link +0x2FC) */
+#define RGUARD      0xA3146Cu     /* [mgr+0xA7EC]: func_002CFF24 returns at once while nonzero */
+extern volatile int g_rsx_split_view;   /* fork, libs/video/cellGcmSys.c: -1 none, else the half */
+static int g_split_on, g_split_lag, g_split_k;
+static int8_t g_split_hist[4] = { -1, -1, -1, -1 };
+static uint32_t g_split_seq, g_split_n[2], g_split_held, g_split_ms;
+static const char* g_split_why;
+static __thread int t_in_rdrv;
+
+/* ---- what the renderer really drew with (live check of the first test's "both halves are the same
+ * shot") ----
+ * The draw lists come from the ec5f job (port/ec5f_native.c), whose input block carries the view-
+ * projection (IN+0x80) and the camera-relative origin (IN+0xC0). A view's origin is its +0x170
+ * (func_0044104C, run by CView::vf28 from CView::set_matrix 0x441538 whenever its camera moves it).
+ * The game side publishes both views' origins every frame; every camera-relative type-0 ec5f job is
+ * counted as v1's, v2's or neither's by its origin, and the wrap prints the counts every 5 s:
+ * alternating v1/v2 jobs mean the draw lists follow the swap and a same picture in both halves is
+ * downstream of them; v1 only means the camera reaches the jobs by another road than the render list.
+ * PS3RECOMP_COOP_SPLIT_PROBE=0 turns it off. */
+volatile int g_coop_split_probe;
+static float g_split_org[2][3];
+static volatile uint32_t g_split_jobs[3];
+static volatile uint32_t g_split_odd_bits[4];      /* last neither-origin seen, raw floats */
+static inline float be_f(const uint8_t* p) { uint32_t u = (uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]; float f; memcpy(&f, &u, 4); return f; }
+void coop_split_probe_ec5f(const uint8_t* in)
+{
+    const uint8_t* in1 = in + 0x380;
+    if ((in1[4] | in1[5] | in1[6] | in1[7]) != 0 || !in1[0x178]) return;   /* type 0, camera-relative */
+    const float x = be_f(in + 0xC0), y = be_f(in + 0xC4), z = be_f(in + 0xC8);
+    int who = 2;
+    for (int v = 0; v < 2; v++) {
+        const float dx = x - g_split_org[v][0], dy = y - g_split_org[v][1], dz = z - g_split_org[v][2];
+        if (dx * dx + dy * dy + dz * dz < 1.0f) { who = v; break; }
+    }
+    __atomic_fetch_add(&g_split_jobs[who], 1u, __ATOMIC_RELAXED);
+    if (who == 2) { memcpy((void*)&g_split_odd_bits[0], in + 0xC0, 12); }
+}
+
+/* Both views at the halves' shape. The SetFov wrap (ppu_native.cpp) forces PS3RECOMP_ASPECT into a
+ * view's tangents, but only on a SetFov call for that view: v1 gets them from the game's own calls,
+ * v2 -- out of the CView array, so no CView::vf24 (which is what calls SetFov every frame) -- may
+ * never get one and keep the tangents it was born with, a 16:9 camera drawn into a wide half. So
+ * every frame, before the render, a view whose tan_x/tan_y is off the wanted shape by more than
+ * 0.5% gets SetFov(view, its own FOV) through the wrap, which recomputes it once. */
+static float g_split_aspect = -1.0f;
+static uint32_t g_split_fov_fix[2];
+static void split_fix_aspect(ppu_context* c, int which, uint32_t v)
+{
+    if (g_split_aspect < 0.0f) {
+        const char* e = getenv("PS3RECOMP_ASPECT");
+        double a = e ? atof(e) : 0.0;
+        const char* sep = e ? strpbrk(e, ":/xX") : NULL;
+        if (sep && atof(sep + 1) > 0) a /= atof(sep + 1);
+        g_split_aspect = a > 0.5 && a < 8.0 ? (float)a : 16.0f / 9.0f;
+    }
+    if (!v || !ok(v, 0x2B0) || rd32(v) != VT_CVIEW) return;
+    const float tx = rdf(v + 0x2A8), ty = rdf(v + 0x2AC), fov = rdf(v + 0x29C);
+    if (!(ty > 0.0f) || !(fov > 0.0f) || fabsf(tx / ty - g_split_aspect) < 0.005f * g_split_aspect) return;
+    if (g_split_fov_fix[which]++ < 4)
+        fprintf(stderr, "[coop] split: view %d 0x%08X tan_x/tan_y %.4f (aspect field %.4f, fov %.1f deg), wanted %.4f: SetFov again\n",
+                which + 1, v, tx / ty, rdf(v + 0x2A4), fov * 57.29578f, g_split_aspect);
+    ppu_context saved = *c;
+    c->gpr[3] = v; c->fpr[1] = (double)fov;
+    coop_call_addr(c, 0x0043E370u);
+    *c = saved;
+}
+
+/* NULL when this frame may be drawn through v2, else why not */
+static const char* split_check(uint32_t v1, uint32_t v2)
+{
+    if (!g_view2_ready || !v2) return "no v2 yet";
+    if (!ok(v2, 0x8A00) || rd32(v2) != VT_CVIEW) return "v2 lost its vtable";
+    if (rd32(PAD1 + 0x67C) != v2 || (int)rd32(v2 + 0x30C) != 1) return "v2 is no longer pad 1's view";
+    if (!ok(v1, 0x320) || rd32(v1) != VT_CVIEW || v1 == v2) return "the default view is not a CView";
+    if (rd32(RLIST) != v1 || rd32(RLIST_TAIL) != v1 || rd32(v1 + 0x2F4) != 0) return "the render list is not {default view}";
+    if (rd32(RDEFER) != 0) return "the deferred list is not empty";
+    if (rd32(RGUARD) == 0) return "[mgr+0xA7EC] is 0: func_002CFF24 would make a new default view";
+    return NULL;
+}
+
+static int on_render_driver(ppu_context* c)
+{
+    if (!g_split_on || t_in_rdrv || (int)syscall(SYS_gettid) != g_game_tid || (uint32_t)c->gpr[3] != RMGR) return 0;
+    const uint32_t v1 = rd32(DEF_VIEW), v2 = g_v2;
+    const char* why = split_check(v1, v2);
+    if (why != g_split_why) {
+        fprintf(stderr, "[coop] split: %s\n", why ? why : "on: odd frames render through v2");
+        g_split_why = why;
+    }
+    const int k = why ? 0 : g_split_k;
+    if (!why) { split_fix_aspect(c, 0, v1); split_fix_aspect(c, 1, v2); }
+    uint32_t s_head = 0, s_tail = 0, s_next = 0, s_prev = 0;
+    if (k) {
+        s_head = rd32(RLIST); s_tail = rd32(RLIST_TAIL); s_next = rd32(v2 + 0x2F4); s_prev = rd32(v2 + 0x2F8);
+        wr32(v2 + 0x2F4, 0); wr32(v2 + 0x2F8, 0);
+        wr32(RLIST, v2); wr32(RLIST_TAIL, v2);
+        wr32(DEF_VIEW, v2);
+    }
+    t_in_rdrv = 1;
+    const int ran = coop_call_addr(c, 0x002D07CCu);
+    t_in_rdrv = 0;
+    int clean = 1;
+    if (k) {
+        clean = rd32(RLIST) == v2 && rd32(RLIST_TAIL) == v2 && rd32(v2 + 0x2F4) == 0 && rd32(DEF_VIEW) == v2;
+        wr32(RLIST, s_head); wr32(RLIST_TAIL, s_tail);
+        wr32(v2 + 0x2F4, s_next); wr32(v2 + 0x2F8, s_prev);
+        wr32(DEF_VIEW, v1);
+    }
+    if (!ran) {     /* nothing ran: the lifted body runs after this returns 0, with the lists as they were */
+        fprintf(stderr, "[coop] split: 0x002D07CC is not in coop_call_addr: split off\n");
+        g_split_on = 0; g_rsx_split_view = -1;
+        return 0;
+    }
+    if (!clean) {   /* the frame changed the list or the default view under us: ours are back, and split stops */
+        fprintf(stderr, "[coop] split: the render driver changed the list during a v2 frame: split off\n");
+        g_split_on = 0; g_rsx_split_view = -1;
+        return 1;
+    }
+    if (!why) {
+        /* The view this frame did not draw still gets its per-frame snapshot (CView::vf21, which the
+         * driver runs at its end for the listed views only): the snapshot is two slots indexed by the
+         * frame parity ([0x9D3DF4]), so with strict alternation each view would only ever refresh one
+         * of its two slots and leave the other as it was when the split began. */
+        const uint32_t other = k ? v1 : v2;
+        ppu_context saved = *c;
+        c->gpr[3] = other;
+        coop_call_addr(c, 0x00440808u);
+        *c = saved;
+    }
+    for (int v = 0; v < 2; v++) {
+        const uint32_t w = v ? v2 : v1;
+        if (w && ok(w, 0x180)) { g_split_org[v][0] = rdf(w + 0x170); g_split_org[v][1] = rdf(w + 0x174); g_split_org[v][2] = rdf(w + 0x178); }
+    }
+    if (why) g_split_held++; else { g_split_n[k]++; g_split_k ^= 1; }
+    /* no second view at all: the whole window as before; a frame held back for a moment: P1's half */
+    g_split_hist[g_split_seq & 3u] = (int8_t)(why && !(g_view2_ready && v2) ? -1 : k);
+    g_rsx_split_view = g_split_hist[(g_split_seq - (uint32_t)g_split_lag) & 3u];
+    g_split_seq++;
+    if (ms_now_c() - g_split_ms >= 5000u) {
+        g_split_ms = ms_now_c();
+        fprintf(stderr, "[coop] split: frames/5s P1 %u P2 %u held %u | flip tag %d (lag %d) | x/y v1 %.3f v2 %.3f (want %.3f, fixes %u/%u) | v1 eye (%.0f,%.0f,%.0f) v2 eye (%.0f,%.0f,%.0f)\n",
+                g_split_n[0], g_split_n[1], g_split_held, g_rsx_split_view, g_split_lag,
+                ok(v1, 0x2B0) && rdf(v1 + 0x2AC) > 0 ? rdf(v1 + 0x2A8) / rdf(v1 + 0x2AC) : 0.0f,
+                v2 && ok(v2, 0x2B0) && rdf(v2 + 0x2AC) > 0 ? rdf(v2 + 0x2A8) / rdf(v2 + 0x2AC) : 0.0f,
+                g_split_aspect, g_split_fov_fix[0], g_split_fov_fix[1],
+                ok(v1, 0xB0) ? rdf(v1 + 0xA0) : 0.0f, ok(v1, 0xB0) ? rdf(v1 + 0xA4) : 0.0f, ok(v1, 0xB0) ? rdf(v1 + 0xA8) : 0.0f,
+                v2 && ok(v2, 0xB0) ? rdf(v2 + 0xA0) : 0.0f, v2 && ok(v2, 0xB0) ? rdf(v2 + 0xA4) : 0.0f, v2 && ok(v2, 0xB0) ? rdf(v2 + 0xA8) : 0.0f);
+        if (g_coop_split_probe) {
+            float ox, oy, oz; memcpy(&ox, (const void*)&g_split_odd_bits[0], 4); memcpy(&oy, (const void*)&g_split_odd_bits[1], 4); memcpy(&oz, (const void*)&g_split_odd_bits[2], 4);
+            fprintf(stderr, "[coop] split probe: ec5f camera-relative jobs/5s with v1's origin %u, v2's %u, neither %u (last (%.0f,%.0f,%.0f)) | origins v1 (%.0f,%.0f,%.0f) v2 (%.0f,%.0f,%.0f) | frame slot %u\n",
+                    __atomic_exchange_n(&g_split_jobs[0], 0u, __ATOMIC_RELAXED), __atomic_exchange_n(&g_split_jobs[1], 0u, __ATOMIC_RELAXED),
+                    __atomic_exchange_n(&g_split_jobs[2], 0u, __ATOMIC_RELAXED), ox, oy, oz,
+                    g_split_org[0][0], g_split_org[0][1], g_split_org[0][2], g_split_org[1][0], g_split_org[1][1], g_split_org[1][2], rd32(0x9D3DF4u));
+        }
+        g_split_n[0] = g_split_n[1] = 0; g_split_held = 0;
+    }
+    return 1;
+}
+
 /* stream mode: one camera, so the clone may not wander off screen: teleport it back when too far */
 static void stream_leash(ppu_context* c, uint32_t hero, uint32_t cl)
 {
     float dx = rdpos(cl, 0) - rdpos(hero, 0), dy = rdpos(cl, 1) - rdpos(hero, 1), dz = rdpos(cl, 2) - rdpos(hero, 2);
-    /* height too: a clone falling under the map right below the hero is never far on the plane */
-    if (dx * dx + dy * dy < g_leash * g_leash && dz > -800.0f) return;
+    const float d2 = dx * dx + dy * dy;
+    const uint32_t ground = rd32(cl + 0x390);
+    /* split screen: the streaming situation when P2 stands on nothing far from P1 -- the ground
+     * under it not loaded (docs/coop/SPLIT_SCREEN.md section 4, E3): one line when it starts after
+     * 1.5 s without ground, one when the ground is back */
+    if (g_split_on) {
+        static uint32_t lost_ms; static int said;
+        if (ground == 0) {
+            if (!lost_ms) lost_ms = ms_now_c() | 1u;
+            if (!said && ms_now_c() - lost_ms > 1500u) {
+                said = 1;
+                fprintf(stderr, "[coop] split: P2 without ground for 1.5 s at %.0f cm from P1 on the plane (z %.0f, dz %.0f)\n",
+                        sqrtf(d2), rdpos(cl, 2), dz);
+            }
+        } else {
+            if (said) fprintf(stderr, "[coop] split: P2 has ground again (0x%08X) at %.0f cm from P1\n", ground, sqrtf(d2));
+            lost_ms = 0; said = 0;
+        }
+    }
+    /* height too: a clone falling under the map right below the hero is never far on the plane.
+     * In split screen P2 may well stand 8 m below P1 (a street under a roof): there the fall rule
+     * also needs P2 to have no ground. */
+    const int falling = dz <= -800.0f && (!g_split_on || ground == 0);
+    if (d2 < g_leash * g_leash && !falling) return;
     place_clone(c, hero, cl, 250.0f);
     fprintf(stderr, "[coop] stream: clone was %.0f cm away (dz %.0f), put back beside the hero -> z %.0f ground 0x%08X\n",
             sqrtf(dx * dx + dy * dy + dz * dz), dz, rdpos(cl, 2), rd32(cl + 0x390));
@@ -546,6 +977,7 @@ static int g_puppet_cfg, g_skills_cfg;   /* what the environment asked for, to s
 static void coop_world_reset(void)
 {
     g_puppet = 0; g_puppet_ref = 0; g_shadow_ok = 0; g_site_c2 = 0;
+    g_v2 = 0; g_cam2 = 0; g_view2_done = 0; g_view2_ms = 0; g_view2_ready = 0;
     g_skills_log_ms = 0; g_cam_have = 0; g_yaw_have = 0;
     g_puppet_on = g_puppet_cfg; g_skills_mode = g_skills_cfg;
 }
@@ -591,8 +1023,9 @@ static int puppet_tick(ppu_context* c)
     if (ms_now_c() - g_hero_ms < 30000u) return 0;
     static int first = 1;
     if (first) { first = 0; fprintf(stderr, "[coop] get_pos(hero) hook live\n"); }
-    if (g_skills_log_ms && ms_now_c() - g_skills_log_ms > 5000u) { g_skills_log_ms = 0; if (g_skills_mode) { give_clone_skills(c, hero, g_puppet); if (g_mode == 1) claim_pad1(c, g_puppet); g_skills_log_ms = ms_now_c() - 3000u; g_skills_mode = 0; } log_skills(hero, g_puppet); }
+    if (g_skills_log_ms && ms_now_c() - g_skills_log_ms > 5000u) { g_skills_log_ms = 0; if (g_skills_mode) { give_clone_skills(c, hero, g_puppet); if (g_mode == 1) claim_pad1(c, g_puppet); if (g_view2_on && !g_view2_done) { if (g_mode == 1) { t_in_puppet = 1; view2_setup(c, hero, g_puppet); t_in_puppet = 0; } else { g_view2_done = 1; fprintf(stderr, "[coop] view2: needs PS3RECOMP_COOP_MODE=stream: skip\n"); } } g_skills_log_ms = ms_now_c() - 3000u; g_skills_mode = 0; } log_skills(hero, g_puppet); }
     if (g_puppet && g_puppet_ref && (g_skills_log_ms == 0)) clone_wake_if_moving(c, g_puppet);
+    if (g_v2) view2_log(g_puppet_ref);
     uint64_t t0_ = now_ns();
     coop_state rs; memset(&rs, 0, sizeof rs);
     int have = g_net_on && coop_net_remote(&rs, coop_net_now_ms());
@@ -696,6 +1129,11 @@ __attribute__((constructor)) static void coop_register(void)
     ppu_native_register(0x0014E914u, on_hero_ctor);
     ppu_native_register(0x00290054u, on_claim_pad);
     ppu_native_register(0x001B023Cu, on_owned_by);
+    ppu_native_register(0x004C223Cu, on_get_hero);
+    { const char* bl = getenv("PS3RECOMP_COOP_BLEED"); if (bl && bl[0] == '1') {
+        ppu_native_register(0x004DCB90u, obs_gun_call); ppu_native_register(0x004DCB4Cu, obs_gun_call);
+        ppu_native_register(0x004DCB28u, obs_gun_call); ppu_native_register(0x004E3B8Cu, obs_fx);
+        ppu_native_register(0x004566C0u, obs_fx);       ppu_native_register(0x0014BB94u, obs_damage); } }
     ppu_native_register(0x00101A88u, on_pair_push);
     ppu_native_register(0x0022A174u, on_bar5);
     ppu_native_register(0x00228A68u, on_bar8);
@@ -704,6 +1142,22 @@ __attribute__((constructor)) static void coop_register(void)
     ppu_native_register(0x002218D8u, on_poleh);
     { const char* si = getenv("PS3RECOMP_COOP_SITE"); if (si && si[0] == '0') g_site_mode = 0; }
     { const char* in = getenv("PS3RECOMP_COOP_INIT"); if (in && in[0] == '0') g_script_init = 0; }
+    { const char* v2 = getenv("PS3RECOMP_COOP_VIEW2"); g_view2_on = v2 && v2[0] == '1'; if (g_view2_on) fprintf(stderr, "[coop] view2: E1 on (second CView + camera on pad 1, out of the render list)\n"); }
+    { const char* sp = getenv("PS3RECOMP_COOP_SPLIT");
+      if (sp && sp[0] == '1') {
+          if (!g_view2_on) fprintf(stderr, "[coop] split: needs PS3RECOMP_COOP_VIEW2=1: off\n");
+          else {
+              const char* lg = getenv("PS3RECOMP_COOP_SPLIT_LAG");
+              g_split_lag = lg ? atoi(lg) : 0;
+              if (g_split_lag < 0 || g_split_lag > 3) g_split_lag = 0;
+              g_split_on = 1;
+              /* each player has a camera now: the stream leash only keeps P2 inside what is loaded */
+              if (!getenv("PS3RECOMP_COOP_LEASH")) g_leash = 8000.0f;
+              { const char* pr = getenv("PS3RECOMP_COOP_SPLIT_PROBE"); g_coop_split_probe = !(pr && pr[0] == '0'); }
+              ppu_native_register(0x002D07CCu, on_render_driver);
+              fprintf(stderr, "[coop] split: M2 on (A-alt, top P1 / bottom P2, flip tag lag %d, leash %.0f cm); waits for view2\n", g_split_lag, g_leash);
+          }
+      } }
     ppu_native_register(0x001E0900u, on_npc_ctor);
     ppu_native_register(0x006BCEE4u, on_hero_create);
     ppu_native_register(0x000AA718u, on_create_by_id);
