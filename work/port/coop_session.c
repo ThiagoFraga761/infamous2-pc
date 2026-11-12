@@ -79,9 +79,11 @@ static uint32_t now_ms(void) { return (uint32_t)(now_us() / 1000u); }
 
 /* ---- small pure pieces ----------------------------------------------------------------- */
 static const cs_quality k_quality[CS_QUALITY_N] = {
-    { "Leve (540p 30)",          960,  540, 30,  2500 },
-    { "Equilibrada (720p 60)",  1280,  720, 60,  6000 },
-    { "Alta (1080p 60)",        1920, 1080, 60, 12000 },
+    /* Rates sized for game motion at low delay (no B-frames, 2-frame VBV): 6 / 12 Mbit/s left
+     * 720p/1080p visibly blocky on the ROG Ally's 1080p screen. */
+    { "Leve (540p 30)",          960,  540, 30,  3000 },
+    { "Equilibrada (720p 60)",  1280,  720, 60, 10000 },
+    { "Alta (1080p 60)",        1920, 1080, 60, 25000 },
 };
 const cs_quality* cs_quality_preset(int q)
 {

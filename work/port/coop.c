@@ -1485,10 +1485,12 @@ __attribute__((constructor)) static void coop_register(void)
         ppu_native_register(0x002D07CCu, on_render_driver);
         fprintf(stderr, "[coop] remote: P2's view alternates with P1's while a friend receives the stream (leash %.0f cm)\n", g_leash);
     }
-    /* docs/coop/SPLIT_MENU.md: the power menu per player; on by default with the split screen */
+    /* docs/coop/SPLIT_MENU.md: the power menu per player; on by default whenever P2 has its own
+     * view (split screen or the online stream). Online without it, the friend's power menu slowed
+     * the whole world and listened to pad 0 only, so the friend could neither steer nor close it. */
     { const char* m2 = getenv("PS3RECOMP_COOP_MENU2");
-      g_m2_on = m2 ? m2[0] == '1' : g_split_on;
-      if (g_m2_on && !g_split_on) fprintf(stderr, "[coop] menu2: without PS3RECOMP_COOP_SPLIT=1 the menu has no half to keep to; owner, pad, clock and loadout still apply\n");
+      g_m2_on = m2 ? m2[0] == '1' : (g_split_on || g_remote_on);
+      if (g_m2_on && !g_split_on && !g_remote_on) fprintf(stderr, "[coop] menu2: without PS3RECOMP_COOP_SPLIT=1 the menu has no half to keep to; owner, pad, clock and loadout still apply\n");
       if (g_m2_on) {
           const char* lo = getenv("PS3RECOMP_COOP_MENU2_LOADOUT"); g_m2_loadout_on = !(lo && lo[0] == '0');
           const char* hd = getenv("PS3RECOMP_COOP_MENU2_HIDE");    g_m2_hide_on = !(hd && hd[0] == '0');

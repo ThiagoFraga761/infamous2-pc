@@ -121,7 +121,7 @@ Host:
 ```
 [coop session] hosting on UDP 47100 (IPv6+IPv4), build if2-c998d459b5-p1, video preset Equilibrada (720p 60)
 [coop session] friend 100.87.111.54:51234 (amigo) connected: session 0x..., video -> 100.87.111.54 port 47101, ...
-[coop session] video to 100.87.111.54:47101 1280x720@60 6000 kbps: started
+[coop session] video to 100.87.111.54:47101 1280x720@60 10000 kbps: started
 [cellPad] port 1 is fed by the host program from now on
 [coop session] friend 100.87.111.54:51234: rtt 23 ms, loss 0.0% here / 0% there, input 120/s, video 5980 kbps here, ... (a cada 10 s)
 [coop session] friend ... lost (3001 ms silent): waiting for them to come back
@@ -133,7 +133,7 @@ Amigo:
 ```
 [coop join] JOIN mode: no game here, the host's world in this window (build if2-c998d459b5-p1)
 [coop session] joining 100.94.17.13 -> 100.94.17.13:47100 (build ..., video on port 47101)
-[coop session] connected to 100.94.17.13:47100: session 0x..., video 1280x720@60 6000 kbps (preset 1)
+[coop session] connected to 100.94.17.13:47100: session 0x..., video 1280x720@60 10000 kbps (preset 1)
 [coop session] host 100.94.17.13:47100 lost (3002 ms silent): reconnecting
 [coop session] reconnected to 100.94.17.13:47100: ...
 [coop session] REFUSED by ...: Versão diferente: o host roda ... e você ....
