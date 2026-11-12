@@ -121,6 +121,23 @@ extern "C" void coop_call_unfreeze(struct ppu_context* c) { func_00342A78(c); CO
 extern "C" void coop_call_step_reset(struct ppu_context* c) { func_0034B918(c); COOP_DRAIN(c); }
 extern "C" void coop_call_snap_ground(struct ppu_context* c) { func_004DC1C4(c); COOP_DRAIN(c); }
 extern "C" void coop_call_script_init(struct ppu_context* c) { func_001B0BCC(c); COOP_DRAIN(c); }
+/* the lifted function at a guest address, for coop.c's hooks that run the body themselves */
+extern "C" int coop_call_addr(struct ppu_context* c, uint32_t addr)
+{
+    switch (addr) {
+    case 0x00158998u: func_00158998(c); break;   /* CHeroSite spawn: (out, site) */
+    case 0x001B023Cu: func_001B023C(c); break;   /* x belongs to h */
+    case 0x001B1AC8u: func_001B1AC8(c); break;   /* UNSPAWN */
+    case 0x0022A174u: func_0022A174(c); break;   /* CBarSkill::vf5 */
+    case 0x00228A68u: func_00228A68(c); break;   /* CBarSkill::vf8 */
+    case 0x00221DC0u: func_00221DC0(c); break;   /* CPoleSkill::vf5 */
+    case 0x002218E0u: func_002218E0(c); break;   /* CPoleSkill::vf6 */
+    case 0x002218D8u: func_002218D8(c); break;
+    default: return 0;
+    }
+    COOP_DRAIN(c);
+    return 1;
+}
 extern uint32_t ppu_vm_size;                  /* ppu_loader.cpp: the OOB guard */
 
 /* Guest-callback dispatch. g_ps3_guest_caller is the hook the HLE runtime

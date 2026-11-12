@@ -78,6 +78,13 @@ PROBES = [
     0x000AA718,     # generic Create-by-id: data record, heap (co-op: capture the hero's record, port/coop.c)
     0x000DF64C,     # a frame-level function of the main loop (co-op puppet tick, port/coop.c)
     0x00290054,     # CPo::vf79 claim pad (co-op: the clone's script must not take pad 0, port/coop.c)
+    0x001B023C,     # x belongs to h (co-op G1: P2's bullets and damage count as the hero's)
+    0x0022A174,     # CBarSkill::vf5   (co-op G6: run with the clone as the global hero)
+    0x00228A68,     # CBarSkill::vf8
+    0x00221DC0,     # CPoleSkill::vf5
+    0x002218E0,     # CPoleSkill::vf6
+    0x002218D8,     # CPoleSkill helper
+    0x00101A88,     # pair list push_back with no bound (co-op: the site-spawned clone overflowed 0x9D66A0, docs/coop/SITE_SPAWN_CRASH.md)
 ]
 
 # func_00314BC8's inner loop, ~85% of the function and ~5% of the main thread

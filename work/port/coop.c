@@ -45,6 +45,7 @@ static volatile int g_nnpc;
 static uint32_t ms_now_c(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint32_t)(t.tv_sec * 1000u + t.tv_nsec / 1000000u); }
 static __thread int t_in_spawn;          /* make_clone is building the clone: its CHero is not a new world */
 static void coop_world_reset(void);
+static uint32_t g_pairs_dropped;
 static int g_script_init = 1;   /* PS3RECOMP_COOP_INIT=0 skips the clone's init script */
 static uint32_t g_vf79_blocked;
 /* A second CHero outside make_clone is a new world (a load, a death, a fast travel): the old
@@ -143,6 +144,7 @@ extern void coop_call_zone_update(ppu_context*);   /* func_00140C28, r3 = obj+0x
 extern void coop_call_unfreeze(ppu_context*);      /* func_00342A78, r3 = obj */
 extern void coop_call_step_reset(ppu_context*);   /* CStep::vf24 0x34B918, r3 = obj (CLONE_TELEPORT.md 6) */
 extern void coop_call_snap_ground(ppu_context*);  /* CSo::SNAP_TO_GROUND 0x4DC1C4, r3 = obj */
+extern int coop_call_addr(ppu_context*, uint32_t addr);
 extern void coop_call_script_init(ppu_context*);  /* func_001B0BCC, r3 = obj: the record's init script (CLONE_SPAWN_INIT.md step 6) */
 /* PS3RECOMP_COOP_MODE: "stream" = one world, the second player is a real second controller on port 1
  * (Sunshine/Moonlight, or any pad); "net" = two worlds, positions over UDP (coop_net). */
@@ -243,6 +245,99 @@ static uint32_t make_clone(ppu_context* c, uint32_t h1)
     return h2;
 }
 
+
+/* docs/coop/CLONE_ANIMATION.md R2: the second hero through the hero's own site spawn
+ * (func_00158998), as the level builds hero 1. It comes with its own container: the power
+ * objects (CLo), the particle systems and lightning the handlers fire at, the init script and
+ * the root skill, none of which func_001B2494 gives. PS3RECOMP_COOP_SITE=0 keeps make_clone. */
+#define SITE_OUT 0x5A001000u
+static int g_site_mode = 1;
+static uint32_t g_site_c2;      /* the clone's container: kept referenced, never released here */
+static uint32_t make_site_clone(ppu_context* c, uint32_t h1)
+{
+    uint32_t C1 = rd32(rd32(h1 + 0x18) + 0x1C);
+    if (!ok(C1, 0x40)) { fprintf(stderr, "[coop] site: hero container 0x%08X unreadable\n", C1); return 0; }
+    uint32_t site = rd32(C1 + 0x34);
+    if (!ok(site, 8) || rd32(site) != 0x8DE0F8u) { fprintf(stderr, "[coop] site: 0x%08X vt 0x%08X is not a CHeroSite\n", site, ok(site, 8) ? rd32(site) : 0); return 0; }
+    if (rd32(0xA011A4u) != h1) { fprintf(stderr, "[coop] site: global hero 0x%08X is not 0x%08X\n", rd32(0xA011A4u), h1); return 0; }
+    { uint32_t z = 0; memcpy(vm_base + SITE_OUT, &z, 4); }
+    ppu_context saved = *c;
+    c->gpr[3] = SITE_OUT; c->gpr[4] = site;
+    t_in_spawn = 1; coop_call_addr(c, 0x00158998u); t_in_spawn = 0;
+    *c = saved;
+    uint32_t C2 = rd32(SITE_OUT);
+    if (!ok(C2, 0x30)) { fprintf(stderr, "[coop] site: spawn gave no container (0x%08X)\n", C2); return 0; }
+    uint32_t list = rd32(C2 + 0x24), n = rd32(C2 + 0x28);
+    uint32_t h2 = ok(list, 4) ? rd32(list) : 0;
+    if (!h2 || h2 == h1 || rd32(h2) != 0x8DD9F8u) { fprintf(stderr, "[coop] site: container 0x%08X entry 0 = 0x%08X is not a new CHero\n", C2, h2); return 0; }
+    /* the constructor made it the hero: hand the global back to hero 1 */
+    saved = *c; c->gpr[3] = h2 + 8; c->gpr[4] = 0xA011A4u; coop_call_weak_remove(c); *c = saved;
+    { uint32_t be = __builtin_bswap32(h1); memcpy(vm_base + 0xA011A4u, &be, 4); }
+    saved = *c; c->gpr[3] = h1 + 8; c->gpr[4] = 0xA011A4u; coop_call_weak_add(c); *c = saved;
+    g_site_c2 = C2;
+    /* which classes came along: the camera driver and HUD ones are candidates to unspawn */
+    uint32_t vts[24] = {0}, cnt[24] = {0}; int nv = 0;
+    for (uint32_t i = 0; i < n && i < 4096 && ok(list + 4 * i, 4); i++) {
+        uint32_t o = rd32(list + 4 * i); if (!ok(o, 4)) continue;
+        uint32_t vt = rd32(o); int k = 0;
+        for (; k < nv; k++) if (vts[k] == vt) break;
+        if (k == nv && nv < 24) { vts[nv] = vt; nv++; }
+        if (k < 24) cnt[k]++;
+    }
+    fprintf(stderr, "[coop] site: hero 2 = 0x%08X, container 0x%08X with %u objects (hero 1's: %u), global back to 0x%08X, pair list count %u (must stay 4), dropped %u\n", h2, C2, n, rd32(C1 + 0x28), rd32(0xA011A4u), rd32(0x9D66B4u), g_pairs_dropped);
+    for (int k = 0; k < nv; k++) fprintf(stderr, "[coop] site:   vt 0x%08X x%u\n", vts[k], cnt[k]);
+    return h2;
+}
+
+/* SITE_SPAWN_CRASH.md: 0x9D66A0's pair list is inline with 4 slots and its push_back
+ * (0x101A88) has no bound; the clone's 4 pairs overwrote the +0x40 array header, the per-frame
+ * update then walked a billion records and the game froze and crashed. Drop pushes into a full
+ * inline list (any instance): the clone's pairs only miss that manager's tint. */
+static int on_pair_push(ppu_context* x)
+{
+    uint32_t t = (uint32_t)x->gpr[3];
+    if (!ok(t, 0x60) || rd32(t + 0x10) != t + 0x20 || rd32(t + 0x14) < 4) return 0;
+    g_pairs_dropped++;
+    fprintf(stderr, "[coop] pair list 0x%08X full: dropped a=0x%08X b=0x%08X lr=0x%08X\n",
+            t, (uint32_t)x->gpr[4], (uint32_t)x->gpr[5], (uint32_t)x->lr);
+    return 1;
+}
+
+/* G1 (CLONE_POWERS.md P3): "x belongs to h" is asked with h = the global hero for bullets,
+ * ammo and damage records. Ask again with the clone so P2's hits count as the hero's. */
+static __thread int t_own;
+static int on_owned_by(ppu_context* x)
+{
+    uint32_t cl = g_puppet_ref, h = (uint32_t)x->gpr[4];
+    if (t_own || !cl || !x->gpr[3] || h != rd32(0xA011A4u)) return 0;
+    ppu_context in = *x; uint64_t lr = x->lr;
+    t_own = 1; coop_call_addr(x, 0x001B023Cu); t_own = 0;
+    if ((uint32_t)x->gpr[3]) { x->lr = lr; return 1; }
+    *x = in; x->gpr[4] = cl;
+    t_own = 1; coop_call_addr(x, 0x001B023Cu); t_own = 0;
+    x->lr = lr;
+    return 1;
+}
+
+/* G6: bar and pole skills read the pad and the identity of the global hero. When the skill's
+ * owner ([r3+0x1C]) is the clone, run it with the clone as the global for that one call. */
+static __thread int t_swap;
+static int swap_owner_call(ppu_context* x, uint32_t addr)
+{
+    uint32_t cl = g_puppet_ref, sk = (uint32_t)x->gpr[3];
+    if (t_swap || !cl || !ok(sk, 0x20) || rd32(sk + 0x1C) != cl) return 0;
+    uint32_t h1 = rd32(0xA011A4u); uint64_t lr = x->lr;
+    { uint32_t be = __builtin_bswap32(cl); memcpy(vm_base + 0xA011A4u, &be, 4); }
+    t_swap = 1; coop_call_addr(x, addr); t_swap = 0;
+    { uint32_t be = __builtin_bswap32(h1); memcpy(vm_base + 0xA011A4u, &be, 4); }
+    x->lr = lr;
+    return 1;
+}
+static int on_bar5(ppu_context* x)  { return swap_owner_call(x, 0x0022A174u); }
+static int on_bar8(ppu_context* x)  { return swap_owner_call(x, 0x00228A68u); }
+static int on_pole5(ppu_context* x) { return swap_owner_call(x, 0x00221DC0u); }
+static int on_pole6(ppu_context* x) { return swap_owner_call(x, 0x002218E0u); }
+static int on_poleh(ppu_context* x) { return swap_owner_call(x, 0x002218D8u); }
 
 /* ---- clone motion: a shadow pad the clone reads, filled from the remote's velocity ----
  * docs/coop/CLONE_MOTION.md plan A2. The clone's pad pointer (+0x2B4) points at a
@@ -373,7 +468,7 @@ static void give_clone_skills(ppu_context* c, uint32_t h1, uint32_t cl)
         fprintf(stderr, "[coop] skills: clone thaw: FROZEN %u -> zone update %u -> unfreeze %u | zone +44C=0x%08X state +43C=0x%08X A8=%d\n",
                 fz0, fz1, vm_base[cl + 0x375], rd32(cl + 0x44C), rd32(cl + 0x43C), (int)rd32(cl + 0xA8));
     }
-    if (g_script_init && g_puppet_ref == cl) {
+    if (g_script_init && g_puppet_ref == cl && !g_site_c2) {   /* the site spawn ran it already */
         /* the record's init script: on hero 1 it sets the skill traits and clips (the run gets its
          * speed from the active clip), the power handlers and the effect children
          * (CLONE_LOCOMOTION.md F1, CLONE_ANIMATION.md R3). */
@@ -440,7 +535,8 @@ static uint32_t g_wakes;
 static int on_claim_pad(ppu_context* x)
 {
     uint32_t o = (uint32_t)x->gpr[3];
-    if (!o || o != g_puppet_ref || (uint32_t)x->gpr[4] == 1u) return 0;
+    if (!o || (uint32_t)x->gpr[4] == 1u) return 0;
+    if (o != g_puppet_ref && !(t_in_spawn && o != g_hero)) return 0;   /* during the site spawn the new hero has no address yet */
     g_vf79_blocked++;
     fprintf(stderr, "[coop] clone: blocked a pad claim r4=%u lr=0x%08X\n", (uint32_t)x->gpr[4], (uint32_t)x->lr);
     x->gpr[3] = 0;
@@ -449,7 +545,7 @@ static int on_claim_pad(ppu_context* x)
 static int g_puppet_cfg, g_skills_cfg;   /* what the environment asked for, to start over in a new world */
 static void coop_world_reset(void)
 {
-    g_puppet = 0; g_puppet_ref = 0; g_shadow_ok = 0;
+    g_puppet = 0; g_puppet_ref = 0; g_shadow_ok = 0; g_site_c2 = 0;
     g_skills_log_ms = 0; g_cam_have = 0; g_yaw_have = 0;
     g_puppet_on = g_puppet_cfg; g_skills_mode = g_skills_cfg;
 }
@@ -520,7 +616,8 @@ static int puppet_tick(ppu_context* c)
     if (t - g_last_ns < g_puppet_gap_ns) return 0;
     g_last_ns = t;
     if (!g_puppet) {
-        g_puppet = g_clone_mode ? make_clone(c, hero) : pick_puppet(hero);
+        if (g_clone_mode) { g_puppet = g_site_mode ? make_site_clone(c, hero) : 0; if (!g_puppet) g_puppet = make_clone(c, hero); }
+        else g_puppet = pick_puppet(hero);
         if (g_clone_mode && !g_puppet) g_puppet_on = 0;   /* one try */
         if (g_puppet && g_clone_mode) { g_puppet_ref = g_puppet; if (g_mode != 1) make_shadow_pad(g_puppet); log_skills(hero, g_puppet); g_skills_log_ms = ms_now_c(); }
         if (g_puppet) fprintf(stderr, "[coop] puppet = NPC 0x%08X vt=0x%08X\n", g_puppet, rd32(g_puppet));
@@ -598,6 +695,14 @@ __attribute__((constructor)) static void coop_register(void)
     fprintf(stderr, "[coop] observers registered\n");
     ppu_native_register(0x0014E914u, on_hero_ctor);
     ppu_native_register(0x00290054u, on_claim_pad);
+    ppu_native_register(0x001B023Cu, on_owned_by);
+    ppu_native_register(0x00101A88u, on_pair_push);
+    ppu_native_register(0x0022A174u, on_bar5);
+    ppu_native_register(0x00228A68u, on_bar8);
+    ppu_native_register(0x00221DC0u, on_pole5);
+    ppu_native_register(0x002218E0u, on_pole6);
+    ppu_native_register(0x002218D8u, on_poleh);
+    { const char* si = getenv("PS3RECOMP_COOP_SITE"); if (si && si[0] == '0') g_site_mode = 0; }
     { const char* in = getenv("PS3RECOMP_COOP_INIT"); if (in && in[0] == '0') g_script_init = 0; }
     ppu_native_register(0x001E0900u, on_npc_ctor);
     ppu_native_register(0x006BCEE4u, on_hero_create);
