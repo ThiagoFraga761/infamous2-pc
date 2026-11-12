@@ -15,9 +15,10 @@ registram `this` e deixam o código liftado rodar. Os dois endereços entram em
 - O ponteiro `[0x9BFC74]` que FEASIBILITY.md dava como candidato do herói é um
   contador de frames. Descartado.
 
-## Posição: ainda não confirmada
+## Posição: confirmada
 
-Floats que variam no objeto: 0x90 a 0x98 (e cópias em 0xE0, 0x220, 0x280),
-0x1534 a 0x1544 (cópias em 0x1BE4, 0x1BF0, 0x1C40). Os saltos eram grandes
-demais para um passo de 0,25 s, então a amostra pode ter pego um carregamento.
-Falta repetir com o herói correndo reto em campo aberto.
+`CHero + 0x90` é um vetor `float x, y, z, w` em big-endian, com w = 1.0.
+Parado ficou fixo (-48229.54, 9247.45, 0.137). Andando em linha reta variou de
+forma contínua (x de -48883 a -54538 em 8 s, ~800 por segundo; a unidade parece
+ser o centímetro). Durante combate os valores saltam: o herói dá dash, pulo e
+recuo, não é erro de leitura.
