@@ -104,12 +104,23 @@ extern int32_t g_sys_process_exit_code;
 /* Host-provided symbols the runtime and the HLE libraries link against. */
 uint8_t* vm_base = nullptr;
 extern "C" void coop_start(void);
-extern "C" void coop_call_set_pos(struct ppu_context* c) { func_0046C884(c); }
-extern "C" void coop_call_set_heading(struct ppu_context* c) { func_0046EE28(c); }
+/* a lifted function that ends in a tail jump leaves it in g_trampoline_fn for its caller to run */
+extern "C" PPU_THREAD_LOCAL void (*g_trampoline_fn)(void*);
+#define COOP_DRAIN(c) do { while (g_trampoline_fn) { void (*tf_)(void*) = g_trampoline_fn; g_trampoline_fn = 0; tf_((void*)(c)); } } while (0)
+extern "C" void coop_call_set_pos(struct ppu_context* c) { func_0046C884(c); COOP_DRAIN(c); }
+extern "C" void coop_call_set_heading(struct ppu_context* c) { func_0046EE28(c); COOP_DRAIN(c); }
 /* the hero clone: CProxySite-style spawn from an existing record, and the weak-list slot pair */
-extern "C" void coop_call_spawn(struct ppu_context* c) { func_001B2494(c); }
-extern "C" void coop_call_weak_remove(struct ppu_context* c) { func_004A38E0(c); }
-extern "C" void coop_call_weak_add(struct ppu_context* c) { func_004A3770(c); }
+extern "C" void coop_call_spawn(struct ppu_context* c) { func_001B2494(c); COOP_DRAIN(c); }
+extern "C" void coop_call_weak_remove(struct ppu_context* c) { func_004A38E0(c); COOP_DRAIN(c); }
+extern "C" void coop_call_weak_add(struct ppu_context* c) { func_004A3770(c); COOP_DRAIN(c); }
+extern "C" void coop_call_set_root_skill(struct ppu_context* c) { func_002F6C38(c); COOP_DRAIN(c); }
+extern "C" void coop_call_claim_pad(struct ppu_context* c) { func_00290054(c); COOP_DRAIN(c); }
+extern "C" void coop_call_wake(struct ppu_context* c) { func_0030D880(c); COOP_DRAIN(c); }
+extern "C" void coop_call_zone_update(struct ppu_context* c) { func_00140C28(c); COOP_DRAIN(c); }
+extern "C" void coop_call_unfreeze(struct ppu_context* c) { func_00342A78(c); COOP_DRAIN(c); }
+extern "C" void coop_call_step_reset(struct ppu_context* c) { func_0034B918(c); COOP_DRAIN(c); }
+extern "C" void coop_call_snap_ground(struct ppu_context* c) { func_004DC1C4(c); COOP_DRAIN(c); }
+extern "C" void coop_call_script_init(struct ppu_context* c) { func_001B0BCC(c); COOP_DRAIN(c); }
 extern uint32_t ppu_vm_size;                  /* ppu_loader.cpp: the OOB guard */
 
 /* Guest-callback dispatch. g_ps3_guest_caller is the hook the HLE runtime

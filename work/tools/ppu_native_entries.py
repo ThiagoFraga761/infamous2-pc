@@ -67,8 +67,17 @@ PROBES = [
     0x0014E914,     # CHero::CHero  (co-op observer, port/coop.c)
     0x001E0900,     # CNpc::CNpc    (co-op observer, port/coop.c)
     0x006BCEE4,     # CHero::Create (co-op: who builds the hero, port/coop.c)
+    0x00162D38,     # CHeroGunSkill power sync (co-op: skipped for the clone's skill, port/coop.c)
+    0x004DB65C,     # CStep::SCRIPT (co-op: how hero 1's script starts)
+    0x004DB6A4,     # CStep::SET_ROOT_SKILL
+    0x003421F8,     # schedule root skill (CStep, id, arg)
+    0x0034200C,     # skill setup (co-op observer)
+    0x002F4B5C,     # skill manager (co-op observer)
+    0x0014D968,     # CHero::vf83 tick (co-op: is the clone ticked?)
+    0x002FC3BC,     # CSkillManager::vf5 tick
     0x000AA718,     # generic Create-by-id: data record, heap (co-op: capture the hero's record, port/coop.c)
     0x000DF64C,     # a frame-level function of the main loop (co-op puppet tick, port/coop.c)
+    0x00290054,     # CPo::vf79 claim pad (co-op: the clone's script must not take pad 0, port/coop.c)
 ]
 
 # func_00314BC8's inner loop, ~85% of the function and ~5% of the main thread

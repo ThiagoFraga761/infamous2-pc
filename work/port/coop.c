@@ -43,15 +43,31 @@ static volatile int g_nnpc;
 
 #include <sys/syscall.h>
 static uint32_t ms_now_c(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint32_t)(t.tv_sec * 1000u + t.tv_nsec / 1000000u); }
-static int on_hero_ctor(ppu_context* c) { if (g_hero) { fprintf(stderr, "[coop] CHero ctor again: 0x%08X (hero 1 stays 0x%08X)\n", (uint32_t)c->gpr[3], g_hero); return 0; } g_game_tid = (int)syscall(SYS_gettid); g_hero = (uint32_t)c->gpr[3]; g_hero_ms = ms_now_c(); fprintf(stderr, "[coop] CHero ctor this=0x%08X\n", g_hero); return 0; }
+static __thread int t_in_spawn;          /* make_clone is building the clone: its CHero is not a new world */
+static void coop_world_reset(void);
+static int g_script_init = 1;   /* PS3RECOMP_COOP_INIT=0 skips the clone's init script */
+static uint32_t g_vf79_blocked;
+/* A second CHero outside make_clone is a new world (a load, a death, a fast travel): the old
+ * hero and clone are gone, so every pointer kept on them is dropped and the clone is made
+ * again once the new world has run 30 s. */
+static int on_hero_ctor(ppu_context* c)
+{
+    uint32_t h = (uint32_t)c->gpr[3];
+    if (g_hero && t_in_spawn) { fprintf(stderr, "[coop] CHero ctor (clone): 0x%08X\n", h); return 0; }
+    if (g_hero) { fprintf(stderr, "[coop] CHero ctor again: 0x%08X, new world (hero 1 was 0x%08X)\n", h, g_hero); coop_world_reset(); }
+    g_game_tid = (int)syscall(SYS_gettid); g_hero = h; g_hero_ms = ms_now_c();
+    fprintf(stderr, "[coop] CHero ctor this=0x%08X\n", g_hero);
+    return 0;
+}
 #include <execinfo.h>
+#include "coop_net.h"
 static volatile uint32_t g_hero_rec;
 static __thread uint32_t t_last_rec;     /* the record the generic Create-by-id was last given */
 static int on_create_by_id(ppu_context* x) { t_last_rec = (uint32_t)x->gpr[3]; return 0; }
 
 static int on_hero_create(ppu_context* x)
 {
-    if (!g_hero_rec && t_last_rec && ok(t_last_rec, 0x44)) {
+    if (!t_in_spawn && t_last_rec && ok(t_last_rec, 0x44) && t_last_rec != g_hero_rec) {
         g_hero_rec = t_last_rec;
         fprintf(stderr, "[coop] hero record = 0x%08X\n", g_hero_rec);
         for (int i = 0; i < 17; i += 4) fprintf(stderr, "[coop]   rec+%02X: %08X %08X %08X %08X\n", i * 4, rd32(g_hero_rec + i * 4), rd32(g_hero_rec + i * 4 + 4), rd32(g_hero_rec + i * 4 + 8), rd32(g_hero_rec + i * 4 + 12));
@@ -61,6 +77,47 @@ static int on_hero_create(ppu_context* x)
     for (int i = 0; i < n; i++) fprintf(stderr, "[coop]   bt %d %p\n", i, bt[i]);
     return 0;
 }
+
+/* docs/coop/CLONE_AUTOSAVE.md (a1): the clone's CHeroGunSkill must not run the power sync (0x162D38):
+ * it rewrites the shared power slots and asks for an autosave every frame. */
+static volatile uint32_t g_puppet_ref;
+static int on_power_sync(ppu_context* x)
+{
+    uint32_t cl = g_puppet_ref;
+    if (!cl) return 0;
+    uint32_t m = rd32(cl + 0x378);
+    if (m && (uint32_t)x->gpr[3] == rd32(m + 0x34)) return 1;     /* the clone's own skill: skip */
+    return 0;
+}
+
+
+/* observers of the skill setup of the hero: who starts the hero's script, with what */
+static volatile uint32_t g_tk[4];      /* hero1 vf83, clone vf83, hero1 mgr, clone mgr */
+static int on_tick_hero(ppu_context* x) { uint32_t o = (uint32_t)x->gpr[3]; if (o == g_hero) g_tk[0]++; else if (o && o == g_puppet_ref) g_tk[1]++; return 0; }
+static int on_tick_mgr(ppu_context* x)
+{
+    uint32_t o = (uint32_t)x->gpr[3];
+    if (g_hero && o == rd32(g_hero + 0x378)) g_tk[2]++;
+    else if (g_puppet_ref && o == rd32(g_puppet_ref + 0x378)) g_tk[3]++;
+    return 0;
+}
+static int skill_obs(ppu_context* x, const char* tag)
+{
+    uint32_t obj = (uint32_t)x->gpr[3];
+    if (!obj || obj < 0x10000u || obj > 0xBF000000u) return 0;
+    uint32_t owner = ok(obj, 0x34) ? rd32(obj + 0x30) : 0;
+    int is_hero = ok(obj, 4) && rd32(obj) == 0x8DD9F8u;
+    int owner_hero = owner > 0x10000u && owner < 0xBF000000u && ok(owner, 4) && rd32(owner) == 0x8DD9F8u;
+    if (!is_hero && !owner_hero) return 0;
+    uint32_t h = is_hero ? obj : owner;
+    fprintf(stderr, "[coop skill] %s lr=0x%08X obj=0x%08X(%s) r4=0x%08X r5=0x%08X r6=0x%08X r7=0x%08X\n", tag, (uint32_t)x->lr, obj, h == g_puppet_ref ? "clone" : "hero1", (uint32_t)x->gpr[4], (uint32_t)x->gpr[5], (uint32_t)x->gpr[6], (uint32_t)x->gpr[7]);
+    return 0;
+}
+static int on_so1(ppu_context* x) { return skill_obs(x, "SCRIPT_4DB65C"); }
+static int on_so2(ppu_context* x) { return skill_obs(x, "SET_ROOT_4DB6A4"); }
+static int on_so3(ppu_context* x) { return skill_obs(x, "SCHED_3421F8"); }
+static int on_so4(ppu_context* x) { return skill_obs(x, "SETUP_34200C"); }
+static int on_so5(ppu_context* x) { return skill_obs(x, "MGR_2F4B5C"); }
 
 static int on_npc_ctor(ppu_context* c)
 {
@@ -79,6 +136,19 @@ extern void coop_call_set_heading(ppu_context*);
 extern void coop_call_spawn(ppu_context*);
 extern void coop_call_weak_remove(ppu_context*);
 extern void coop_call_weak_add(ppu_context*);
+extern void coop_call_set_root_skill(ppu_context*);
+extern void coop_call_claim_pad(ppu_context*);
+extern void coop_call_wake(ppu_context*);
+extern void coop_call_zone_update(ppu_context*);   /* func_00140C28, r3 = obj+0x380 */
+extern void coop_call_unfreeze(ppu_context*);      /* func_00342A78, r3 = obj */
+extern void coop_call_step_reset(ppu_context*);   /* CStep::vf24 0x34B918, r3 = obj (CLONE_TELEPORT.md 6) */
+extern void coop_call_snap_ground(ppu_context*);  /* CSo::SNAP_TO_GROUND 0x4DC1C4, r3 = obj */
+extern void coop_call_script_init(ppu_context*);  /* func_001B0BCC, r3 = obj: the record's init script (CLONE_SPAWN_INIT.md step 6) */
+/* PS3RECOMP_COOP_MODE: "stream" = one world, the second player is a real second controller on port 1
+ * (Sunshine/Moonlight, or any pad); "net" = two worlds, positions over UDP (coop_net). */
+static int g_mode;   /* 0 off, 1 stream, 2 net */
+static float g_leash = 1500.0f;   /* stream: the clone is pulled back beside the hero beyond this (cm) */
+static int g_skills_mode;
 static int g_clone_mode;
 extern void coop_call_set_pos(ppu_context*); /* main.cpp: the lifted function has C++ linkage */
 static int g_puppet_on;
@@ -161,7 +231,7 @@ static uint32_t make_clone(ppu_context* c, uint32_t h1)
     if (rd32(0xA011A4u) != h1) { fprintf(stderr, "[coop] clone: global hero 0x%08X is not 0x%08X\n", rd32(0xA011A4u), h1); return 0; }
     ppu_context saved = *c;
     c->gpr[3] = D; c->gpr[4] = X; c->gpr[5] = Y;
-    coop_call_spawn(c);
+    t_in_spawn = 1; coop_call_spawn(c); t_in_spawn = 0;
     uint32_t h2 = (uint32_t)c->gpr[3];
     *c = saved;
     if (!h2) { fprintf(stderr, "[coop] clone: spawn returned 0\n"); return 0; }
@@ -184,6 +254,8 @@ static uint32_t make_clone(ppu_context* c, uint32_t h1)
 #define PAD0 0xA058D0u
 #define PAD1 0xA05F60u
 static int g_shadow_ok;
+static int g_mirror;   /* PS3RECOMP_COOP_MIRROR=1: the clone runs on a copy of the local pad (test of its skills) */
+static uint32_t g_skills_log_ms;
 static float g_cam_off; static int g_cam_have;
 static float g_stick_flip = 1.0f;       /* PS3RECOMP_COOP_STICK_FLIP=-1 mirrors the turn */
 static void wrf(uint32_t ea, float f) { uint32_t u; memcpy(&u, &f, 4); u = __builtin_bswap32(u); memcpy(vm_base + ea, &u, 4); }
@@ -202,8 +274,9 @@ static void make_shadow_pad(uint32_t clone)
 static float angdiff(float a, float b) { float d = a - b; while (d > 3.14159265f) d -= 6.2831853f; while (d < -3.14159265f) d += 6.2831853f; return d; }
 
 /* once per frame, on the game thread */
-static void clone_motion(uint32_t hero)
+static void clone_motion(uint32_t hero, const coop_state* rs, int have, uint32_t cl)
 {
+    if (g_mirror) { memcpy(vm_base + SHADOW_PAD + 4, vm_base + PAD0 + 4, 0x188 - 4); return; }
     static float hx[8], hy[8]; static uint32_t ht[8]; static int hn;
     uint32_t now = ms_now_c();
     /* local hero velocity from the last ~100 ms, and the camera calibration */
@@ -221,24 +294,103 @@ static void clone_motion(uint32_t hero)
             }
         }
     }
-    /* remote velocity from the packets ~100 ms apart */
+    /* the remote's interpolated velocity plus a pull toward its position (closed loop on the
+     * stick: the clone's own locomotion does the moving, set_pos only snaps big errors) */
     float sx = 0, sy = 0, mag = 0;
-    int n = g_rh_n;
-    if (g_recv_on && n >= 8 && now - g_rx_ms < 500) {
-        int a = (n - 1) % RXH; uint32_t ta = g_rh_ms[a]; int b = a;
-        for (int k = 1; k < RXH - 1 && k < n; k++) { int j = ((n - 1 - k) % RXH + RXH) % RXH; if (ta - g_rh_ms[j] >= 100) { b = j; break; } }
-        float dt = (float)(ta - g_rh_ms[b]) / 1000.0f;
-        if (b != a && dt > 0.05f) {
-            float vx = (g_rh[a][0] - g_rh[b][0]) / dt, vy = (g_rh[a][1] - g_rh[b][1]) / dt;
-            float sp = sqrtf(vx * vx + vy * vy);
-            if (sp > 60.0f && g_cam_have) {
-                float ang = g_stick_flip * (atan2f(vy, vx) - g_cam_off);
-                mag = sp / 700.0f; if (mag > 1.0f) mag = 1.0f; if (mag < 0.25f) mag = 0.25f;
-                sx = mag * cosf(ang); sy = mag * sinf(ang);
-            }
+    if (have && cl) {
+        float ex = rs->x - rdpos(cl, 0), ey = rs->y - rdpos(cl, 1);
+        float vx = rs->vx + 3.0f * ex, vy = rs->vy + 3.0f * ey;
+        float sp = sqrtf(vx * vx + vy * vy);
+        if (sp > 40.0f) {
+            float ang = g_stick_flip * (atan2f(vy, vx) - (g_cam_have ? g_cam_off : 0.0f));
+            mag = sp / 700.0f; if (mag > 1.0f) mag = 1.0f; if (mag < 0.2f) mag = 0.2f;
+            sx = mag * cosf(ang); sy = mag * sinf(ang);
         }
     }
     wrf(SHADOW_PAD + 4, sx); wrf(SHADOW_PAD + 8, sy); wrf(SHADOW_PAD + 0xC, mag);
+}
+
+
+/* D1 of docs/coop/CLONE_SKILLS.md: the skill manager of both heroes, read-only */
+static void log_skills(uint32_t h1, uint32_t cl)
+{
+    uint32_t hs[2] = { h1, cl };
+    for (int i = 0; i < 2; i++) {
+        uint32_t e = hs[i], m = rd32(e + 0x378);
+        uint8_t frozen = vm_base[e + 0x375];
+        fprintf(stderr, "[coop] skills %s 0x%08X mgr=0x%08X FROZEN=%u", i ? "clone" : "hero1", e, m, frozen);
+        if (m && ok(m, 0x40)) {
+            uint32_t r = rd32(m + 0x34);
+            fprintf(stderr, " m28=%08X m2C=%08X m30=%08X root=0x%08X m38=%08X m3C=%08X", rd32(m + 0x28), rd32(m + 0x2C), rd32(m + 0x30), r, rd32(m + 0x38), rd32(m + 0x3C));
+            if (r && ok(r, 0x60)) fprintf(stderr, " | root vt=%08X owner=%08X arg=%08X s2C=%08X s50=%08X s54=%08X", rd32(r), rd32(r + 0x1C), rd32(r + 0x20), rd32(r + 0x2C), rd32(r + 0x50), rd32(r + 0x54));
+        }
+        fprintf(stderr, "\n");
+    }
+}
+
+
+/* docs/coop/CLONE_SKILLS.md 6.1/6.2: the clone is born FROZEN with an empty skill manager;
+ * hero 1's root skill is a CHeroGunSkill (class id 383, arg 0xB4). Unfreeze, then build the
+ * same root for the clone through func_002F6C38(manager, id, arg). */
+/* Put the clone beside the hero and onto the ground: set_pos alone left it in the air with no
+ * ground object (+0x390), and it fell through the map in CJumpSkill (docs/coop/CLONE_LIVE_DIFF.md). */
+static void place_clone(ppu_context* c, uint32_t hero, uint32_t cl, float side)
+{
+    ppu_context saved = *c;
+    float p[4] = { rdpos(hero, 0) + side, rdpos(hero, 1), rdpos(hero, 2) + 50.0f, 1.0f };
+    c->gpr[3] = cl;
+    uint8_t* v = (uint8_t*)&c->vr[2];
+    for (int i = 0; i < 4; i++) { uint32_t u; memcpy(&u, &p[i], 4); v[4*i] = u >> 24; v[4*i+1] = u >> 16; v[4*i+2] = u >> 8; v[4*i+3] = u; }
+    t_in_puppet = 1;
+    coop_call_set_pos(c); *c = saved;
+    c->gpr[3] = cl; coop_call_step_reset(c); *c = saved;
+    c->gpr[3] = cl; coop_call_snap_ground(c); *c = saved;
+    t_in_puppet = 0;
+}
+
+static void give_clone_skills(ppu_context* c, uint32_t h1, uint32_t cl)
+{
+    uint32_t m1 = rd32(h1 + 0x378), m2 = rd32(cl + 0x378);
+    if (!m1 || !m2) return;
+    uint32_t r1 = rd32(m1 + 0x34);
+    if (!r1) return;
+    uint32_t arg = rd32(r1 + 0x20);
+    uint32_t id = 0;
+    switch (rd32(r1)) { case 0x8DE430u: id = 383; break; case 0x8E4C00u: id = 351; break; default: break; }
+    if (!id) { fprintf(stderr, "[coop] skills: hero 1 root vtable 0x%08X is not mapped\n", rd32(r1)); return; }
+    /* docs/coop/CLONE_SPAWN_INIT.md steps 3-5. The clone entered the world near the origin, so
+     * its zone activation (+0x380) holds the zone of that spot and keeps it frozen or out of the
+     * solve list. Put it beside the hero, let the activation read the zone of the new spot, and
+     * thaw it the game's way: func_00342A78 also turns the movement controller (+0xF4) back on
+     * and registers the character, which writing the FROZEN byte (+0x375) by hand skipped. */
+    {
+        place_clone(c, h1, cl, 200.0f);
+        ppu_context saved = *c;
+        unsigned fz0 = vm_base[cl + 0x375];
+        c->gpr[3] = cl + 0x380; coop_call_zone_update(c); *c = saved;
+        unsigned fz1 = vm_base[cl + 0x375];
+        if (fz1) { c->gpr[3] = cl; coop_call_unfreeze(c); *c = saved; }
+        fprintf(stderr, "[coop] skills: clone thaw: FROZEN %u -> zone update %u -> unfreeze %u | zone +44C=0x%08X state +43C=0x%08X A8=%d\n",
+                fz0, fz1, vm_base[cl + 0x375], rd32(cl + 0x44C), rd32(cl + 0x43C), (int)rd32(cl + 0xA8));
+    }
+    if (g_script_init && g_puppet_ref == cl) {
+        /* the record's init script: on hero 1 it sets the skill traits and clips (the run gets its
+         * speed from the active clip), the power handlers and the effect children
+         * (CLONE_LOCOMOTION.md F1, CLONE_ANIMATION.md R3). */
+        ppu_context s0 = *c;
+        c->gpr[3] = cl; coop_call_script_init(c); *c = s0;
+        fprintf(stderr, "[coop] skills: clone init script ran: root 0x%08X pending %d/0x%X, power handlers +91C?, pad claims blocked %u\n",
+                rd32(m2 + 0x34), (int)rd32(m2 + 0x28), rd32(m2 + 0x2C), g_vf79_blocked);
+    }
+    if (rd32(m2 + 0x34)) return;
+    ppu_context saved = *c;
+    /* func_002F6C38 applies the PENDING request in the manager (+0x28 id, +0x2C arg, -1 = none)
+     * when the owner is set (+0x30) and there is no root yet (+0x34): file it, then run it. */
+    wr32(m2 + 0x28, id); wr32(m2 + 0x2C, arg);
+    c->gpr[3] = m2; c->gpr[4] = id; c->gpr[5] = arg;
+    coop_call_set_root_skill(c);
+    *c = saved;
+    fprintf(stderr, "[coop] skills: clone root set (id %u arg 0x%X) -> mgr root 0x%08X, FROZEN %u\n", id, arg, rd32(m2 + 0x34), vm_base[cl + 0x375]);
 }
 
 static uint32_t pick_puppet(uint32_t hero)
@@ -256,6 +408,83 @@ static uint32_t pick_puppet(uint32_t hero)
     return best;
 }
 
+
+
+/* stream mode: the clone claims pad port 1 (CPo::vf79) so the second controller drives it */
+static void claim_pad1(ppu_context* c, uint32_t cl)
+{
+    ppu_context saved = *c;
+    c->gpr[3] = cl; c->gpr[4] = 1;
+    coop_call_claim_pad(c);
+    *c = saved;
+    fprintf(stderr, "[coop] stream: clone claimed pad 1 -> +2B4=0x%08X joyid=%d\n", rd32(cl + 0x2B4), (int)rd32(cl + 0x2BC));
+}
+
+/* stream mode: one camera, so the clone may not wander off screen: teleport it back when too far */
+static void stream_leash(ppu_context* c, uint32_t hero, uint32_t cl)
+{
+    float dx = rdpos(cl, 0) - rdpos(hero, 0), dy = rdpos(cl, 1) - rdpos(hero, 1), dz = rdpos(cl, 2) - rdpos(hero, 2);
+    /* height too: a clone falling under the map right below the hero is never far on the plane */
+    if (dx * dx + dy * dy < g_leash * g_leash && dz > -800.0f) return;
+    place_clone(c, hero, cl, 250.0f);
+    fprintf(stderr, "[coop] stream: clone was %.0f cm away (dz %.0f), put back beside the hero -> z %.0f ground 0x%08X\n",
+            sqrtf(dx * dx + dy * dy + dz * dz), dz, rdpos(cl, 2), rd32(cl + 0x390));
+}
+
+
+/* docs/coop/CLONE_RUN.md: the solver only steps a character whose state (+0xA8) is 1; a hero
+ * born still sits at 0 and the run skill never wakes it. CSo::vf37(obj, 1) does. */
+static uint32_t g_wakes;
+/* G1 (CLONE_SPAWN_INIT.md): the hero's init script claims a pad for its owner. On the clone that
+ * would take pad 0 from hero 1; only our own claim (r4 = 1, port 1) goes through. */
+static int on_claim_pad(ppu_context* x)
+{
+    uint32_t o = (uint32_t)x->gpr[3];
+    if (!o || o != g_puppet_ref || (uint32_t)x->gpr[4] == 1u) return 0;
+    g_vf79_blocked++;
+    fprintf(stderr, "[coop] clone: blocked a pad claim r4=%u lr=0x%08X\n", (uint32_t)x->gpr[4], (uint32_t)x->lr);
+    x->gpr[3] = 0;
+    return 1;
+}
+static int g_puppet_cfg, g_skills_cfg;   /* what the environment asked for, to start over in a new world */
+static void coop_world_reset(void)
+{
+    g_puppet = 0; g_puppet_ref = 0; g_shadow_ok = 0;
+    g_skills_log_ms = 0; g_cam_have = 0; g_yaw_have = 0;
+    g_puppet_on = g_puppet_cfg; g_skills_mode = g_skills_cfg;
+}
+static void clone_wake_if_moving(ppu_context* c, uint32_t cl)
+{
+    uint32_t pad = rd32(cl + 0x2B4);
+    if (!pad || !ok(pad, 0x10)) return;
+    float sx = rdf(pad + 4), sy = rdf(pad + 8);
+    if (sx * sx + sy * sy < 0.01f || rd32(cl + 0xA8) == 1u) return;
+    ppu_context saved = *c;
+    c->gpr[3] = cl; c->gpr[4] = 1;
+    coop_call_wake(c);
+    *c = saved;
+    g_wakes++;
+}
+
+static int g_net_on; static int g_pin_save;
+static uint64_t g_tick_ns_sum, g_tick_n; static uint32_t g_stat_ms;
+/* the local hero's state for the other side, once per frame */
+static void publish_local(uint32_t hero)
+{
+    if (!g_net_on) return;
+    static float px, py, pz; static uint32_t pt; static float vx, vy, vz;
+    uint32_t now = ms_now_c();
+    float x = rdpos(hero, 0), y = rdpos(hero, 1), z = rdpos(hero, 2);
+    if (pt && now - pt >= 50u) { float dt = (float)(now - pt) / 1000.0f; vx = (x - px) / dt; vy = (y - py) / dt; vz = (z - pz) / dt; px = x; py = y; pz = z; pt = now; }
+    else if (!pt) { px = x; py = y; pz = z; pt = now; }
+    coop_state s; memset(&s, 0, sizeof s);
+    s.x = x; s.y = y; s.z = z; s.vx = vx; s.vy = vy; s.vz = vz;
+    s.heading = atan2f(vy, vx);
+    float sx = rdf(PAD0 + 4), sy = rdf(PAD0 + 8);
+    s.stick_x = (int8_t)(sx * 127.0f); s.stick_y = (int8_t)(sy * 127.0f);
+    coop_net_publish(&s);
+}
+
 static int puppet_tick(ppu_context* c)
 {
     if (!g_puppet_on || t_in_puppet) return 0;
@@ -266,18 +495,39 @@ static int puppet_tick(ppu_context* c)
     if (ms_now_c() - g_hero_ms < 30000u) return 0;
     static int first = 1;
     if (first) { first = 0; fprintf(stderr, "[coop] get_pos(hero) hook live\n"); }
-    if (g_shadow_ok && g_puppet) clone_motion(hero);      /* every frame: the stick the clone runs on */
+    if (g_skills_log_ms && ms_now_c() - g_skills_log_ms > 5000u) { g_skills_log_ms = 0; if (g_skills_mode) { give_clone_skills(c, hero, g_puppet); if (g_mode == 1) claim_pad1(c, g_puppet); g_skills_log_ms = ms_now_c() - 3000u; g_skills_mode = 0; } log_skills(hero, g_puppet); }
+    if (g_puppet && g_puppet_ref && (g_skills_log_ms == 0)) clone_wake_if_moving(c, g_puppet);
+    uint64_t t0_ = now_ns();
+    coop_state rs; memset(&rs, 0, sizeof rs);
+    int have = g_net_on && coop_net_remote(&rs, coop_net_now_ms());
+    g_recv_on = have;
+    publish_local(hero);
+    if (g_shadow_ok && g_puppet) { if (g_pin_save) vm_base[0xA008A1u] = 1; clone_motion(hero, &rs, have, g_puppet); }   /* PS3RECOMP_COOP_PINSAVE=1: saves stay off while a clone exists */      /* every frame: the stick the clone runs on */
+    g_tick_ns_sum += now_ns() - t0_; g_tick_n++;
+    if (ms_now_c() - g_stat_ms >= 2000u) {
+        g_stat_ms = ms_now_c();
+        coop_net_stat_t st; memset(&st, 0, sizeof st); if (g_net_on) coop_net_stats(&st);
+        float cx = g_puppet ? rdpos(g_puppet, 0) : 0, cy = g_puppet ? rdpos(g_puppet, 1) : 0;
+        float ex = have ? rs.x - cx : 0, ey = have ? rs.y - cy : 0;
+        fprintf(stderr, "[coop stats] tick %.1f us avg | net sent %llu recv %llu lost %llu ooo %llu rtt %d age %u | remote %s (%.0f,%.0f v=%.0f,%.0f) clone (%.0f,%.0f) err %.0f | shadow stick %.2f,%.2f\n",
+                g_tick_n ? (double)g_tick_ns_sum / g_tick_n / 1000.0 : 0.0, (unsigned long long)st.sent, (unsigned long long)st.received, (unsigned long long)st.lost,
+                (unsigned long long)st.out_of_order, (int)st.rtt_ms, (unsigned)st.last_rx_age_ms, have ? "yes" : "no", rs.x, rs.y, rs.vx, rs.vy, cx, cy, sqrtf(ex * ex + ey * ey),
+                g_shadow_ok ? rdf(SHADOW_PAD + 4) : 0.0f, g_shadow_ok ? rdf(SHADOW_PAD + 8) : 0.0f);
+        fprintf(stderr, "[coop ticks/2s] hero1 vf83 %u mgr %u A8=%u | clone vf83 %u mgr %u A8=%u wakes %u pad1 %.2f,%.2f\n", g_tk[0], g_tk[2], g_hero ? rd32(g_hero + 0xA8) : 0, g_tk[1], g_tk[3], g_puppet ? rd32(g_puppet + 0xA8) : 0, g_wakes, rdf(0xA05F60 + 4), rdf(0xA05F60 + 8)); g_tk[0] = g_tk[1] = g_tk[2] = g_tk[3] = 0;
+        g_tick_ns_sum = 0; g_tick_n = 0;
+    }
     uint64_t t = now_ns();
     if (t - g_last_ns < g_puppet_gap_ns) return 0;
     g_last_ns = t;
     if (!g_puppet) {
         g_puppet = g_clone_mode ? make_clone(c, hero) : pick_puppet(hero);
         if (g_clone_mode && !g_puppet) g_puppet_on = 0;   /* one try */
-        if (g_puppet && g_clone_mode) make_shadow_pad(g_puppet);
+        if (g_puppet && g_clone_mode) { g_puppet_ref = g_puppet; if (g_mode != 1) make_shadow_pad(g_puppet); log_skills(hero, g_puppet); g_skills_log_ms = ms_now_c(); }
         if (g_puppet) fprintf(stderr, "[coop] puppet = NPC 0x%08X vt=0x%08X\n", g_puppet, rd32(g_puppet));
         return 0;
     }
     if (rd32(g_puppet) < 0x800000 || rd32(g_puppet) > 0x940000) { g_puppet = 0; return 0; }
+    if (g_mode == 1) { stream_leash(c, hero, g_puppet); return 0; }
     /* The thread's own context, saved and put back: a copy is a second "thread" to the
      * atomics layer (reservations, SPU coherence marks) and left the main loop spinning. */
     ppu_context saved = *c;
@@ -285,19 +535,22 @@ static int puppet_tick(ppu_context* c)
     tp->gpr[3] = g_puppet;
     float p[4];
     if (g_recv_on) {
-        if (ms_now() - g_rx_ms > 2000) return 0;      /* the other side went quiet */
-        p[0] = g_rx[0]; p[1] = g_rx[1]; p[2] = g_rx[2]; p[3] = 1.0f;
+        p[0] = rs.x; p[1] = rs.y; p[2] = rs.z; p[3] = 1.0f;
         /* Two characters in the same spot are two colliders inside each other: the
          * solver hung the game. Keep the puppet at least 2 m from the local hero. */
         float dx = p[0] - rdpos(hero, 0), dy = p[1] - rdpos(hero, 1);
         if (!g_clone_mode && dx * dx + dy * dy < 200.0f * 200.0f) { p[0] = rdpos(hero, 0) + 200.0f; p[1] = rdpos(hero, 1); }
     } else {
         p[0] = rdpos(hero, 0) + 400.0f; p[1] = rdpos(hero, 1); p[2] = rdpos(hero, 2); p[3] = 1.0f;
+        if (g_mirror && g_shadow_ok) {      /* it runs beside me on my own input; pull it back only when it strays */
+            float ex = p[0] - rdpos(g_puppet, 0), ey = p[1] - rdpos(g_puppet, 1);
+            if (ex * ex + ey * ey < 800.0f * 800.0f && rdpos(g_puppet, 0) != 0.0f) { *c = saved; return 0; }
+        }
     }
     if (g_clone_mode && g_shadow_ok && g_recv_on) {
         /* the clone runs on its own (shadow pad); only pull it back when it has drifted */
         float ex = p[0] - rdpos(g_puppet, 0), ey = p[1] - rdpos(g_puppet, 1);
-        if (ex * ex + ey * ey < 150.0f * 150.0f) { *c = saved; return 0; }
+        if (ex * ex + ey * ey < 800.0f * 800.0f) { *c = saved; return 0; }
     }
     uint8_t* v = (uint8_t*)&tp->vr[2];
     for (int i = 0; i < 4; i++) { uint32_t u; memcpy(&u, &p[i], 4); v[4*i] = u >> 24; v[4*i+1] = u >> 16; v[4*i+2] = u >> 8; v[4*i+3] = u; }
@@ -337,14 +590,22 @@ static void* probe(void* arg)
  * when the first guest function runs. */
 __attribute__((constructor)) static void coop_register(void)
 {
+    { const char* m = getenv("PS3RECOMP_COOP_MODE");
+      if (m && !strcmp(m, "stream")) { g_mode = 1; setenv("PS3RECOMP_COOP_PROBE", "1", 1); setenv("PS3RECOMP_COOP_PUPPET", "1", 1); setenv("PS3RECOMP_COOP_CLONE", "1", 1); setenv("PS3RECOMP_COOP_SKILLS", "1", 1); }
+      else if (m && !strcmp(m, "net")) { g_mode = 2; setenv("PS3RECOMP_COOP_PROBE", "1", 1); setenv("PS3RECOMP_COOP_PUPPET", "1", 1); setenv("PS3RECOMP_COOP_CLONE", "1", 1); setenv("PS3RECOMP_COOP_SKILLS", "1", 1); } }
     const char* e = getenv("PS3RECOMP_COOP_PROBE");
     if (!e || e[0] != '1') return;
     fprintf(stderr, "[coop] observers registered\n");
     ppu_native_register(0x0014E914u, on_hero_ctor);
+    ppu_native_register(0x00290054u, on_claim_pad);
+    { const char* in = getenv("PS3RECOMP_COOP_INIT"); if (in && in[0] == '0') g_script_init = 0; }
     ppu_native_register(0x001E0900u, on_npc_ctor);
     ppu_native_register(0x006BCEE4u, on_hero_create);
     ppu_native_register(0x000AA718u, on_create_by_id);
-    { const char* p = getenv("PS3RECOMP_COOP_PUPPET"); if (p && p[0] == '1') { g_puppet_on = 1; { const char* cl = getenv("PS3RECOMP_COOP_CLONE"); g_clone_mode = cl && cl[0] == '1'; } { const char* fl = getenv("PS3RECOMP_COOP_STICK_FLIP"); if (fl && atoi(fl) < 0) g_stick_flip = -1.0f; } { const char* y = getenv("PS3RECOMP_COOP_YAW_DEG"); if (y) g_yaw_off = (float)atof(y) * 3.14159265f / 180.0f; } { const char* g = getenv("PS3RECOMP_COOP_GAP_MS"); if (g && atoi(g) > 0) g_puppet_gap_ns = (uint64_t)atoi(g) * 1000000ull; } ppu_native_register(0x000DF64Cu, puppet_tick); } }
+    ppu_native_register(0x00162D38u, on_power_sync);
+    ppu_native_register(0x14D968u, on_tick_hero); ppu_native_register(0x2FC3BCu, on_tick_mgr);
+    ppu_native_register(0x4DB65Cu, on_so1); ppu_native_register(0x4DB6A4u, on_so2); ppu_native_register(0x3421F8u, on_so3); ppu_native_register(0x34200Cu, on_so4); ppu_native_register(0x2F4B5Cu, on_so5);
+    { const char* p = getenv("PS3RECOMP_COOP_PUPPET"); if (p && p[0] == '1') { g_puppet_on = 1; g_puppet_cfg = 1; { const char* cl = getenv("PS3RECOMP_COOP_CLONE"); g_clone_mode = cl && cl[0] == '1'; } { const char* le = getenv("PS3RECOMP_COOP_LEASH"); if (le && atof(le) > 100.0) g_leash = (float)atof(le); } { const char* ps = getenv("PS3RECOMP_COOP_PINSAVE"); g_pin_save = ps && ps[0] == '1'; } { const char* mi = getenv("PS3RECOMP_COOP_MIRROR"); g_mirror = mi && mi[0] == '1'; } { const char* sk = getenv("PS3RECOMP_COOP_SKILLS"); g_skills_mode = sk && sk[0] == '1'; g_skills_cfg = g_skills_mode; } { const char* fl = getenv("PS3RECOMP_COOP_STICK_FLIP"); if (fl && atoi(fl) < 0) g_stick_flip = -1.0f; } { const char* y = getenv("PS3RECOMP_COOP_YAW_DEG"); if (y) g_yaw_off = (float)atof(y) * 3.14159265f / 180.0f; } { const char* g = getenv("PS3RECOMP_COOP_GAP_MS"); if (g && atoi(g) > 0) g_puppet_gap_ns = (uint64_t)atoi(g) * 1000000ull; } ppu_native_register(0x000DF64Cu, puppet_tick); } }
 }
 
 void coop_start(void)
@@ -352,8 +613,9 @@ void coop_start(void)
     const char* e = getenv("PS3RECOMP_COOP_PROBE");
     if (!e || e[0] != '1') return;
     pthread_t nt;
-    { const char* a = getenv("PS3RECOMP_COOP_SEND"); if (a && *a && pthread_create(&nt, NULL, net_send, (void*)a) == 0) pthread_detach(nt); }
-    { const char* a = getenv("PS3RECOMP_COOP_RECV"); if (a && *a && pthread_create(&nt, NULL, net_recv, (void*)a) == 0) pthread_detach(nt); }
+    { const char* s = getenv("PS3RECOMP_COOP_SEND"); const char* r = getenv("PS3RECOMP_COOP_RECV");
+      if ((s && *s) || (r && *r)) { g_net_on = coop_net_start(s && *s ? s : NULL, r && *r ? atoi(r) : 0) == 0; fprintf(stderr, "[coop] network layer %s\n", g_net_on ? "on" : "FAILED"); } }
+    (void)nt;
     pthread_t t;
     if (pthread_create(&t, NULL, probe, NULL) == 0) pthread_detach(t);
 }

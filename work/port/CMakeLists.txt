@@ -220,6 +220,7 @@ add_executable(${PROJECT_NAME}
     native_passes.c
     re_trace.c
     coop.c
+    coop_net.c
     ppu_native.cpp          # native stand-ins for lifted PPU code (tools/ppu_native_entries.py)
     ${PS3RECOMP_SCAFFOLD}
     ${HLE_NID_TABLE}
