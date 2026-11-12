@@ -27,6 +27,7 @@
 !/work/port/port_cpu_check.c
 !/work/port/native_passes.c
 !/work/port/re_trace.c
+!/work/port/coop.c
 !/work/port/ppu_native.cpp
 !/work/port/ppu_native.h
 !/work/port/job2025_kernels_native.c
