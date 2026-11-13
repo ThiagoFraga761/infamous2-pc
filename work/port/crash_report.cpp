@@ -40,6 +40,7 @@
 #ifndef _WIN32
 #include <execinfo.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -144,7 +145,14 @@ void on_alarm(int)
 {
     /* The handler below hung. SIGABRT at its default: a core, then the end. */
     signal(SIGABRT, SIG_DFL);
+    /* This thread may be the one inside the handler for SIGABRT, which is
+     * blocked there: unblocked, or the raise only stays pending. */
+    sigset_t m;
+    sigemptyset(&m);
+    sigaddset(&m, SIGABRT);
+    pthread_sigmask(SIG_UNBLOCK, &m, NULL);
     raise(SIGABRT);
+    syscall(SYS_tgkill, getpid(), (pid_t)syscall(SYS_gettid), SIGKILL);
 }
 
 void default_and_return(int sig, const siginfo_t* si)

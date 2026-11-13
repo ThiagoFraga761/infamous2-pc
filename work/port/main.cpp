@@ -775,12 +775,12 @@ extern "C" void port_log_drain(void)
 /* Before an execve: the log drained, and stdout and stderr back on what they
  * were at start, for the next process to pump again. */
 /* crash_report.cpp, from a fatal signal: port_log_drain without its locks (the
- * dying thread may hold one, or stdout's). stdout only if its lock is free;
- * then up to 1 s for the pump threads to empty the pipes and their buffers --
- * racy reads, of a process that is about to end. */
+ * dying thread may hold one). Up to 1 s for the pump threads to empty the
+ * pipes and their buffers -- racy reads, of a process that is about to end.
+ * stdout's own buffer is left alone: its lock is recursive, so a thread that
+ * died inside a printf would get it and flush a half-written buffer. */
 extern "C" void port_log_drain_for_crash(void)
 {
-    if (ftrylockfile(stdout) == 0) { fflush_unlocked(stdout); funlockfile(stdout); }
     for (int t = 0; t < 100; t++) {
         int pending = 0;
         for (log_pump& L : s_logs) {
@@ -905,7 +905,6 @@ int main(int argc, char** argv)
     /* RT_ASPECT=auto and ASPECT=auto (the Ultrawide option, or play.sh) as
      * the monitor's shape, while no thread but the log pump runs. */
     port_resolve_aspect_auto();
-    port_sdl_preinit();      /* pad + audio on this thread, before the rsx and guest threads */
 
     /* inFAMOUS 2: the audio sync the main thread waits on comes from its Wwise
      * jobs' own throw_event, so a job must not also get a synthetic "job done"
@@ -1085,6 +1084,10 @@ int main(int argc, char** argv)
     /* Install the guest-callback hook, then start the frame clock. It no-ops
      * until the title registers its vblank and flip handlers during init. */
     g_ps3_guest_caller = harness_guest_caller;
+    /* SDL's pad and audio up on this thread, before the rsx and guest
+     * threads -- and after every setenv above: the init starts SDL's own
+     * hotplug threads. */
+    port_sdl_preinit();
     CreateThread(NULL, 4u * 1024 * 1024, frame_clock, NULL, 0, NULL);
 #ifdef INFAMOUS_COOP
     port_split_wait_shape();   /* co-op split screen: the halves' shape from the real window */
