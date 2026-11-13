@@ -191,3 +191,83 @@ volta sozinho no mundo novo.
 - **Vibração**: não auditada no código; cada herói lê o próprio pad, então o motor deve ser o do pad
   dele **[guess]**.
 - **`coop_teardown`** usa UNSPAWN em v2/cam2 fora da lista de render (A4 zerou `+0x2CA`); não testado.
+
+---
+
+## 8. Sessão online de 12/11 22:42 (`/tmp/coop_host_live.log`, build bbac1d8) e correções
+
+Sessão do Thiago como host (`PS3RECOMP_COOP_REMOTE=host`, sem `SPLIT`), amigo no ROG, 4 conexões.
+
+### 8.1 Medido
+
+| Linha (log) | Leitura |
+|---|---|
+| 5-7 | menu2, pausa split e hud2 ligados **[log]** |
+| 2581 | `CRadio` do C2 mudo **[log]** |
+| 2594-2597, 3033 | hud2 achou 4 classes de widget do P2 (`0x8F0358`, `0x8EFFF8`, `0x8EF938`, `0x8EFAE8`); `draws/10s kept out of P1's view ~27000, out of P2's view ~27000`: o HUD de cada um sai da view do outro **[log]**. Sem print ainda de como ficou na tela |
+| 2594, 2706 | dois medidores do C1 sem cópia desenhada no C2: trocados por quadro (`swapped updates 397`) **[log]** |
+| 3041-3044 | **P2 aperta START**: `P2 opened menu 688 ... IS_PAUSE_MENU 1 (cleared) | joyid 0 -> 1 | open 0` e logo `closed (the activation left it closed) after 1 ms`. A pausa do P2 não abre **[log]** |
+| 2992-3035 vs 3044-3140 | antes do START o clone anda com o stick (`pad1 0.52,0.86` → clone de (-54711,-11713) a (-55653,-11975)); **depois do START o clone não anda mais**: `pad1 0.78,0.63`, `0.42,-0.91`, `-0.58,0.81`, `-0.99,-0.17` com o clone parado em (-55694,-11955,1) e depois (-55868,-12234,-23) por 209 amostras, até o fim da sessão e nas reconexões. A câmera do P2 continua mexendo **[log]** |
+| 2582 | `clone placed beside the hero at spawn -> z 16 ground 0x00000000`: chão não achado no spawn, mas o clone andou normalmente depois (z 16-18, pulo a z 602) **[log]**: não é a causa |
+
+O stick chega no objeto do pad 1 (`0xA05F60 +4/+8`, que o `ticks/2s` imprime) com o clone parado: o
+problema é o herói do P2 não ler o pad, não a rede.
+
+### 8.2 Causa provável do P2 travado (foco do pad)
+
+**[code]** `func_0018A1C0(pad, prio, holder)` grava o slot `prio` em `[pad+0x610]` e
+`func_0018A11C` recalcula: o slot mais alto não-zero vira o foco (`pad+0x600`) e recebe o pad no `+4`;
+os outros recebem o pad nulo `0xA065F0`. O herói fica no slot 0 com `hero+0x2B0` (`CPo::vf79`), então
+`hero+0x2B4` é o pad que ele lê. `CMenu::vf77` → `func_001BA658` → `func_001B88D8` põe `menu+0x314` no
+slot 4 do pad `[menu+0x348]`; `CMenu::vf78` → `func_001BA35C` → `func_001B8820` tira do pad que
+`[menu+0x348]` aponta **naquela hora**, e só se o slot ainda for `menu+0x314`. O menu2 muda o `joyid`
+(`+0x348`) do 688 para 1 e o devolve para 0 no `m2_close` quando `+0x30E` é 0. Se o foco do pad 1 ficou
+com o menu (o fechamento do menu, ou de um menu filho, correu com `joyid` já devolvido), o slot 4 do pad 1
+nunca é solto: o herói do P2 lê o pad nulo para sempre, e a câmera (que não passa por esse foco) continua.
+Isso bate com tudo em 8.1, mas o slot em si **não foi lido ao vivo** (sem linha que o mostre na build
+bbac1d8). As linhas novas abaixo decidem.
+
+### 8.3 Correções (`work/port/coop.c`, `main.cpp`, `tools/ppu_native_entries.py`)
+
+| Mudança | Como |
+|---|---|
+| menu "aberto" | `menu_is_open` = `+0x30E` **ou** segura o slot 4 de algum pad (`menu_focus_pad`). A entrada do menu2 não fecha (e o `joyid` não volta) enquanto o menu ainda pode soltar o foco no pad em que pegou |
+| `m2_close` | só devolve o `joyid` de um `CMenu` que não segura foco |
+| `focus_sweep` (por quadro, thread do jogo, só com clone) | `CMenu` com `+0x30E` 0 no slot 4 de um pad por 2 quadros → `func_0018A1C0(pad, 4, 0)` (novo em `coop_call_addr`), que recalcula o foco: o herói volta a ler o pad. Linha `[coop] focus: pad N held by closed CMenu ...: slot 4 cleared | P2 +2B4 now 0x...` |
+| `ticks/2s` | agora com `clone +2B4` (0x00A05F60 = pad 1; 0x00A065F0 = pad nulo) e `pad1 focus`/`slot4` |
+| destrava (`PS3RECOMP_COOP_UNSTICK_MS`, 6000; 0 = desliga) | stick empurrado (folgas < 1 s perdoadas) por 6 s sem o clone sair de 50 cm, sem menu do P2 aberto → `place_clone` ao lado do P1. Linha `[coop] P2 stuck: ... clone +2B4 ... -> beside P1`: separa foco roubado de corpo preso no chão (z -23 abaixo do piso z 16) |
+| quem fecha o 688 | PROBE novo `0x001BABD0` (`CMenu::vf76`), observador: `[coop] menu2: menu 688 ... deactivated (lr, script self, inside the open, ...) | joyid, focus pad, +2C4, IS_PAUSE_MENU | pad1 +1C` |
+| teste do herói da pausa | `PS3RECOMP_COOP_PAUSE_HERO=p1`: os scripts da árvore de pausa do P2 (não os menus de poder) recebem o herói 1, como no jogo. Se com isso o 688 do P2 fica aberto, "o herói = P2" é o que o fecha |
+
+Relift feito (`changed 1 chunk(s): ppu_recomp_000.cpp`). **Não compilado nem testado**: o jogo do
+Thiago estava aberto o tempo todo (`pgrep -x MyGameRecomp` = 579855); só checagem de sintaxe
+(`gcc -fsyntax-only -Wall -Wextra`, sem aviso novo).
+
+### 8.4 Harness
+
+`work/tests/coop_ui_test.sh` (link em `work/runs/coop_ui_test.sh`): por passo imprime ticks do herói 1,
+**quanto o P2 andou** (`[coop stats] clone`), o pad que o herói do P2 lê (`+2B4`), as linhas
+`menu2/hud2/focus/P2 stuck`, e um PNG da tela (`stepNN.png`, `ENG_SHOT_EVERY=400`, PPMs apagados no fim).
+Casos: P2 anda; P2 START e anda (o caso do travamento); P2 fecha e anda; P1 START com o P2 andando;
+os dois pausam; fecham; P2 anda no fim; mapa do P2. Rodar duas vezes (`PS3RECOMP_COOP_PAUSE_HERO=p1` na
+segunda) para decidir 8.3, última linha. A execução das 22:39 (`runs/coopui_223957`) não chegou ao mundo:
+0 quadros 3D em 90 s e o jogo do Thiago abriu às 22:42.
+
+### 8.5 O que fica
+
+- **Pausa do P2 fecha na hora**: causa não achada estática. O `vf83` do herói já consome o START
+  (`func_0018932C` = `vf0` lê, `vf1` consome) [code], então não é o mesmo START fechando. As duas linhas
+  novas (deactivated + PAUSE_HERO) decidem.
+- **CFill** (vermelho de dano, DOF, blur, fundo de pausa): `trigger` (0x4D86BC) → `func_00104DB0` monta os
+  valores empacotados em `fill+0x180..+0x192` [code]; falta achar onde os fills ativos são somados no
+  estado global de pós-processo para separar por view. Não feito.
+- **Minimapa**: sem mudança (8.1 mostra 4 classes do C2 desenhadas; qual delas é o `CMapDisplay` não está
+  no log).
+- **Vibração** [code]: `cellPadSetActDirect` (fork `libs/input/cellPad.c:1397`) vibra o controle SDL da
+  **porta** pedida. Local: cada porta, o seu controle. Online: a porta 1 é do amigo, alimentada pela rede;
+  a vibração dela vai para um 2º controle local do host, se houver, e nunca chega ao ROG (a sessão não
+  manda vibração). Não mexido.
+- **SIGABRT do ImGui** (`SDL_GetGlobalMouseState` fora da thread principal): o `NewFrame` do ImGui do
+  jogo está em `libs/video/rsx_ui.cpp:439` (área do agente de vídeo); nenhum log de hoje tem o abort.
+  Não mexido.
+- **Fundo de pausa / esconder HUD**: igual a 7.

@@ -438,6 +438,9 @@ static int g_hud2_on;
  * P2's container asking it got hero 1 and acted on him; give it the caller's own hero. */
 static __thread int t_hero_native;
 static uint32_t g_hero_redirects;
+/* PS3RECOMP_COOP_PAUSE_HERO=p1: the scripts of P2's pause menu tree (not the power menus) get hero 1, as
+ * in the game; the test that tells whether "the hero" = P2 is what closes P2's 688 at once */
+static int g_pause_hero_p1;
 static int on_get_hero(ppu_context* x)
 {
     uint32_t cl = g_puppet_ref, h1 = rd32(GLOBAL_HERO);
@@ -446,7 +449,7 @@ static int on_get_hero(ppu_context* x)
     /* SPLIT_MENU.md M4: the power menu's script equips "the hero"; P2's menus get P2 */
     int menu_p2 = 0;
     const int me = g_m2_on ? m2_entry_of(self) : -1;
-    if (me >= 0 && g_m2[me].owner == 2) {
+    if (me >= 0 && g_m2[me].owner == 2 && (g_m2[me].power || !g_pause_hero_p1)) {
         menu_p2 = 1;
         if (g_m2[me].hero_asks++ < 4) fprintf(stderr, "[coop] menu2: menu %d's script asked for the hero (self 0x%08X): gave P2\n", g_m2[me].rec, self);
     }
@@ -958,7 +961,25 @@ static int is_cmenu(uint32_t m) { return ok(m, 0x370) && rd32(m) == VT_CMENU; }
 static int is_power_menu(uint32_t m) { int id; return is_cmenu(m) && ((id = menu_record(m)) == 690 || id == 691); }
 /* CUno +0x30E: CUno::vf75 sets it on activation [code]; +0x2C4 (the other half of IS_TRIGGERED) reads
  * 1 on both menus while closed [measured 12/11], so it is not an open test */
-static int menu_is_open(uint32_t m) { return ok(m, 0x370) && vm_base[m + 0x30E] != 0; }
+/* pad focus [code: func_0018A1C0 / func_0018A11C]: pad +0x610 points at 7 slots by priority; the highest
+ * non-zero slot is the focus (+0x600) and gets the pad in its +4, every other holder reads the null pad
+ * 0xA065F0. The hero holds slot 0 with hero+0x2B0 (so hero+0x2B4 is the pad it reads, CPo::vf79); a CMenu
+ * takes slot 4 with m+0x314 on pad [m+0x348] at activation (func_001B88D8) and lets it go on the pad
+ * [m+0x348] names at deactivation (func_001B8820, only if the slot still holds m+0x314). A joyid
+ * changed while the menu holds the focus leaves the slot behind: that pad's hero reads the null pad
+ * for good (P2 "only moves the camera", /tmp/coop_host_live.log 12/11 after P2's START). */
+#define PAD_STRIDE 0x690u
+#define NULL_PAD   0xA065F0u
+static uint32_t pad_slot(int p, int pri)
+{
+    const uint32_t pad = PAD0 + (uint32_t)p * PAD_STRIDE;
+    const uint32_t a = ok(pad, 0x614) ? rd32(pad + 0x610) : 0;
+    return ok(a, 28) ? rd32(a + 4u * (uint32_t)pri) : 0;
+}
+static int menu_focus_pad(uint32_t m) { for (int p = 0; p < 2; p++) if (m && pad_slot(p, 4) == m + 0x314u) return p; return -1; }
+/* open = activated (+0x30E) or still holding a pad's focus: an entry is not dropped (and its joyids not
+ * put back) while the menu could still release the focus on the pad it took it on */
+static int menu_is_open(uint32_t m) { return ok(m, 0x370) && (vm_base[m + 0x30E] != 0 || menu_focus_pad(m) >= 0); }
 static int player_of(uint32_t h) { return h && h == g_hero ? 1 : h && h == g_puppet_ref ? 2 : 0; }
 static int pad_player(uint32_t pad)
 {
@@ -1040,7 +1061,7 @@ static void m2_close(int i, const char* why)
      * a CMenu still active keeps its pad (its focus was registered there) */
     for (int k = 0; k < e->njoy; k++) {
         const uint32_t jm = e->joy_menu[k];
-        if (is_cmenu(jm) && !vm_base[jm + 0x30E]) wr32(jm + 0x348, (uint32_t)e->joy_was[k]);
+        if (is_cmenu(jm) && !vm_base[jm + 0x30E] && menu_focus_pad(jm) < 0) wr32(jm + 0x348, (uint32_t)e->joy_was[k]);
         else fprintf(stderr, "[coop] menu2: CMenu 0x%08X still active at close: joyid left at %d\n", jm, ok(jm, 0x350) ? (int)rd32(jm + 0x348) : -9);
     }
     const int power = e->power, rec = e->rec, joined = e->joined;
@@ -1201,6 +1222,22 @@ static int on_cmenu_activate(ppu_context* x)
     return 0;
 }
 
+/* CMenu::vf76 (deactivate) of an owned menu, observed: who closed it (lr, the script running) and the
+ * pad state then. P2's 688 opened and was closed inside the same open call ("the activation left it
+ * closed", /tmp/coop_host_live.log 12/11); this line names the closer. */
+static uint32_t g_m2_deact_said;
+static int on_cmenu_deactivate(ppu_context* x)
+{
+    if (!g_m2_on) return 0;
+    const uint32_t m = (uint32_t)x->gpr[3];
+    const int i = m2_find(m);
+    if (i < 0 || g_m2_deact_said++ >= 24) return 0;
+    fprintf(stderr, "[coop] menu2: menu %d 0x%08X of P%d deactivated (lr 0x%08X, script self 0x%08X%s, %u ms after open) | joyid %d, focus pad %d, +2C4 %u, IS_PAUSE_MENU %u | pad1 +1C 0x%08X\n",
+            g_m2[i].rec, m, g_m2[i].owner, (uint32_t)x->lr, script_self(), t_in_open ? ", inside the open" : "",
+            ms_now_c() - g_m2[i].open_ms, (int)rd32(m + 0x348), menu_focus_pad(m), rd32(m + 0x2C4), vm_base[m + 0x350], rd32(PAD1 + 0x1C));
+    return 0;
+}
+
 /* M3: func_00084A90(clock, slot, f1): one factor of the world clock (game dt = real dt x the product of
  * slots 0..18). A write by an owned menu's script (native 0x948 at lr 0x4D1C0, every frame while the
  * power menus are open [measured]) or by the gun of a player in their power menu (slot 14 ramp) gets
@@ -1240,6 +1277,36 @@ static int on_radial_open(ppu_context* x)
     return 0;
 }
 
+/* a deactivated CMenu (+0x30E 0) still in slot 4 of a pad: nothing will ever release it (its deactivation
+ * already ran, on another pad), and the hero of that pad reads the null pad. Two frames in a row, then the
+ * slot is cleared through func_0018A1C0(pad, 4, 0), which recomputes the focus: the hero gets its pad
+ * back. Activation and deactivation set +0x30E and run vf77/vf78 in the same call [code: CUno::vf75,
+ * vf76, func_00427A7C, func_00427CCC], so a closed menu in the slot is never a menu half way through.
+ * The one other taker, CMenu::vf17, registers a closed menu only with +0x2C4 > 0; a closed menu in slot 4
+ * would take the pad from that pad's hero, which never happens in play (P1 moves), so it is stale too. */
+static uint32_t g_fs_seen[2]; static int g_fs_n[2]; static uint32_t g_fs_cleared;
+static void focus_sweep(ppu_context* c)
+{
+    if (!g_puppet_ref) return;                        /* co-op only: the single-player game is left as it is */
+    for (int p = 0; p < 2; p++) {
+        const uint32_t s = pad_slot(p, 4), m = s ? s - 0x314u : 0;
+        if (!s || !is_cmenu(m) || vm_base[m + 0x30E]) { g_fs_seen[p] = 0; g_fs_n[p] = 0; continue; }
+        if (s != g_fs_seen[p]) { g_fs_seen[p] = s; g_fs_n[p] = 1; continue; }
+        if (++g_fs_n[p] < 2) continue;
+        const uint32_t pad = PAD0 + (uint32_t)p * PAD_STRIDE;
+        ppu_context sv = *c;
+        c->gpr[2] = GAME_TOC; c->gpr[3] = pad; c->gpr[4] = 4; c->gpr[5] = 0;
+        const int ran = coop_call_addr(c, 0x0018A1C0u);
+        *c = sv;
+        g_fs_seen[p] = 0; g_fs_n[p] = 0;
+        const uint32_t h = p ? g_puppet_ref : g_hero;
+        if (g_fs_cleared++ < 16)
+            fprintf(stderr, "[coop] focus: pad %d held by closed CMenu %d 0x%08X (joyid %d): slot 4 %s | P%d +2B4 now 0x%08X\n",
+                    p, menu_record(m), m, (int)rd32(m + 0x348), ran ? "cleared" : "NOT cleared (0x0018A1C0 not in coop_call_addr)",
+                    p + 1, h && ok(h, 0x2B8) ? rd32(h + 0x2B4) : 0);
+    }
+}
+
 /* once a frame: the open menus still open (closing is the game's: the owner's pad, the script); the
  * world pause when both are in; the clock slots back to the game's own values after the last menu */
 static void menu2_tick(ppu_context* c)
@@ -1251,6 +1318,7 @@ static void menu2_tick(ppu_context* c)
         else if (!menu_is_open(m)) m2_close(i, "game closed it");
     }
     if (!c || coop_tid() != g_game_tid) return;
+    focus_sweep(c);
     m2_pause_eval(c);
     if (g_clk_reapply && !m2_any_open()) {
         for (uint32_t s = 0; s < 19; s++)
@@ -1728,6 +1796,31 @@ static void clone_down_tick(ppu_context* c, uint32_t hero, uint32_t cl)
             g_down_why ? g_down_why : "?", rdpos(cl, 0), rdpos(cl, 1), rdpos(cl, 2), rdf(cl + 0x7C0));
     g_down_ms = 0;
 }
+/* P2 pushes the stick and goes nowhere: PS3RECOMP_COOP_UNSTICK_MS (6000; 0 = off) of a pushed stick
+ * (gaps under 1 s forgiven) with the clone within 50 cm of where it was -> beside P1. The log names
+ * the pad the clone reads (+2B4) and pad 1's focus, so a stolen focus (focus_sweep's case) shows apart
+ * from a body stuck in the ground (z -23 below a z 16 floor, /tmp/coop_host_live.log 12/11). */
+static int g_unstick_ms = 6000;
+static uint32_t g_us_t0, g_us_last; static float g_us_x, g_us_y; static uint32_t g_unsticks;
+static void clone_unstick_tick(ppu_context* c, uint32_t hero, uint32_t cl)
+{
+    if (g_unstick_ms <= 0 || !cl || !ok(cl, 0x2B8) || g_down_ms) { g_us_t0 = 0; return; }
+    for (int i = 0; i < M2_MAX; i++) if (g_m2[i].menu && g_m2[i].owner == 2) { g_us_t0 = 0; return; }   /* the stick drives a menu */
+    const uint32_t now = ms_now_c();
+    const float sx = rdf(PAD1 + 4), sy = rdf(PAD1 + 8), x = rdpos(cl, 0), y = rdpos(cl, 1);
+    if (sx * sx + sy * sy < 0.25f) { if (g_us_t0 && now - g_us_last > 1000u) g_us_t0 = 0; return; }
+    if (!g_us_t0 || (x - g_us_x) * (x - g_us_x) + (y - g_us_y) * (y - g_us_y) > 50.0f * 50.0f) {
+        g_us_t0 = now; g_us_last = now; g_us_x = x; g_us_y = y; return;
+    }
+    g_us_last = now;
+    if (now - g_us_t0 < (uint32_t)g_unstick_ms) return;
+    const float z = rdpos(cl, 2);
+    place_clone(c, hero, cl, 250.0f);
+    g_us_t0 = 0;
+    if (g_unsticks++ < 16)
+        fprintf(stderr, "[coop] P2 stuck: stick %.2f,%.2f for %d ms at (%.0f,%.0f,%.0f) without moving | clone +2B4 0x%08X pad1 focus 0x%08X slot4 0x%08X -> beside P1 at (%.0f,%.0f,%.0f)\n",
+                sx, sy, g_unstick_ms, x, y, z, rd32(cl + 0x2B4), rd32(PAD1 + 0x600), pad_slot(1, 4), rdpos(cl, 0), rdpos(cl, 1), rdpos(cl, 2));
+}
 static void clone_wake_if_moving(ppu_context* c, uint32_t cl)
 {
     uint32_t pad = rd32(cl + 0x2B4);
@@ -1761,9 +1854,41 @@ static void publish_local(uint32_t hero)
     coop_net_publish(&s);
 }
 
+/* PS3RECOMP_COOP_P2_FILE=<path>: a scripted pad on port 1 for tests, the PS3_PAD_FILE format (button
+ * names held while in the file, LX=/LY=/RX=/RY= 0-255). Fed through the remote port, so it wins
+ * over a real second controller while set. */
+extern void cellPad_remote_set(int port, uint16_t buttons, uint8_t lx, uint8_t ly, uint8_t rx, uint8_t ry, uint32_t now_ms);
+static void p2_file_feed(void)
+{
+    static const char* path = (const char*)-1;
+    if (path == (const char*)-1) path = getenv("PS3RECOMP_COOP_P2_FILE");
+    if (!path) return;
+    static const struct { const char* n; uint16_t b; } map[] = {
+        {"SELECT", 0x0001}, {"L3", 0x0002}, {"R3", 0x0004}, {"START", 0x0008}, {"UP", 0x0010}, {"RIGHT", 0x0020},
+        {"DOWN", 0x0040}, {"LEFT", 0x0080}, {"L2", 0x0100}, {"R2", 0x0200}, {"L1", 0x0400}, {"R1", 0x0800},
+        {"TRIANGLE", 0x1000}, {"CIRCLE", 0x2000}, {"CROSS", 0x4000}, {"SQUARE", 0x8000},
+    };
+    char buf[512]; size_t n = 0;
+    FILE* f = fopen(path, "r");
+    if (f) { n = fread(buf, 1, sizeof buf - 1, f); fclose(f); }
+    buf[n] = 0;
+    uint16_t b = 0; int a[4] = { 128, 128, 128, 128 };
+    char* save = NULL;
+    for (char* t = strtok_r(buf, " \t\r\n,", &save); t; t = strtok_r(NULL, " \t\r\n,", &save)) {
+        if (t[0] && t[1] == 'X' && t[2] == '=' && (t[0] == 'L' || t[0] == 'R')) { a[t[0] == 'R' ? 2 : 0] = atoi(t + 3); continue; }
+        if (t[0] && t[1] == 'Y' && t[2] == '=' && (t[0] == 'L' || t[0] == 'R')) { a[t[0] == 'R' ? 3 : 1] = atoi(t + 3); continue; }
+        for (unsigned i = 0; i < sizeof map / sizeof map[0]; i++) if (!strcmp(t, map[i].n)) b |= map[i].b;
+    }
+    static uint16_t last = 0xFFFF;
+    if (b != last) { fprintf(stderr, "[coop] P2 file pad: buttons 0x%04X\n", b); last = b; }
+    for (int i = 0; i < 4; i++) a[i] = a[i] < 0 ? 0 : a[i] > 255 ? 255 : a[i];
+    cellPad_remote_set(1, b, (uint8_t)a[0], (uint8_t)a[1], (uint8_t)a[2], (uint8_t)a[3], ms_now_c());
+}
+
 static int puppet_tick(ppu_context* c)
 {
     if (t_in_puppet) return 0;
+    p2_file_feed();
     uint32_t hero = g_hero;
     if (!hero || coop_tid() != g_game_tid) return 0;   /* one thread only: set_pos races the world update otherwise */
     if (g_td_v2 || g_td_c2) { t_in_puppet = 1; coop_teardown(c); t_in_puppet = 0; }
@@ -1777,7 +1902,7 @@ static int puppet_tick(ppu_context* c)
     if (g_skills_log_ms && ms_now_c() - g_skills_log_ms > 5000u) { g_skills_log_ms = 0; if (g_skills_mode) { give_clone_skills(c, hero, g_puppet); if (g_mode == 1 || coop_netplay_on()) claim_pad1(c, g_puppet); if (g_view2_on && !g_view2_done) { if (g_mode == 1) { t_in_puppet = 1; view2_setup(c, hero, g_puppet); t_in_puppet = 0; } else { g_view2_done = 1; fprintf(stderr, "[coop] view2: needs PS3RECOMP_COOP_MODE=stream: skip\n"); } } g_skills_log_ms = ms_now_c() - 3000u; g_skills_mode = 0; } log_skills(hero, g_puppet); }
     if (g_puppet && g_puppet_ref && (g_skills_log_ms == 0)) clone_wake_if_moving(c, g_puppet);
     if (g_v2) view2_log(g_puppet_ref);
-    if (g_puppet_ref && g_clone_mode) clone_down_tick(c, hero, g_puppet_ref);
+    if (g_puppet_ref && g_clone_mode) { clone_down_tick(c, hero, g_puppet_ref); clone_unstick_tick(c, hero, g_puppet_ref); }
     uint64_t t0_ = now_ns();
     coop_state rs; memset(&rs, 0, sizeof rs);
     int have = g_net_on && coop_net_remote(&rs, coop_net_now_ms());
@@ -1795,7 +1920,10 @@ static int puppet_tick(ppu_context* c)
                 g_tick_n ? (double)g_tick_ns_sum / g_tick_n / 1000.0 : 0.0, (unsigned long long)st.sent, (unsigned long long)st.received, (unsigned long long)st.lost,
                 (unsigned long long)st.out_of_order, (int)st.rtt_ms, (unsigned)st.last_rx_age_ms, have ? "yes" : "no", rs.x, rs.y, rs.vx, rs.vy, cx, cy, sqrtf(ex * ex + ey * ey),
                 g_shadow_ok ? rdf(SHADOW_PAD + 4) : 0.0f, g_shadow_ok ? rdf(SHADOW_PAD + 8) : 0.0f);
-        fprintf(stderr, "[coop ticks/2s] hero1 vf83 %u mgr %u A8=%u | clone vf83 %u mgr %u A8=%u wakes %u pad1 %.2f,%.2f\n", g_tk[0], g_tk[2], g_hero ? rd32(g_hero + 0xA8) : 0, g_tk[1], g_tk[3], g_puppet ? rd32(g_puppet + 0xA8) : 0, g_wakes, rdf(0xA05F60 + 4), rdf(0xA05F60 + 8)); g_tk[0] = g_tk[1] = g_tk[2] = g_tk[3] = 0;
+        /* +2B4 = the pad the clone's hero reads (0x00A05F60 pad 1; 0x00A065F0 = the null pad: something else
+         * holds pad 1's focus, named by "focus") */
+        fprintf(stderr, "[coop ticks/2s] hero1 vf83 %u mgr %u A8=%u | clone vf83 %u mgr %u A8=%u wakes %u pad1 %.2f,%.2f | clone +2B4 0x%08X pad1 focus 0x%08X slot4 0x%08X\n", g_tk[0], g_tk[2], g_hero ? rd32(g_hero + 0xA8) : 0, g_tk[1], g_tk[3], g_puppet ? rd32(g_puppet + 0xA8) : 0, g_wakes, rdf(0xA05F60 + 4), rdf(0xA05F60 + 8),
+                g_puppet_ref && ok(g_puppet_ref, 0x2B8) ? rd32(g_puppet_ref + 0x2B4) : 0, rd32(PAD1 + 0x600), pad_slot(1, 4)); g_tk[0] = g_tk[1] = g_tk[2] = g_tk[3] = 0;
         g_tick_ns_sum = 0; g_tick_n = 0;
     }
     uint64_t t = now_ns();
@@ -1918,6 +2046,8 @@ __attribute__((constructor)) static void coop_register(void)
         ppu_native_register(0x004566C0u, obs_fx);       g_bleed_on = 1; } }   /* the damage line: on_hero_damage */
     /* BUG_HUNT.md H1: P2 goes down and comes back beside P1 instead of dying the hero's death */
     { const char* rs = getenv("PS3RECOMP_COOP_RESPAWN_MS"); if (rs && atoi(rs) >= 0) g_respawn_ms = atoi(rs); }
+    { const char* us = getenv("PS3RECOMP_COOP_UNSTICK_MS"); if (us) g_unstick_ms = atoi(us); }
+    { const char* ph = getenv("PS3RECOMP_COOP_PAUSE_HERO"); g_pause_hero_p1 = ph && !strcmp(ph, "p1"); }
     ppu_native_register(0x0014BB94u, on_hero_damage);
     ppu_native_register(0x0016D36Cu, on_gun_state);
     ppu_native_register(0x003454E8u, on_die_immediate);
@@ -1973,6 +2103,7 @@ __attribute__((constructor)) static void coop_register(void)
           ppu_native_register(0x00084A90u, on_clock_slot);
           ppu_native_register(0x002C4A20u, on_radial_open);
           ppu_native_register(0x001BA9D8u, on_cmenu_activate);
+          ppu_native_register(0x001BABD0u, on_cmenu_deactivate);
           if (g_pause2_on) ppu_native_register(0x00189F74u, on_pad_start);
           fprintf(stderr, "[coop] menu2: on (power menus 690/691%s per player: owner's pad, the owner's menu clock writes get the game's value (slots 0x%05X), own loadout %s, skipped in the other view %s)\n",
                   g_pause2_on ? ", pause 688 and what they open" : "", g_m2_slot_mask, g_m2_loadout_on ? "on" : "off", g_m2_hide_on ? "on" : "off");

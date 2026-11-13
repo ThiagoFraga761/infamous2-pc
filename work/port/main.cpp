@@ -173,6 +173,8 @@ extern "C" int coop_call_addr(struct ppu_context* c, uint32_t addr)
     case 0x00429CDCu: func_00429CDC(c); break;   /* CMeleeComboMeter update (meter, snap) */
     /* P2's death as a co-op respawn (BUG_HUNT.md H1) */
     case 0x0014BB94u: func_0014BB94(c); break;   /* CHero::vf49 damage taken */
+    /* a stale menu focus on a pad (coop.c focus_sweep) */
+    case 0x0018A1C0u: func_0018A1C0(c); break;   /* pad focus slot (pad, priority, holder) + recompute */
     default: return 0;
     }
     COOP_DRAIN(c);
