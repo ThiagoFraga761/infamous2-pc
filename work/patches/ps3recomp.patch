@@ -78707,7 +78707,7 @@ index 2e760ea5..a8906eb1 100644
  
  #ifdef _WIN32
 diff --git a/runtime/syscalls/sys_ppu_thread.c b/runtime/syscalls/sys_ppu_thread.c
-index fb3906ae..f0f56442 100644
+index fb3906ae..26941e69 100644
 --- a/runtime/syscalls/sys_ppu_thread.c
 +++ b/runtime/syscalls/sys_ppu_thread.c
 @@ -16,6 +16,11 @@
@@ -78748,7 +78748,31 @@ index fb3906ae..f0f56442 100644
  /* Find a free slot. Returns index or -1. Must be called under lock. */
  static int find_free_slot(void)
  {
-@@ -94,6 +111,14 @@ static ppu_thread_info* find_thread(uint64_t thread_id)
+@@ -85,6 +102,23 @@ static int find_free_slot(void)
+     return -1;
+ }
+ 
++/* A detached thread's slot, at the end of its thread: FREE for reuse. The
++ * host thread is already detached; its sync objects go with the slot. Under
++ * the table lock. */
++static void ppu_slot_release_locked(ppu_thread_info* t)
++{
++#ifdef _WIN32
++    if (t->host_thread) CloseHandle(t->host_thread);
++    if (t->finish_event) CloseHandle(t->finish_event);
++    t->host_thread = NULL;
++    t->finish_event = NULL;
++#else
++    pthread_mutex_destroy(&t->finish_mutex);
++    pthread_cond_destroy(&t->finish_cond);
++#endif
++    t->state = PPU_THREAD_STATE_FREE;
++}
++
+ /* Find thread by ID. The ID is the index + 1 (0 is invalid). */
+ static ppu_thread_info* find_thread(uint64_t thread_id)
+ {
+@@ -94,6 +128,14 @@ static ppu_thread_info* find_thread(uint64_t thread_id)
      return t;
  }
  
@@ -78763,7 +78787,7 @@ index fb3906ae..f0f56442 100644
  /* ---------------------------------------------------------------------------
   * Host thread entry point
   * -----------------------------------------------------------------------*/
-@@ -104,6 +129,10 @@ static void* ppu_host_thread_proc(void* param)
+@@ -104,6 +146,10 @@ static void* ppu_host_thread_proc(void* param)
  #endif
  {
      ppu_thread_info* info = (ppu_thread_info*)param;
@@ -78774,7 +78798,7 @@ index fb3906ae..f0f56442 100644
  
  #ifdef _WIN32
      /* Reserve stack for the STACK_OVERFLOW handler, same as main() does for the
-@@ -120,6 +149,15 @@ static void* ppu_host_thread_proc(void* param)
+@@ -120,6 +166,15 @@ static void* ppu_host_thread_proc(void* param)
       * reservation and prevents ABA corruption of the guest's lock-free lists. */
      { extern void ppu_resv_register(ppu_context*); ppu_resv_register(&info->ctx); }
  
@@ -78790,7 +78814,7 @@ index fb3906ae..f0f56442 100644
      fprintf(stderr, "[THREAD %llu] host thread started, entry=0x%08llX hosttid=%lu\n",
              (unsigned long long)info->ctx.thread_id,
              (unsigned long long)info->entry_addr, (unsigned long)GetCurrentThreadId());
-@@ -161,6 +199,18 @@ static void* ppu_host_thread_proc(void* param)
+@@ -161,16 +216,39 @@ static void* ppu_host_thread_proc(void* param)
                  (unsigned long long)info->ctx.thread_id);
      }
  
@@ -78799,6 +78823,11 @@ index fb3906ae..f0f56442 100644
 +
 +    if (s_exit_done) {             /* sys_ppu_thread_exit finished the slot */
 +        s_exit_done = 0;
++        /* ...except a detached one, freed here as the last touch of it: once
++         * FREE, sys_ppu_thread_create may memset it for a new thread. */
++        table_lock();
++        if (info->state == PPU_THREAD_STATE_DETACHED) ppu_slot_release_locked(info);
++        table_unlock();
 +#ifdef _WIN32
 +        return 0;
 +#else
@@ -78809,7 +78838,27 @@ index fb3906ae..f0f56442 100644
      /* Mark as finished */
      table_lock();
      info->exit_status = (int64_t)info->ctx.gpr[3];
-@@ -196,7 +246,7 @@ static void* ppu_host_thread_proc(void* param)
+ 
+     if (info->state == PPU_THREAD_STATE_DETACHED) {
+-        /* Detached threads self-clean */
+-        info->state = PPU_THREAD_STATE_FREE;
+-    } else {
+-        info->state = PPU_THREAD_STATE_FINISHED;
++        /* Detached threads self-clean; nobody waits on finish_*, and the
++         * slot must not be touched once it is FREE. */
++        ppu_slot_release_locked(info);
++        table_unlock();
++#ifdef _WIN32
++        return 0;
++#else
++        return NULL;
++#endif
+     }
++    info->state = PPU_THREAD_STATE_FINISHED;
+     table_unlock();
+ 
+     /* Signal anyone waiting for join */
+@@ -196,7 +274,7 @@ static void* ppu_host_thread_proc(void* param)
  #ifdef _WIN32
  static HANDLE g_gate_pending[256];
  static int    g_gate_n = 0;
@@ -78818,7 +78867,7 @@ index fb3906ae..f0f56442 100644
  void ydkj_release_pending_threads(void)
  {
      if (g_gate_on <= 0) return;
-@@ -222,6 +272,10 @@ void ydkj_release_pending_threads(void) {}
+@@ -222,6 +300,10 @@ void ydkj_release_pending_threads(void) {}
   * for main before any sys_ppu_thread_create so every thread has a unique
   * nonzero id and the special cases die.
   * -----------------------------------------------------------------------*/
@@ -78829,7 +78878,7 @@ index fb3906ae..f0f56442 100644
  uint64_t ppu_thread_register_main(void)
  {
      table_lock();
-@@ -231,6 +285,7 @@ uint64_t ppu_thread_register_main(void)
+@@ -231,6 +313,7 @@ uint64_t ppu_thread_register_main(void)
          t->ctx.thread_id = 1;
          t->state    = PPU_THREAD_STATE_RUNNING;
          t->joinable = 0;                    /* nobody joins the main thread */
@@ -78837,7 +78886,7 @@ index fb3906ae..f0f56442 100644
          strncpy(t->name, "main", sizeof(t->name) - 1);
  #ifdef _WIN32
          t->finish_event = CreateEventA(NULL, TRUE, FALSE, NULL);
-@@ -275,19 +330,35 @@ unsigned long long ppu_thread_cpu_us(unsigned tid)
+@@ -275,19 +358,35 @@ unsigned long long ppu_thread_cpu_us(unsigned tid)
      (void)tid; return 0;
  #endif
  }
@@ -78876,7 +78925,7 @@ index fb3906ae..f0f56442 100644
  
  int ppu_prof_snapshot(int idx, unsigned* tid, unsigned* cia, const char** name)
  {
-@@ -296,31 +367,39 @@ int ppu_prof_snapshot(int idx, unsigned* tid, unsigned* cia, const char** name)
+@@ -296,31 +395,39 @@ int ppu_prof_snapshot(int idx, unsigned* tid, unsigned* cia, const char** name)
      if (idx == 0 && t->state == PPU_THREAD_STATE_FREE) {
          /* slot 0 stays FREE (the main thread never registers) -- serve its
           * dispatcher breadcrumb here so the profiler sees tid 1. */
@@ -78927,7 +78976,16 @@ index fb3906ae..f0f56442 100644
  int64_t sys_ppu_thread_create(ppu_context* ctx)
  {
      uint32_t tid_out_addr = LV2_ARG_PTR(ctx, 0);
-@@ -362,6 +441,8 @@ int64_t sys_ppu_thread_create(ppu_context* ctx)
+@@ -328,7 +435,7 @@ int64_t sys_ppu_thread_create(ppu_context* ctx)
+     uint64_t arg          = LV2_ARG_U64(ctx, 2);
+     int32_t  priority     = LV2_ARG_S32(ctx, 3);
+     uint32_t stack_size   = LV2_ARG_U32(ctx, 4);
+-    /* uint64_t flags     = LV2_ARG_U64(ctx, 5); */
++    uint64_t flags        = LV2_ARG_U64(ctx, 5);   /* SYS_PPU_THREAD_CREATE_JOINABLE 1, _INTERRUPT 2 */
+     uint32_t name_addr    = LV2_ARG_PTR(ctx, 6);
+ 
+     if (stack_size == 0) stack_size = VM_PPU_STACK_SIZE;
+@@ -362,10 +469,18 @@ int64_t sys_ppu_thread_create(ppu_context* ctx)
  
      uint64_t thread_id = (uint64_t)(slot + 1);
      t->ctx.thread_id = thread_id;
@@ -78936,10 +78994,26 @@ index fb3906ae..f0f56442 100644
  
      t->state      = PPU_THREAD_STATE_RUNNING;
      t->priority   = priority;
-@@ -407,6 +488,17 @@ int64_t sys_ppu_thread_create(ppu_context* ctx)
-     fprintf(stderr, "[SYS] sys_ppu_thread_create tid=%llu name=\"%s\" entry=0x%08llX arg=0x%llX stack=0x%X prio=%d\n",
+-    t->joinable   = 1;
++    /* lv2 reclaims a thread created without SYS_PPU_THREAD_CREATE_JOINABLE
++     * when it exits; nobody may join it. Every thread here used to be
++     * joinable, so one the title never joins (inFAMOUS 2's "Game State
++     * Thread", one every few minutes) kept its slot FINISHED and its 256 MB
++     * host stack mapped for good: 64 slots, then thread creation fails
++     * (13/11). Interrupt threads keep the old handling (ps3_intr owns them). */
++    t->joinable   = (flags & 1u) || (flags & 2u);
+     t->stack_addr = stack_addr;
+     t->stack_size = stack_size;
+     t->entry_addr = entry;
+@@ -404,9 +519,20 @@ int64_t sys_ppu_thread_create(ppu_context* ctx)
+         *out = be_id;
+     }
+ 
+-    fprintf(stderr, "[SYS] sys_ppu_thread_create tid=%llu name=\"%s\" entry=0x%08llX arg=0x%llX stack=0x%X prio=%d\n",
++    fprintf(stderr, "[SYS] sys_ppu_thread_create tid=%llu name=\"%s\" entry=0x%08llX arg=0x%llX stack=0x%X prio=%d flags=0x%llX\n",
              (unsigned long long)thread_id, t->name, (unsigned long long)entry, (unsigned long long)arg,
-             stack_size, priority);
+-            stack_size, priority);
++            stack_size, priority, (unsigned long long)flags);
 +#ifndef _WIN32
 +    /* PS3_THREAD_BT=<part of a name>: the host stack that created such a
 +     * thread -- the lifted guest functions on it name the guest caller. */
@@ -78954,7 +79028,7 @@ index fb3906ae..f0f56442 100644
      /* YDKJ: dump the worker arg-object: func_000750A8 (thread body) does
       * this=[arg+0x8], vtable=[arg+0xC], method=[vtable+0]. If this(+0x8) is null
       * the worker dispatches its job on a null object -> construction never runs. */
-@@ -418,19 +510,6 @@ int64_t sys_ppu_thread_create(ppu_context* ctx)
+@@ -418,19 +544,6 @@ int64_t sys_ppu_thread_create(ppu_context* ctx)
          #undef RB
        } }
  
@@ -78974,7 +79048,7 @@ index fb3906ae..f0f56442 100644
      /* Create the host thread. Give it a large RESERVED stack: each recompiled
       * guest call is a real host call, so deep guest call chains nest deeply on
       * the host stack and overflow the 1 MB default. Reserve 256 MB (committed
-@@ -440,7 +519,7 @@ int64_t sys_ppu_thread_create(ppu_context* ctx)
+@@ -440,7 +553,7 @@ int64_t sys_ppu_thread_create(ppu_context* ctx)
      /* Gate only guest worker threads (game .text entry), never libsre/system threads. */
      unsigned _initflag = STACK_SIZE_PARAM_IS_A_RESERVATION;
      int _gate_this = (g_gate_on > 0 && entry >= 0x10000 && entry < 0x10000000);
@@ -78983,7 +79057,7 @@ index fb3906ae..f0f56442 100644
      t->host_thread = (HANDLE)_beginthreadex(NULL, 256u * 1024 * 1024,
                                    (unsigned (__stdcall*)(void*))ppu_host_thread_proc, t,
                                    _initflag, (unsigned*)&t->host_tid);
-@@ -450,7 +529,7 @@ int64_t sys_ppu_thread_create(ppu_context* ctx)
+@@ -450,7 +563,7 @@ int64_t sys_ppu_thread_create(ppu_context* ctx)
          table_unlock();
          return (int64_t)(int32_t)CELL_EAGAIN;
      }
@@ -78992,10 +79066,23 @@ index fb3906ae..f0f56442 100644
      /* The guest's top priorities (0 is highest, 3071 lowest) are its audio and
       * I/O pollers. At normal host priority they wake late under a busy frame:
       * The Simpsons Arcade Game's music thread (prio 0) polls the audio read
-@@ -502,6 +581,62 @@ int64_t sys_ppu_thread_create(ppu_context* ctx)
-     return CELL_OK;
- }
- 
+@@ -497,7 +610,71 @@ int64_t sys_ppu_thread_create(ppu_context* ctx)
+         return (int64_t)(int32_t)CELL_EAGAIN;
+     }
+ #endif
++    /* Not joinable: the slot frees itself when the thread ends (the thread
++     * proc's last step), and the host thread releases its stack on its own. */
++    if (!t->joinable) {
++        t->state = PPU_THREAD_STATE_DETACHED;
++#ifndef _WIN32
++        pthread_detach(t->host_thread);
++#endif
++    }
++
++    table_unlock();
++    return CELL_OK;
++}
++
 +/* ---------------------------------------------------------------------------
 + * _sys_ppu_thread_create (syscall 52) / sys_ppu_thread_start (syscall 53)
 + *
@@ -79030,7 +79117,7 @@ index fb3906ae..f0f56442 100644
 +    for (int i = 1; i < 7; i++) ctx->gpr[3 + i] = save[i];
 +    return rc;
 +}
-+
+ 
 +/* sys_ppu_thread_start(id): ESRCH for no such thread, EBUSY if it was
 + * already started (or never held: created through the HLE path). */
 +static int64_t sys_ppu_thread_start(ppu_context* ctx)
@@ -79048,14 +79135,25 @@ index fb3906ae..f0f56442 100644
 +    pthread_cond_broadcast(&t->finish_cond);
 +    pthread_mutex_unlock(&t->finish_mutex);
 +#endif
-+    table_unlock();
-+    return CELL_OK;
-+}
-+
- /* ---------------------------------------------------------------------------
-  * sys_ppu_thread_exit
-  *
-@@ -532,13 +667,14 @@ int64_t sys_ppu_thread_exit(ppu_context* ctx)
+     table_unlock();
+     return CELL_OK;
+ }
+@@ -518,11 +695,10 @@ int64_t sys_ppu_thread_exit(ppu_context* ctx)
+     ppu_thread_info* t = find_thread(tid);
+     if (t) {
+         t->exit_status = (int64_t)status;
+-        if (t->state == PPU_THREAD_STATE_DETACHED) {
+-            t->state = PPU_THREAD_STATE_FREE;
+-        } else {
++        /* A detached slot stays DETACHED until the thread proc's last step
++         * frees it: the proc still reads it after the unwind below. */
++        if (t->state != PPU_THREAD_STATE_DETACHED)
+             t->state = PPU_THREAD_STATE_FINISHED;
+-        }
+ 
+ #ifdef _WIN32
+         SetEvent(t->finish_event);
+@@ -532,13 +708,14 @@ int64_t sys_ppu_thread_exit(ppu_context* ctx)
          pthread_cond_signal(&t->finish_cond);
          pthread_mutex_unlock(&t->finish_mutex);
  #endif
@@ -79071,7 +79169,7 @@ index fb3906ae..f0f56442 100644
          if (allow < 0) allow = getenv("PS3_NO_THREAD_EXIT_UNWIND") ? 0 : 1;
          if (allow && s_exit_armed) { s_exit_armed = 0; longjmp(s_exit_jmp, 1); }
      }
-@@ -555,7 +691,7 @@ int64_t sys_ppu_thread_join(ppu_context* ctx)
+@@ -555,7 +732,7 @@ int64_t sys_ppu_thread_join(ppu_context* ctx)
  {
      uint64_t tid          = LV2_ARG_U64(ctx, 0);
      uint32_t status_addr  = LV2_ARG_PTR(ctx, 1);
@@ -79080,7 +79178,19 @@ index fb3906ae..f0f56442 100644
  
      table_lock();
      ppu_thread_info* t = find_thread(tid);
-@@ -704,7 +840,7 @@ int64_t sys_ppu_thread_yield(ppu_context* ctx)
+@@ -651,6 +828,11 @@ int64_t sys_ppu_thread_detach(ppu_context* ctx)
+         return (int64_t)(int32_t)CELL_ESRCH;
+     }
+ 
++    if (t->state == PPU_THREAD_STATE_DETACHED) {   /* lv2: already detached / not joinable */
++        table_unlock();
++        return (int64_t)(int32_t)CELL_EINVAL;
++    }
++
+     if (t->state == PPU_THREAD_STATE_FINISHED) {
+         /* Already finished, free it */
+ #ifdef _WIN32
+@@ -704,7 +886,7 @@ int64_t sys_ppu_thread_yield(ppu_context* ctx)
       * derivation is wrong or the struct is never initialised. Read r30 out of
       * the live context instead of deriving it: no TOC arithmetic, no
       * assumption about which callback is running. */
@@ -79089,7 +79199,7 @@ index fb3906ae..f0f56442 100644
        if (sw < 0) sw = getenv("PS1_SPINWAIT") ? 1 : 0;
        if (sw) {
            static unsigned long n;
-@@ -734,7 +870,7 @@ int64_t sys_ppu_thread_yield(ppu_context* ctx)
+@@ -734,7 +916,7 @@ int64_t sys_ppu_thread_yield(ppu_context* ctx)
       * emulator retires over a billion R3000 instructions while emitting no GP0
       * drawing commands, and nothing else distinguishes "running the game" from
       * "spinning in a wait loop". */
@@ -79098,7 +79208,7 @@ index fb3906ae..f0f56442 100644
        if (pc_on < 0) pc_on = getenv("PS1_R3000_PC") ? 1 : 0;
        if (pc_on) {
            const uint32_t lr = (uint32_t)ctx->lr;
-@@ -875,7 +1011,7 @@ int64_t sys_ppu_thread_yield(ppu_context* ctx)
+@@ -875,7 +1057,7 @@ int64_t sys_ppu_thread_yield(ppu_context* ctx)
                   * forever; if it changes, the input is moving and the fault is
                   * in the extraction or the table lookup. Sampling at yields is
                   * enough because this window already takes 15,213 of them. */
@@ -79107,7 +79217,7 @@ index fb3906ae..f0f56442 100644
                    if (lw == -2) { const char* e = getenv("PS1_LOOPWATCH");
                                    lw = e ? 1 : 0;
                                    lwb = e ? (uint32_t)strtoul(e, 0, 16) : 0u; }
-@@ -914,7 +1050,7 @@ int64_t sys_ppu_thread_yield(ppu_context* ctx)
+@@ -914,7 +1096,7 @@ int64_t sys_ppu_thread_yield(ppu_context* ctx)
                 * This measures it instead: a flag per 64-byte bucket across the
                 * BIOS, reported once, so "CdInit was entered" becomes an
                 * observation rather than a deduction. */
@@ -79116,7 +79226,7 @@ index fb3906ae..f0f56442 100644
                  if (cen < 0) cen = getenv("PS1_PC_CENSUS") ? 1 : 0;
                  if (cen) {
                      /* 0xBFC00000..0xBFC80000 in 64-byte buckets = 8192 flags */
-@@ -1277,6 +1413,79 @@ int64_t sys_ppu_thread_get_stack_information(ppu_context* ctx)
+@@ -1277,6 +1459,79 @@ int64_t sys_ppu_thread_get_stack_information(ppu_context* ctx)
  /* ---------------------------------------------------------------------------
   * Registration
   * -----------------------------------------------------------------------*/
@@ -79196,7 +79306,7 @@ index fb3906ae..f0f56442 100644
  void sys_ppu_thread_init(lv2_syscall_table* tbl)
  {
      /* Initialize stack allocator */
-@@ -1284,6 +1493,13 @@ void sys_ppu_thread_init(lv2_syscall_table* tbl)
+@@ -1284,6 +1539,13 @@ void sys_ppu_thread_init(lv2_syscall_table* tbl)
  
      /* Clear thread table */
      memset(g_ppu_threads, 0, sizeof(g_ppu_threads));
@@ -79210,7 +79320,7 @@ index fb3906ae..f0f56442 100644
  
  #ifdef _WIN32
      if (!s_table_lock_init) {
-@@ -1292,7 +1508,8 @@ void sys_ppu_thread_init(lv2_syscall_table* tbl)
+@@ -1292,7 +1554,8 @@ void sys_ppu_thread_init(lv2_syscall_table* tbl)
      }
  #endif
  
