@@ -62,12 +62,13 @@ foco da janela no log para confirmar.
 **Correção [código].** `vk_acquire_bounded()` em
 `libs/video/rsx_vulkan_backend.c`: espera no máximo
 `PS3RECOMP_VK_ACQUIRE_MS` (100 ms; `-1` volta ao comportamento antigo). Depois
-de um timeout, os acquires seguintes usam timeout 0 até uma imagem voltar —
+de um timeout, os acquires seguintes usam timeout 0 até 30 imagens seguidas
+voltarem (uma janela escondida devolve uma imagem de vez em quando) —
 quem esperava 4 s agora tem um engasgo de 100 ms e o jogo segue rodando (e
 gravando o vídeo do P2) sem apresentar. Os dois chamadores tratam
 `VK_TIMEOUT`/`VK_NOT_READY` como "sem imagem neste frame" (nada fica esperando
 o `sem_acquire`). Log: `no swapchain image within 100 ms ...` uma vez e
-`swapchain image back after N unpresented frame(s)` quando volta.
+`swapchain images back (N frame(s) went unpresented)` quando volta.
 
 **Não coberto:** o caso 182114 (bloqueio em `vkQueueSubmit`) pode ser o mesmo
 mecanismo visto do lado do kernel (submit esperando o semáforo do acquire) —
@@ -102,8 +103,8 @@ não a subida do subsistema (eventos, hints, watchers). Por isso o caso de
 12/11 voltou.
 
 **Correção [código].** `port_sdl_preinit()` (`work/port/ui.cpp`), chamado em
-`main()` logo depois de `port_resolve_aspect_auto()` e antes de criar a thread
-do RSX e de rodar o guest: sobe `SDL_INIT_GAMECONTROLLER | SDL_INIT_AUDIO` na
+`main()` depois do último `setenv` (o init sobe threads de hotplug do próprio
+SDL) e logo antes de criar a thread do RSX e de rodar o guest: sobe `SDL_INIT_GAMECONTROLLER | SDL_INIT_AUDIO` na
 thread principal. cellPad e cellAudio já checam `SDL_WasInit` e pulam a
 inicialização.
 
@@ -188,8 +189,18 @@ nada foi testado no jogo. Para validar com o jogo fechado:
    `[mem] rss` a cada minuto.
 2. Congelamento: durante o soak com janela, trocar o niri para outro
    workspace por 10 s — o log deve mostrar `no swapchain image within 100 ms`
-   e `swapchain image back after N`, e nenhum `[vk hitch]` acima de ~150 ms.
+   e `swapchain images back`, e nenhum `[vk hitch]` acima de ~150 ms.
 3. Boot: 20 boots seguidos sem `malloc(): unaligned tcache` (antes: 7 de 8
    em 25/10 antes da trava de joystick, 1 de ~40 em 12/11).
 4. Crash: `kill -SEGV <pid de um teste próprio>` deve deixar
    `<log>.crash.txt` e o core.
+
+## Revisão independente (code-reviewer, 13/11)
+
+Aplicado: preinit do SDL depois dos `setenv`; o alarme de segurança
+desbloqueia SIGABRT antes de levantá-lo; o drain não faz mais flush do stdout;
+histerese no acquire. Não aplicado (baixo risco, anotado): o `.state` ainda
+pode travar até o alarme de 4 s se o crash for dentro do malloc; o relatório
+no stderr pode aparecer antes das últimas linhas do pump; em
+`vk_present_window` (código anterior), um erro depois de um acquire bem-sucedido
+deixa a imagem presa e o `sem_acquire` sinalizado.
