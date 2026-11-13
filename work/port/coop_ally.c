@@ -1199,7 +1199,7 @@ static uint32_t g_poss_c, g_poss_npc, g_poss_ms, g_poss_logs, g_poss_hero;
  * to it through its own NPC skill: func_002F6C24(npc skill, 389, 10) makes a CMoveToPointSkill its child
  * (the way CNpcSkill's mode switch func_001F0FDC does), and func_002FBF60(move skill, 0, slack, goal)
  * sets the goal. Too far (a climb, a jump the NPC cannot follow): put beside the clone. */
-static uint32_t g_poss_atk_ms, g_poss_atk_key;
+static uint32_t g_poss_atk_ms, g_poss_atk_key, g_poss_atk_last, g_poss_mark, g_poss_cool = 900;
 static uint32_t g_poss_frame, g_poss_tac, g_poss_tac_tried, g_poss_r1, g_poss_hidden, g_poss_tps;
 static void set_v2(ppu_context* c, const float p[4])
 {
@@ -1267,19 +1267,35 @@ static void poss_drive(ppu_context* c, uint32_t hero, uint32_t cl, uint32_t now)
      * is still P1 (an object is needed); the aim marker is the next step. */
     static const uint32_t cand[] = { 0x39288, 0x3928A, 0x3928B, 0x3928D, 0x3928F, 0x39290, 0x39291, 0x39292, 0x39293, 0x39294, 0x392B2, 0x392B3, 0x392DD, 0x392DF, 0x392E0, 0x392E1 };
     static unsigned ci;
-    if ((pw & 0x400u) && !(g_poss_r1 & 0x400u) && ok(g_poss_tac, 0x700)) {
+    /* the target: the object under P2's reticle (the hidden clone's gun skill: root of its chain,
+     * RETICLE_TARGET_OBJECT +0xD08), when it is an NPC that is neither P1 nor her; else her own CGunTarget
+     * (vtable 0x8DD718, a CXo of her file) put 15 m ahead of P2's facing at chest height */
+    uint32_t tgt = 0;
+    { const uint32_t cm = rd32(cl + 0x378), gun = ok(cm, 0x40) ? rd32(cm + 0x34) : 0, ro = ok(gun, 0xD10) ? rd32(gun + 0xD08) : 0;
+      if (ok(ro, 0x100) && ro != hero && ro != npc && ro != cl && rd32(ro) == VT_CNPC) tgt = ro; }
+    if (!tgt && ok(g_poss_mark, 0x100)) {
+        float fx = rdf(cl + 0xB0), fy = rdf(cl + 0xB4); const float fl = sqrtf(fx * fx + fy * fy);
+        if (fl > 0.01f) { fx /= fl; fy /= fl; }
+        ppu_context sv = *c; const float p[4] = { rdf(cl + 0x90) + fx * 700.0f, rdf(cl + 0x94) + fy * 700.0f, rdf(cl + 0x98) + 120.0f, 1.0f };
+        c->gpr[3] = g_poss_mark; set_v2(c, p); coop_call_addr(c, 0x0046C884u); *c = sv;
+        tgt = g_poss_mark;
+    }
+    /* R1 pressed or held: fire, then hold the cooldown; a forced attack still on (+0x654 != -1) is ended first
+     * (END_FORCED_ATTACK's body, func_0006C810), else the tactic keeps the first one forever */
+    if ((pw & 0x400u) && now - g_poss_atk_last >= g_poss_cool && ok(g_poss_tac, 0x700) && tgt) {
         const char* fa = getenv("PS3RECOMP_COOP_P2_ATK");
         const uint32_t key = fa ? (uint32_t)strtoul(fa, NULL, 0) : (getenv("PS3RECOMP_COOP_P2_ATKSCAN") ? cand[ci++ % (sizeof cand / sizeof cand[0])] : 0x39288u);
+        if ((int32_t)rd32(g_poss_tac + 0x654) != -1 || rd32(g_poss_tac + 0x658) != 0xFFFFFFFFu) call(c, 0x0006C810u, g_poss_tac, 0, 0);
         memset(vm_base + 0x5A00B900u, 0, 0xA0);
         wr32(0x5A00B900u, key); wr32(0x5A00B904u, key); wr32(0x5A00B908u, 0x39289u);
         call(c, 0x004E58A4u, g_poss_tac, 0x5A00B900u, 7);
-        call6(c, 0x0006C87Cu, g_poss_tac, key, hero, 0, 0, 0);
-        g_poss_atk_ms = now; g_poss_atk_key = key;
-        fprintf(stderr, "[coop possess] R1: attack 0x%X (attacks now %d), forced: +654 %X +658 %X +65C %08X +5EC %08X active %d\n", key, (int)rd32(g_poss_tac + 0x54),
-                rd32(g_poss_tac + 0x654), rd32(g_poss_tac + 0x658), rd32(g_poss_tac + 0x65C), rd32(g_poss_tac + 0x5EC), (int)(call(c, 0x0036E42Cu, g_poss_tac, 0, 0) & 0xFF));
+        call6(c, 0x0006C87Cu, g_poss_tac, key, tgt, 0, 0, 0);
+        g_poss_atk_ms = now; g_poss_atk_key = key; g_poss_atk_last = now;
+        fprintf(stderr, "[coop possess] R1: attack 0x%X at %s 0x%08X (%.0f,%.0f,%.0f): +654 %d +658 %X\n", key, tgt == g_poss_mark ? "the aim marker" : "the NPC under the reticle", tgt,
+                (double)rdf(tgt + 0xB0 + 0x30), (double)rdf(tgt + 0xB0 + 0x34), (double)rdf(tgt + 0xB0 + 0x38), (int)rd32(g_poss_tac + 0x654), rd32(g_poss_tac + 0x658));
     }
     if (g_poss_atk_ms && now - g_poss_atk_ms > 700u) {
-        fprintf(stderr, "[coop possess] attack 0x%X after 700 ms: +654 %X +5EC %08X active %d npc child vt %08X\n", g_poss_atk_key, rd32(g_poss_tac + 0x654), rd32(g_poss_tac + 0x5EC),
+        fprintf(stderr, "[coop possess] attack 0x%X after 700 ms: +654 %d +5EC %08X active %d npc child vt %08X\n", g_poss_atk_key, (int)rd32(g_poss_tac + 0x654), rd32(g_poss_tac + 0x5EC),
                 (int)(call(c, 0x0036E42Cu, g_poss_tac, 0, 0) & 0xFF), ok(rd32(sk + 0x24), 4) ? rd32(rd32(sk + 0x24)) : 0);
         g_poss_atk_ms = 0;
     }
@@ -1302,7 +1318,8 @@ static void poss_tick(ppu_context* c, uint32_t hero, uint32_t cl)
         call6(c, 0x002A2B78u, POSS_OUT, site, g_def->sym, 0, 0xFFFFFFFFu, 0);
         const uint32_t C = rd32(POSS_OUT);
         if (!ok(C, 0x30)) { fprintf(stderr, "[coop possess] spawn of file 0x%X gave no container\n", g_def->sym); return; }
-        g_poss_c = C;
+        g_poss_c = C; g_poss_mark = 0;
+        { const char* cd = getenv("PS3RECOMP_COOP_P2_COOLDOWN_MS"); if (cd && atoi(cd) > 0) g_poss_cool = (uint32_t)atoi(cd); }
         const uint32_t L = rd32(C + 0x24), N = rd32(C + 0x28);
         fprintf(stderr, "[coop possess] %s: container 0x%08X, %u objects:", g_def->pack, C, N);
         for (uint32_t i = 0; i < N && i < 200 && ok(L, 4 * N); i++) {
@@ -1310,6 +1327,7 @@ static void poss_tick(ppu_context* c, uint32_t hero, uint32_t cl)
             if (!ok(o, 0x20)) continue;
             fprintf(stderr, " %u:%08X", i, rd32(o));
             if (rd32(o) == VT_CNPC && !g_poss_npc) g_poss_npc = o;
+            if (rd32(o) == 0x8DD718u && !g_poss_mark) g_poss_mark = o;   /* her CGunTarget: the aim marker */
         }
         fprintf(stderr, "\n");
         if (!g_poss_npc) { fprintf(stderr, "[coop possess] no CNpc in the container\n"); return; }

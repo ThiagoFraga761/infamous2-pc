@@ -151,3 +151,19 @@ os dela (chaves > 0x10000) ficam em `0x3925C..0x392E1`. Com `SET_ATTACK_PARAMS(i
 gelo** (screenshot: `runs/allyanim_kuo_171032_475303/runr1.png`, 2ª linha: o jato branco saindo da mão
 dela). O alvo ainda é o P1 (o `FORCE_ATTACK` pede objeto). Depois do 1º ataque o estado `+0x654`
 fica em 1 e os seguintes não entram (a tática segura o ataque): falta liberar (`END_FORCED_ATTACK`).
+
+## 8. R1 repetível e alvo de mira [medido]
+
+- Repetir: antes de cada ataque, se a tática ainda tem um ataque forçado (`+0x654 != -1` ou `+0x658`
+  setado), `func_0006C810` (o corpo do `END_FORCED_ATTACK`, 0x4D903C) encerra; depois `SET_ATTACK_PARAMS`
+  + `FORCE_ATTACK`. Segurar R1 dispara de novo a cada `PS3RECOMP_COOP_P2_COOLDOWN_MS` (padrão 900).
+  Medido (`runs/allyanim_kuo_171608_527923`): 4 ataques seguidos com R1 segurado, cada um deixa a tática
+  ativa (`+654 1`, `IS_ACTIVE 1`, entrada em `+0x5EC`).
+- Alvo: 1º o objeto sob o retículo do P2 (o `RETICLE_TARGET_OBJECT` da gun skill do clone,
+  `[[clone+0x378]+0x34]+0xD08`), se for um `CNpc` que não é o P1 nem ela; senão o `CGunTarget`
+  (vtable `0x8DD718`) do próprio arquivo dela, posto 7 m à frente do P2 a 1,2 m de altura. Com o marcador
+  a 15 m a tática **não** ativava (`+654` ficava 0): o alcance do ataque é menor que isso
+  (`SET_ATTACK_PARAMS` padrão: 500/1000 cm) [palpite na causa].
+- **Não confirmado em imagem**: nessa rodada a câmera do P2 ficou presa num canteiro e ela saiu do quadro;
+  os screenshots não mostram o jato. O jato em si está provado em §7.
+- O P1 nunca é alvo (filtro acima).
