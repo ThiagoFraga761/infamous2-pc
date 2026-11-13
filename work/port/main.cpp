@@ -213,6 +213,8 @@ extern "C" int coop_call_addr(struct ppu_context* c, uint32_t addr)
     case 0x00381B88u: func_00381B88(c); break;   /* CCustomStrategy add tactic (strategy, class id) -> r3 */
     case 0x0006C87Cu: func_0006C87C(c); break;   /* CAngelIceAttackTactic force attack (tactic, id, target, flag) */
     case 0x001DC2F4u: func_001DC2F4(c); break;   /* CNpc::get_IS_DEAD (npc) -> r3 */
+    case 0x004E58A4u: func_004E58A4(c); break;   /* CAngelIceAttackTactic::SET_ATTACK_PARAMS (tactic, args, mask) */
+    case 0x0036E42Cu: func_0036E42C(c); break;   /* CTactic::get_IS_ACTIVE (tactic) -> r3 */
     default: return 0;
     }
     COOP_DRAIN(c);

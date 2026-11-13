@@ -126,3 +126,28 @@ e ainda não dispara.
 
 Ainda não feito: ataques (Kuo/Nix/Zeke), HUD de vida, câmera colada nela em vez do clone, velocidade
 igual à do Cole.
+
+## 7. Velocidade e o ataque de gelo [medido + testado]
+
+**Velocidade**: o `CMoveToPointSkill` tem dois blocos de parâmetros: animações em `+0x40` (`IDLE` `+0x40`
+= `0x3928D`, `LAUNCH` `+0x44`, `MOVE` `+0x48` = `0x3928E`, o strafe de locomoção **próprio da Kuo**,
+`LAND` `+0x4C`) e movimento a partir de `+0x40` também (offsets dos membros + 0x40: `MIN_MOVE_SPEED`
+`+0x64` = 5, `MAX_MOVE_SPEED` `+0x68` = FLT_MAX, `max_acceleration` `+0x6C` = 1000,
+**`MASTER_MOVE_SPEED` `+0x70` = 1,0**, `SLACK_DISTANCE` `+0x7C` = 50, `LOOK_AHEAD_DISTANCE` `+0x88` = 300).
+A velocidade vem do clipe vezes o `MASTER_MOVE_SPEED`; agora ele vai de 1,0 (até 3 m do P2) a 2,4 (9 m).
+Corrida de 8 s sem "put back" (`runs/allyanim_kuo_171032_475303`); os que restam vêm de teleportes do
+próprio clone (unstick/leash do co-op, 47..49 m de uma vez) e do início.
+
+**Ataque**: entrada da tabela de ataques (`+0x50` dados, `+0x54` contagem, até 8 entradas inline de
+176 B a partir de `+0x60`; `func_00068AC8` cria quando o id é novo, atualiza quando já existe):
+`+0` id, `+4` chave da animação do ataque (tocada por `func_001F5C5C(npcSkill, chave, 49, 0, -1)`),
+`+8` chave da mira (feita como `CAnimBlendAim`, tipo 839, do dicionário dela), `+0xC` = 506 por padrão,
+`+0x30` float, `+0x34` flags. O `FORCE_ATTACK` só grava id/alvo/flag (`+0x658/+0x65C/+0x660`); a
+execução é do `vf6`/`vf8` da tática (`func_0006FC30`), quando a tática fica ativa.
+
+O dicionário da Kuo (`kuo_conduit`) tem 387 `CAnimation`, 3 `CAnimBlendAim` e 11 `CProxySite`;
+os dela (chaves > 0x10000) ficam em `0x3925C..0x392E1`. Com `SET_ATTACK_PARAMS(id 0x39288, ataque
+0x39288, mira 0x39289)` + `FORCE_ATTACK(0x39288, P1)` a tática fica ativa e **a Kuo solta o jato de
+gelo** (screenshot: `runs/allyanim_kuo_171032_475303/runr1.png`, 2ª linha: o jato branco saindo da mão
+dela). O alvo ainda é o P1 (o `FORCE_ATTACK` pede objeto). Depois do 1º ataque o estado `+0x654`
+fica em 1 e os seguintes não entram (a tática segura o ataque): falta liberar (`END_FORCED_ATTACK`).

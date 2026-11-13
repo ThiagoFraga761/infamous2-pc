@@ -1199,6 +1199,7 @@ static uint32_t g_poss_c, g_poss_npc, g_poss_ms, g_poss_logs, g_poss_hero;
  * to it through its own NPC skill: func_002F6C24(npc skill, 389, 10) makes a CMoveToPointSkill its child
  * (the way CNpcSkill's mode switch func_001F0FDC does), and func_002FBF60(move skill, 0, slack, goal)
  * sets the goal. Too far (a climb, a jump the NPC cannot follow): put beside the clone. */
+static uint32_t g_poss_atk_ms, g_poss_atk_key;
 static uint32_t g_poss_frame, g_poss_tac, g_poss_tac_tried, g_poss_r1, g_poss_hidden, g_poss_tps;
 static void set_v2(ppu_context* c, const float p[4])
 {
@@ -1238,7 +1239,13 @@ static void poss_drive(ppu_context* c, uint32_t hero, uint32_t cl, uint32_t now)
         if (now - push_ms > 500u) { push_ms = now; call(c, 0x002F6C24u, sk, 389, 10); if (pushes++ < 6) fprintf(stderr, "[coop possess] move skill pushed (child 0x%08X vt 0x%08X)\n", rd32(sk + 0x24), ok(rd32(sk + 0x24), 4) ? rd32(rd32(sk + 0x24)) : 0); }
         return;
     }
-    { static int said; if (!said++) fprintf(stderr, "[coop possess] move skill 0x%08X (CMoveToPointSkill) live; goals from P2's hidden clone\n", mv); }
+    { static int said; if (!said++) { fprintf(stderr, "[coop possess] move skill 0x%08X (CMoveToPointSkill) live; goals from P2's hidden clone; words:", mv);
+        for (uint32_t k = 0; k < 0x180; k += 4) fprintf(stderr, " %X=%08X", k, rd32(mv + k)); fprintf(stderr, "\n"); } }
+    /* speed: the move skill's MASTER_MOVE_SPEED (member off 0x30 of the movement block at +0x40: +0x70,
+     * measured 1.0; MAX_MOVE_SPEED +0x68 is FLT_MAX, the clip sets the pace) grows with the distance to the
+     * leader, 1.0 within 3 m up to 2.4 at 9 m */
+    { const float d = sqrtf(dx * dx + dy * dy), m = fminf(2.4f, fmaxf(1.0f, 1.0f + (d - 300.0f) / 430.0f));
+      if (rdf(mv + 0x70) > 0.05f && rdf(mv + 0x70) < 5.0f) wrf(mv + 0x70, m); }
     { ppu_context sv = *c; const float p[4] = { rdf(cl + 0x90), rdf(cl + 0x94), rdf(cl + 0x98), 1.0f };
       c->gpr[3] = mv; c->gpr[4] = 0; c->fpr[1] = 80.0; set_v2(c, p); coop_call_addr(c, 0x002FBF60u); *c = sv; }
     /* her ice attack tactic: added once to the custom strategy (func_00381B88(strategy, 486), ADD_TACTIC's
@@ -1251,16 +1258,30 @@ static void poss_drive(ppu_context* c, uint32_t hero, uint32_t cl, uint32_t now)
         fprintf(stderr, "[coop possess] CAngelIceAttackTactic: 0x%08X vt 0x%08X, attacks %d\n", g_poss_tac, ok(g_poss_tac, 4) ? rd32(g_poss_tac) : 0, ok(g_poss_tac, 0x60) ? (int)rd32(g_poss_tac + 0x54) : -1);
     }
     const uint32_t pw = rd32(0xA05F60u + 0x1C);
+    /* R1: Kuo's ice attack. The attack table entry (176 B: +0 id, +4 attack animation key played through
+     * the NPC skill func_001F5C5C(skill, key, 49, 0, -1), +8 aim key made as a CAnimBlendAim (type 839) from
+     * her dictionary, +0xC 506 by default) is created by SET_ATTACK_PARAMS (0x4E58A4, mask 7 = id, attack
+     * animation, aim) when the id is new. Her own aim blend is 0x39289; which of the CAnimation keys around
+     * it is the throw: 0x39288 (measured: the ice stream; 0x3928D is her idle, 0x3928E her move set).
+     * PS3RECOMP_COOP_P2_ATK=key forces another, PS3RECOMP_COOP_P2_ATKSCAN=1 tries the list in turn. The target
+     * is still P1 (an object is needed); the aim marker is the next step. */
+    static const uint32_t cand[] = { 0x39288, 0x3928A, 0x3928B, 0x3928D, 0x3928F, 0x39290, 0x39291, 0x39292, 0x39293, 0x39294, 0x392B2, 0x392B3, 0x392DD, 0x392DF, 0x392E0, 0x392E1 };
+    static unsigned ci;
     if ((pw & 0x400u) && !(g_poss_r1 & 0x400u) && ok(g_poss_tac, 0x700)) {
-        const int n = (int)rd32(g_poss_tac + 0x54);
-        const uint32_t tab = rd32(g_poss_tac + 0x50);
-        fprintf(stderr, "[coop possess] R1: attacks %d", n);
-        for (int i = 0; i < n && i < 16 && ok(tab, 176 * (uint32_t)n); i++) fprintf(stderr, " %X", rd32(tab + 176 * (uint32_t)i));
-        if (n > 0 && ok(tab, 176)) {
-            call6(c, 0x0006C87Cu, g_poss_tac, rd32(tab), hero, 0, 0, 0);   /* FORCE_ATTACK(first attack, P1 as target for now) */
-            fprintf(stderr, " -> forced 0x%X, current 0x%X", rd32(tab), rd32(g_poss_tac + 0x654));
-        }
-        fprintf(stderr, "\n");
+        const char* fa = getenv("PS3RECOMP_COOP_P2_ATK");
+        const uint32_t key = fa ? (uint32_t)strtoul(fa, NULL, 0) : (getenv("PS3RECOMP_COOP_P2_ATKSCAN") ? cand[ci++ % (sizeof cand / sizeof cand[0])] : 0x39288u);
+        memset(vm_base + 0x5A00B900u, 0, 0xA0);
+        wr32(0x5A00B900u, key); wr32(0x5A00B904u, key); wr32(0x5A00B908u, 0x39289u);
+        call(c, 0x004E58A4u, g_poss_tac, 0x5A00B900u, 7);
+        call6(c, 0x0006C87Cu, g_poss_tac, key, hero, 0, 0, 0);
+        g_poss_atk_ms = now; g_poss_atk_key = key;
+        fprintf(stderr, "[coop possess] R1: attack 0x%X (attacks now %d), forced: +654 %X +658 %X +65C %08X +5EC %08X active %d\n", key, (int)rd32(g_poss_tac + 0x54),
+                rd32(g_poss_tac + 0x654), rd32(g_poss_tac + 0x658), rd32(g_poss_tac + 0x65C), rd32(g_poss_tac + 0x5EC), (int)(call(c, 0x0036E42Cu, g_poss_tac, 0, 0) & 0xFF));
+    }
+    if (g_poss_atk_ms && now - g_poss_atk_ms > 700u) {
+        fprintf(stderr, "[coop possess] attack 0x%X after 700 ms: +654 %X +5EC %08X active %d npc child vt %08X\n", g_poss_atk_key, rd32(g_poss_tac + 0x654), rd32(g_poss_tac + 0x5EC),
+                (int)(call(c, 0x0036E42Cu, g_poss_tac, 0, 0) & 0xFF), ok(rd32(sk + 0x24), 4) ? rd32(rd32(sk + 0x24)) : 0);
+        g_poss_atk_ms = 0;
     }
     g_poss_r1 = pw;
 }
