@@ -32,6 +32,9 @@
  * table. It comes first: everything below is written against that struct. */
 #include "settings.h"
 #include "ui.h"
+#ifdef INFAMOUS_MOD_UPSCALE
+#include "mods/upscale/upscale_mod.h"
+#endif
 #include "ppu_recomp.h"
 
 /* The Win32 names -- Sleep, GetTickCount64, CreateThread, InterlockedIncrement,
@@ -905,6 +908,11 @@ int main(int argc, char** argv)
     /* RT_ASPECT=auto and ASPECT=auto (the Ultrawide option, or play.sh) as
      * the monitor's shape, while no thread but the log pump runs. */
     port_resolve_aspect_auto();
+#ifdef INFAMOUS_MOD_UPSCALE
+    /* The temporal upscaler mod's renderer hooks, when [mods] upscale = 1
+     * (or PS3RECOMP_MOD_UPSCALE=1), before the rsx and guest threads. */
+    upscale_mod_init();
+#endif
 
     /* inFAMOUS 2: the audio sync the main thread waits on comes from its Wwise
      * jobs' own throw_event, so a job must not also get a synthetic "job done"

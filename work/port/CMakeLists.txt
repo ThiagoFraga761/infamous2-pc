@@ -352,6 +352,81 @@ else()
     message(STATUS "Co-op mod:       off (-DINFAMOUS_COOP=ON builds it)")
 endif()
 
+# ---------------------------------------------------------------------------
+# The temporal upscaler mod (optional, off by default; docs/UPSCALERS.md)
+# ---------------------------------------------------------------------------
+# Motion vectors from the depth buffer and the game's camera, projection
+# jitter, and FSR 2 (vendored, MIT: mods/upscale/third_party/fsr2) in the
+# present chain; DLSS and XeSS only with the player's own SDK given below,
+# never in the repository. The renderer's hooks are in the toolkit
+# (libs/video/rsx_upscale_hooks.h) and do nothing until this mod installs
+# them, which it does when `[mods] upscale = 1`. Vulkan only. The define goes
+# on main.cpp, settings.cpp and ui.cpp alone, as for the other mods.
+option(INFAMOUS_MOD_UPSCALE "Build the temporal upscaler mod (port/mods/upscale)" OFF)
+set(INFAMOUS_UPSCALE_DLSS_SDK "" CACHE PATH "The NVIDIA DLSS SDK (include/nvsdk_ngx_vk.h, lib/...): builds the DLSS path")
+set(INFAMOUS_UPSCALE_DLSS_LIB "" CACHE FILEPATH "NGX's static library, when not under the SDK's lib/ (libnvsdk_ngx.a)")
+set(INFAMOUS_UPSCALE_XESS_SDK "" CACHE PATH "The Intel XeSS SDK (inc/xess/xess_vk.h): builds the XeSS path, the library loads at run time")
+if(INFAMOUS_MOD_UPSCALE AND NOT PS3RECOMP_RSX_VULKAN)
+    message(STATUS "Upscaler mod:    off (needs -DPS3RECOMP_RSX_VULKAN=ON)")
+    set(INFAMOUS_MOD_UPSCALE OFF)
+endif()
+if(INFAMOUS_MOD_UPSCALE)
+    set(_ups "${CMAKE_CURRENT_SOURCE_DIR}/mods/upscale")
+    set(_ups_c "${_ups}/upscale_mod.c" "${_ups}/upscale_vk.c" "${_ups}/upscale_xess.c")
+    set(_ups_cxx "${_ups}/upscale_fsr2.cpp" "${_ups}/upscale_dlss.cpp")
+    # Its settings and Mods-tab block need the built-in mods' keys in settings.h
+    # (port_mod_opt); without them the mod is switched by PS3RECOMP_MOD_UPSCALE alone.
+    file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/settings.h" _ups_api REGEX "port_mod_opt_set")
+    if(_ups_api)
+        list(APPEND _ups_cxx "${_ups}/upscale_ui.cpp")
+    endif()
+    set(_ups_ffx "${_ups}/third_party/fsr2/ffx_fsr2.cpp" "${_ups}/third_party/fsr2/vk/ffx_fsr2_vk.cpp")
+    target_sources(${PROJECT_NAME} PRIVATE ${_ups_c} ${_ups_cxx} ${_ups_ffx})
+    set_property(SOURCE ${_ups_c} ${_ups_cxx} ${_ups_ffx} APPEND PROPERTY INCLUDE_DIRECTORIES
+                 "${_ups}" "${PS3RECOMP_DIR}/libs/video" "${PS3RECOMP_VULKAN_INCLUDE_DIR}"
+                 "${PS3RECOMP_DIR}/libs/thirdparty/imgui")
+    # The vendored SDK as AMD ships it, with what it assumes of MSVC supplied.
+    set_property(SOURCE ${_ups_ffx} APPEND PROPERTY INCLUDE_DIRECTORIES
+                 "${_ups}/third_party/fsr2" "${_ups}/third_party/fsr2/vk" "${_ups}/third_party/fsr2/vk/shaders")
+    set_property(SOURCE ${_ups_ffx} "${_ups}/upscale_fsr2.cpp" APPEND PROPERTY COMPILE_OPTIONS
+                 -include "${_ups}/upscale_fsr2_compat.h" -w)
+    set(_ups_status "FSR 2.2")
+    if(INFAMOUS_UPSCALE_DLSS_SDK)
+        set(_ngx_lib "${INFAMOUS_UPSCALE_DLSS_LIB}")
+        if(NOT _ngx_lib)
+            file(GLOB _ngx_lib LIST_DIRECTORIES false "${INFAMOUS_UPSCALE_DLSS_SDK}/lib/Linux_x86_64/libnvsdk_ngx.a"
+                 "${INFAMOUS_UPSCALE_DLSS_SDK}/lib/Linux_x86_64/release/libnvsdk_ngx.a")
+        endif()
+        if(EXISTS "${INFAMOUS_UPSCALE_DLSS_SDK}/include/nvsdk_ngx_vk.h" AND _ngx_lib)
+            list(GET _ngx_lib 0 _ngx_lib)
+            set_property(SOURCE "${_ups}/upscale_dlss.cpp" "${_ups}/upscale_vk.c" APPEND PROPERTY
+                         COMPILE_DEFINITIONS UPS_HAVE_DLSS=1)
+            set_property(SOURCE "${_ups}/upscale_dlss.cpp" APPEND PROPERTY INCLUDE_DIRECTORIES
+                         "${INFAMOUS_UPSCALE_DLSS_SDK}/include")
+            target_link_libraries(${PROJECT_NAME} PRIVATE "${_ngx_lib}" ${CMAKE_DL_LIBS})
+            string(APPEND _ups_status ", DLSS (${_ngx_lib})")
+        else()
+            message(WARNING "INFAMOUS_UPSCALE_DLSS_SDK=${INFAMOUS_UPSCALE_DLSS_SDK} has no include/nvsdk_ngx_vk.h "
+                            "or libnvsdk_ngx.a (set INFAMOUS_UPSCALE_DLSS_LIB): DLSS left out")
+        endif()
+    endif()
+    if(INFAMOUS_UPSCALE_XESS_SDK)
+        if(EXISTS "${INFAMOUS_UPSCALE_XESS_SDK}/inc/xess/xess_vk.h")
+            set_property(SOURCE "${_ups}/upscale_xess.c" "${_ups}/upscale_vk.c" APPEND PROPERTY
+                         COMPILE_DEFINITIONS UPS_HAVE_XESS=1)
+            set_property(SOURCE "${_ups}/upscale_xess.c" APPEND PROPERTY INCLUDE_DIRECTORIES
+                         "${INFAMOUS_UPSCALE_XESS_SDK}/inc")
+            target_link_libraries(${PROJECT_NAME} PRIVATE ${CMAKE_DL_LIBS})
+            string(APPEND _ups_status ", XeSS (loaded at run time)")
+        else()
+            message(WARNING "INFAMOUS_UPSCALE_XESS_SDK=${INFAMOUS_UPSCALE_XESS_SDK} has no inc/xess/xess_vk.h: XeSS left out")
+        endif()
+    endif()
+    message(STATUS "Upscaler mod:    ON (${_ups_status})")
+else()
+    message(STATUS "Upscaler mod:    off (-DINFAMOUS_MOD_UPSCALE=ON builds it)")
+endif()
+
 # The lifted SPU sources use bare #include "spu_context.h". Scope that include
 # directory (and their flags) to those TUs alone: adding it to the whole target
 # changes the compile command of every lifted PPU TU, and those are large enough
@@ -465,6 +540,15 @@ if(INFAMOUS_COOP)
         set_property(SOURCE ui.cpp APPEND PROPERTY COMPILE_DEFINITIONS COOP_HAVE_VIDEO=1)
     endif()
 endif()
+
+if(INFAMOUS_MOD_UPSCALE)
+    # As above: the game's target only (the JOIN client builds settings.cpp and ui.cpp too).
+    set_property(SOURCE main.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+                 "$<$<STREQUAL:$<TARGET_PROPERTY:NAME>,${PROJECT_NAME}>:INFAMOUS_MOD_UPSCALE=1>")
+    if(_ups_api)
+        set_property(SOURCE settings.cpp ui.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+                     "$<$<STREQUAL:$<TARGET_PROPERTY:NAME>,${PROJECT_NAME}>:INFAMOUS_MOD_UPSCALE=1>")
+    endif()
 
 # The runtime is C++, and on Apple also Objective-C. Letting CMake infer the
 # link language from the generated C would leave the C++ standard library out.

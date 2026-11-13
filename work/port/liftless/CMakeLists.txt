@@ -114,6 +114,37 @@ else()
 endif()
 
 # ---------------------------------------------------------------------------
+# The temporal upscaler mod (mods/upscale, docs/UPSCALERS.md): compiled, never
+# run here (its test, mods/upscale/tests/run_mv_test.sh, needs a GPU). The
+# DLSS/XeSS paths are left out: they need the player's own SDKs.
+# ---------------------------------------------------------------------------
+option(INFAMOUS_MOD_UPSCALE "Also compile the temporal upscaler mod" OFF)
+if(INFAMOUS_MOD_UPSCALE AND PS3RECOMP_RSX_VULKAN)
+    set(_ups "${PORT_DIR}/mods/upscale")
+    set(_ups_ffx "${_ups}/third_party/fsr2/ffx_fsr2.cpp" "${_ups}/third_party/fsr2/vk/ffx_fsr2_vk.cpp")
+    add_library(infamous_upscale STATIC
+        "${_ups}/upscale_mod.c" "${_ups}/upscale_vk.c" "${_ups}/upscale_xess.c"
+        "${_ups}/upscale_fsr2.cpp" "${_ups}/upscale_dlss.cpp" ${_ups_ffx})
+    file(STRINGS "${PORT_DIR}/settings.h" _ups_api REGEX "port_mod_opt_set")
+    if(_ups_api)
+        target_sources(infamous_upscale PRIVATE "${_ups}/upscale_ui.cpp")
+        set_property(SOURCE "${PORT_DIR}/settings.cpp" "${PORT_DIR}/ui.cpp" APPEND PROPERTY
+                     COMPILE_DEFINITIONS INFAMOUS_MOD_UPSCALE=1)
+    endif()
+    target_include_directories(infamous_upscale PRIVATE ${PORT_INCLUDES} "${_ups}" "${PS3RECOMP_VULKAN_INCLUDE_DIR}"
+                               "${PS3RECOMP_DIR}/libs/thirdparty/imgui")
+    target_link_libraries(infamous_upscale PRIVATE ps3recomp_runtime)
+    set_property(SOURCE ${_ups_ffx} APPEND PROPERTY INCLUDE_DIRECTORIES
+                 "${_ups}/third_party/fsr2" "${_ups}/third_party/fsr2/vk" "${_ups}/third_party/fsr2/vk/shaders")
+    set_property(SOURCE ${_ups_ffx} "${_ups}/upscale_fsr2.cpp" APPEND PROPERTY COMPILE_OPTIONS
+                 -include "${_ups}/upscale_fsr2_compat.h" -w)
+    set_property(SOURCE "${PORT_DIR}/main.cpp" APPEND PROPERTY COMPILE_DEFINITIONS INFAMOUS_MOD_UPSCALE=1)
+    message(STATUS "Upscaler mod:    ON (FSR 2.2)")
+elseif(INFAMOUS_MOD_UPSCALE)
+    message(STATUS "Upscaler mod:    off (needs -DPS3RECOMP_RSX_VULKAN=ON)")
+endif()
+
+# ---------------------------------------------------------------------------
 # The co-op mod
 # ---------------------------------------------------------------------------
 enable_testing()

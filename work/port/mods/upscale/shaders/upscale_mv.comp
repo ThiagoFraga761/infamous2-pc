@@ -1,0 +1,57 @@
+#version 450
+// Motion vectors by reprojection, and the depth re-encoded for FSR 2
+// (upscale_vk.c). One thread per pixel of the frame as drawn (render size).
+//
+// The frame's pixel p and its depth d are where the jittered draws put them:
+// host NDC = guest NDC * xf_scale + xf_trans (+ jitter). Undoing that gives
+// the guest NDC of the surface point; reproj takes it to the previous frame's
+// guest clip space; the previous frame's unjittered transform gives where it
+// was. The vector is previous minus current, both without jitter, in UV units
+// (FSR 2's motionVectorScale turns them into pixels).
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform texture2D u_depth;           // the scene's depth, as drawn
+layout(set = 0, binding = 1, rg16f) writeonly uniform image2D o_mv;
+layout(set = 0, binding = 2, r32f) writeonly uniform image2D o_depth;
+layout(set = 0, binding = 3, std140) uniform Params {
+    mat4  reproj;        // guest NDC (w = 1) now -> guest clip of the previous frame
+    vec4  xf_scale;      // xf[0], xf[1], xf[2]
+    vec4  xf_trans;      // xf[4..6] with this frame's jitter in .xy
+    vec4  xf_trans_unj;  // xf[4..6] without it
+    vec4  zconv;         // view depth = |z_b / (ndc_z * z_s - z_a)|; .w 1 when the camera is known
+    vec4  enc;           // near, far: the depth handed on is D3D's f(z-n)/(z(f-n))
+    ivec4 size;          // render w, h; depth image w, h
+    vec4  dmap;          // render pixel -> depth image pixel, x and y
+} P;
+
+void main()
+{
+    const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= P.size.x || p.y >= P.size.y) return;
+    const vec2 uv = (vec2(p) + 0.5) / vec2(P.size.xy);
+    const vec2 host = uv * 2.0 - 1.0;
+    const ivec2 dp = clamp(ivec2((vec2(p) + 0.5) * P.dmap.xy), ivec2(0), P.size.zw - 1);
+    const float d = texelFetch(u_depth, dp, 0).r;
+
+    vec3 g;
+    g.xy = (host - P.xf_trans.xy) / P.xf_scale.xy;
+    g.z = (d - P.xf_trans.z) / P.xf_scale.z;
+
+    vec2 mv = vec2(0.0);
+    float enc = d;
+    if (P.zconv.w > 0.5) {
+        const vec4 c = P.reproj * vec4(g, 1.0);
+        if (c.w > 1e-6) {
+            const vec2 prev = (c.xy / c.w) * P.xf_scale.xy + P.xf_trans_unj.xy;
+            const vec2 cur = g.xy * P.xf_scale.xy + P.xf_trans_unj.xy;
+            mv = (prev - cur) * 0.5;
+        }
+        const float den = g.z * P.zconv.z - P.zconv.x;
+        const float vz = abs(den) > 1e-12 ? abs(P.zconv.y / den) : P.enc.y;
+        const float n = P.enc.x, f = P.enc.y;
+        enc = clamp(f * (vz - n) / (vz * (f - n)), 0.0, 1.0);
+    }
+    imageStore(o_mv, p, vec4(mv, 0.0, 0.0));
+    imageStore(o_depth, p, vec4(enc));
+}

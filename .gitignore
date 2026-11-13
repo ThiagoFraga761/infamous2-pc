@@ -56,6 +56,7 @@
 !/work/port/coop_ally.h
 !/work/port/join/
 !/work/port/liftless/
+!/work/port/mods/
 !/work/port/ppu_native.cpp
 !/work/port/ppu_native.h
 !/work/port/job2025_kernels_native.c

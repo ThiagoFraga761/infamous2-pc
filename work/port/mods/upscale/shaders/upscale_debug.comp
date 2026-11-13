@@ -1,0 +1,75 @@
+#version 450
+// The motion-vector debug view (PS3RECOMP_VK_MV_DEBUG), at the window rect's
+// size, nearest from the render-size images.
+//   1  the vectors: hue the direction, brightness the length (full at 16 px),
+//      over a dim grey copy of the frame
+//   2  the reprojection error: |now - previous frame fetched through the
+//      vector|, red where it is large; the totals (with and without the
+//      vector) go to the stats buffer, which the log turns into a number
+//   3  the depth handed to the upscaler, near white
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform texture2D u_color;
+layout(set = 0, binding = 1) uniform texture2D u_prev;
+layout(set = 0, binding = 2) uniform texture2D u_mv;
+layout(set = 0, binding = 3) uniform texture2D u_depth;
+layout(set = 0, binding = 4, rgba8) writeonly uniform image2D o_out;
+// Totals in 1/255ths of luma and 1/16ths of a pixel (vector length capped at 31 px).
+layout(set = 0, binding = 5, std430) buffer Stats { uint err_mv, err_still, n, mv_px, moving; } S;
+layout(push_constant) uniform Push { ivec4 rsize; ivec4 osize; } C;   // rsize.z = mode, rsize.w = stats on
+
+shared uint g_mv, g_still, g_n, g_len, g_moving;
+
+float luma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
+vec3 hsv(float h, float s, float v)
+{
+    const vec3 k = clamp(abs(fract(h + vec3(0.0, 2.0 / 3.0, 1.0 / 3.0)) * 6.0 - 3.0) - 1.0, 0.0, 1.0);
+    return v * mix(vec3(1.0), k, s);
+}
+
+void main()
+{
+    const uint li = gl_LocalInvocationIndex;
+    if (li == 0u) { g_mv = 0u; g_still = 0u; g_n = 0u; g_len = 0u; g_moving = 0u; }
+    barrier();
+    const ivec2 o = ivec2(gl_GlobalInvocationID.xy);
+    const bool inside = o.x < C.osize.x && o.y < C.osize.y;
+    const ivec2 r = clamp(ivec2((vec2(o) + 0.5) * vec2(C.rsize.xy) / vec2(C.osize.xy)), ivec2(0), C.rsize.xy - 1);
+    const vec3 col = texelFetch(u_color, r, 0).rgb;
+    const vec2 mv = texelFetch(u_mv, r, 0).xy;
+    vec3 outc = col;
+    if (C.rsize.z == 1) {
+        const vec2 px = mv * vec2(C.rsize.xy);
+        const float len = length(px);
+        const float ang = atan(px.y, px.x) / 6.2831853 + 0.5;
+        outc = mix(vec3(luma(col) * 0.35), hsv(ang, 1.0, 1.0), clamp(len / 16.0, 0.0, 1.0));
+    } else if (C.rsize.z == 2) {
+        const ivec2 q = clamp(ivec2((vec2(r) + 0.5) + mv * vec2(C.rsize.xy)), ivec2(0), C.rsize.xy - 1);
+        const float e_mv = abs(luma(col) - luma(texelFetch(u_prev, q, 0).rgb));
+        const float e_still = abs(luma(col) - luma(texelFetch(u_prev, r, 0).rgb));
+        outc = mix(vec3(luma(col) * 0.5), vec3(1.0, 0.1, 0.0), clamp(e_mv * 4.0, 0.0, 1.0));
+        /* Every other pixel each way, in 1/255ths: no 32-bit total
+         * overflows below 8K. */
+        if (inside && C.rsize.w != 0 && ((o.x | o.y) & 1) == 0) {
+            atomicAdd(g_mv, uint(e_mv * 255.0 + 0.5));
+            atomicAdd(g_still, uint(e_still * 255.0 + 0.5));
+            atomicAdd(g_n, 1u);
+            const float len = length(mv * vec2(C.rsize.xy));
+            atomicAdd(g_len, uint(min(len, 31.0) * 16.0));
+            if (len > 0.25) atomicAdd(g_moving, 1u);
+        }
+    } else if (C.rsize.z == 3) {
+        const float d = texelFetch(u_depth, r, 0).r;
+        outc = vec3(pow(1.0 - d, 0.25));
+    }
+    if (inside) imageStore(o_out, o, vec4(outc, 1.0));
+    barrier();
+    if (li == 0u && C.rsize.w != 0 && g_n != 0u) {
+        atomicAdd(S.err_mv, g_mv);
+        atomicAdd(S.err_still, g_still);
+        atomicAdd(S.n, g_n);
+        atomicAdd(S.mv_px, g_len);
+        atomicAdd(S.moving, g_moving);
+    }
+}

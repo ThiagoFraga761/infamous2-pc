@@ -44,6 +44,17 @@ The **Mods** tab also holds the options that change the picture beyond what the
 PS3 drew: full-resolution particles and the anisotropic filter. They are stored
 in the `[mods]` section of `user/settings.ini`, next to the list of enabled mods.
 
+## Temporal upscaler (built-in mod)
+
+Motion vectors, projection jitter and a temporal upscaler (AMD FSR 2.2; NVIDIA
+DLSS and Intel XeSS with the player's own SDKs) in the present chain:
+docs/UPSCALERS.md. CMake `INFAMOUS_MOD_UPSCALE` (off), switch `[mods] upscale`
+(0 when absent), options under `[mod.upscale]` (`method`, `quality`,
+`sharpness`, `mv_debug`, `jitter`). Off, no hook is installed: no jitter, and
+the present chain is the base port's (FSR 1, SMAA...). The renderer's hook
+points are in the toolkit (`libs/video/rsx_upscale_hooks.h`); the mod's sources
+are `work/port/mods/upscale/`.
+
 ## Not yet
 
 - Texture replacement without rebuilding archives (needs texture dumping and

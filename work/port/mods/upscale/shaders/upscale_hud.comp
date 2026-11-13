@@ -1,0 +1,37 @@
+#version 450
+// The HUD back over the upscaled picture (upscale_vk.c). The upscaler got
+// the display buffer as it stood before the game's first HUD draw ("pre");
+// what the game presented ("post") differs from it exactly where the HUD
+// went. Per window pixel: the four render pixels around it, a HUD pixel
+// where any of them changed, and there the presented frame bilinear (the
+// base chain's own scaling); elsewhere the upscaler's result.
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform texture2D u_pre;
+layout(set = 0, binding = 1) uniform texture2D u_post;
+layout(set = 0, binding = 2) uniform texture2D u_up;
+layout(set = 0, binding = 3, rgba8) writeonly uniform image2D o_out;
+layout(push_constant) uniform Push { ivec4 rsize; ivec4 osize; } C;   // rsize.z: 1 shows the mask
+
+void main()
+{
+    const ivec2 o = ivec2(gl_GlobalInvocationID.xy);
+    if (o.x >= C.osize.x || o.y >= C.osize.y) return;
+    const vec2 p = (vec2(o) + 0.5) * vec2(C.rsize.xy) / vec2(C.osize.xy) - 0.5;
+    const ivec2 b = ivec2(floor(p));
+    const vec2 f = p - vec2(b);
+    vec4 post[4];
+    float m = 0.0;
+    for (int i = 0; i < 4; i++) {
+        const ivec2 q = clamp(b + ivec2(i & 1, i >> 1), ivec2(0), C.rsize.xy - 1);
+        post[i] = texelFetch(u_post, q, 0);
+        const vec3 d = abs(post[i].rgb - texelFetch(u_pre, q, 0).rgb);
+        m = max(m, step(2.5 / 255.0, max(d.r, max(d.g, d.b))));
+    }
+    const vec3 bil = mix(mix(post[0].rgb, post[1].rgb, f.x), mix(post[2].rgb, post[3].rgb, f.x), f.y);
+    const vec3 up = texelFetch(u_up, o, 0).rgb;
+    vec3 c = mix(up, bil, m);
+    if (C.rsize.z == 1) c = mix(up * 0.6, vec3(1.0, 0.2, 0.8), m);
+    imageStore(o_out, o, vec4(c, 1.0));
+}

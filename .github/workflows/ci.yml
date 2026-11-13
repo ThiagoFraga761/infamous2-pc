@@ -109,7 +109,7 @@ jobs:
         run: |
           for m in OFF ON; do
             cmake -S work/port/liftless -B "liftless-$m" -G Ninja -DCMAKE_BUILD_TYPE=Release \
-              -DPS3RECOMP_DIR="$GITHUB_WORKSPACE/ps3recomp" -DPS3RECOMP_RSX_VULKAN=ON -DINFAMOUS_COOP=$m
+              -DPS3RECOMP_DIR="$GITHUB_WORKSPACE/ps3recomp" -DPS3RECOMP_RSX_VULKAN=ON -DINFAMOUS_COOP=$m -DINFAMOUS_MOD_UPSCALE=$m
             cmake --build "liftless-$m"
             ctest --test-dir "liftless-$m" --output-on-failure
           done
@@ -184,7 +184,7 @@ jobs:
           ws=$(cygpath -m "$GITHUB_WORKSPACE")   # D:/a/...: a path CMake (a native program) reads
           for m in OFF ON; do
             cmake -S work/port/liftless -B "liftless-$m" -G Ninja -DCMAKE_BUILD_TYPE=Release \
-              -DPS3RECOMP_DIR="$ws/ps3recomp" -DPS3RECOMP_RSX_VULKAN=ON -DINFAMOUS_COOP=$m
+              -DPS3RECOMP_DIR="$ws/ps3recomp" -DPS3RECOMP_RSX_VULKAN=ON -DINFAMOUS_COOP=$m -DINFAMOUS_MOD_UPSCALE=$m
             cmake --build "liftless-$m"
             ctest --test-dir "liftless-$m" --output-on-failure
           done

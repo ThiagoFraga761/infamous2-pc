@@ -1,0 +1,437 @@
+/* The temporal upscaler mod's core: the camera of each frame, the projection
+ * jitter, and the per-frame record the Vulkan side (upscale_vk.c) turns into
+ * motion vectors and hands to FSR 2 / DLSS / XeSS. docs/UPSCALERS.md.
+ *
+ * Camera. inFAMOUS 2 produces no motion vectors, so they are reprojected
+ * from the depth buffer and two cameras. The camera is the default view's
+ * CView ([0xA32EB8], vtable 0x8F0FD0; docs/coop/SPLIT_SCREEN.md): rows at
+ * +0x70/+0x80/+0x90 are its axes in the world and +0xA0 the eye (the frame
+ * func_004415E0 projects through), +0xF0 the 4x4 projection SetFov builds
+ * from the tangents at +0x2A8/+0x2AC. It is read on the guest thread when
+ * the game asks for the flip, and the snapshot's slot rides with that flip
+ * through the FIFO (cellGcmSys.c, marker bits 3/6/7), so the drain pairs
+ * each frame with the camera it was drawn with whatever the backlog.
+ *
+ * Jitter. Draws into the scene's depth buffer at the scene's size get a
+ * sub-pixel offset in the NDC translation every translated vertex program
+ * ends with (rsx_draw_engine.c, xf[4..5]): exactly a projection jitter. A
+ * Halton(2,3) sequence, FSR 2's phase count for the ratio. Flat draws (the
+ * HUD, the post passes, the composite) never touch that depth buffer at that
+ * size, so they are left alone.
+ */
+#include "upscale_mod.h"
+#include "upscale_internal.h"
+#include "rsx_upscale_hooks.h"
+#include "upscale_math.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+extern uint8_t* vm_base;
+extern int cellGcm_flip_split_view(void);
+
+ups_config g_ups_cfg;
+
+/* ---- guest memory -------------------------------------------------------- */
+static int g_ok(uint32_t ea, uint32_t n) { return vm_base && ea >= 0x10000u && ea + n > ea && ea + n <= 0xC0000000u; }
+static uint32_t g_rd32(uint32_t ea) { uint32_t v; memcpy(&v, vm_base + ea, 4); return __builtin_bswap32(v); }
+static float g_rdf(uint32_t ea) { uint32_t u = g_rd32(ea); float f; memcpy(&f, &u, 4); return f; }
+
+#define UPS_DEF_VIEW 0xA32EB8u    /* [render manager + 0xC238]: the default view */
+#define UPS_VT_CVIEW 0x8F0FD0u
+
+/* ---- the camera, per guest flip (guest thread) ----------------------------- */
+typedef struct {
+    uint32_t seq;         /* guest flips asked for when this was taken */
+    int      ok;
+    m4       world_to_clip;
+    double   z_a, z_b, z_s;   /* clip z = z_a * depth + z_b, w = z_s * depth (column form) */
+    float    tan_y;
+    double   eye[3];
+    float    axis2[3];    /* the third axis row (+0x90): where the view looks, for the log */
+    uint32_t view;
+} ups_cam;
+
+static ups_cam s_cam[8];
+static uint32_t s_cam_seq;              /* guest thread only */
+static volatile uint32_t s_cam_pub;     /* last seq published (release) */
+static volatile uint32_t s_drain_tag = 0xFFFFFFFFu;
+static volatile int s_said_layout;
+
+static uint32_t ups_guest_flip(void)
+{
+    const uint32_t seq = ++s_cam_seq;
+    ups_cam* c = &s_cam[seq & 7u];
+    c->ok = 0;
+    c->seq = seq;
+    const uint32_t v = g_ok(UPS_DEF_VIEW, 4) ? g_rd32(UPS_DEF_VIEW) : 0;
+    if (v && g_ok(v, 0x300) && g_rd32(v) == UPS_VT_CVIEW) {
+        float rows[16], pm[16];
+        for (int i = 0; i < 16; i++) { rows[i] = g_rdf(v + 0x70 + 4u * i); pm[i] = g_rdf(v + 0xF0 + 4u * i); }
+        double z[3];
+        int k = -1;
+        if (ups_camera_from_cview(rows, pm, &c->world_to_clip, z, &k)) {
+            c->z_a = z[0]; c->z_b = z[1]; c->z_s = z[2];
+            c->tan_y = g_rdf(v + 0x2AC);
+            for (int i = 0; i < 3; i++) { c->eye[i] = rows[12 + i]; c->axis2[i] = rows[8 + i]; }
+            c->view = v;
+            c->ok = 1;
+            if (!s_said_layout) {
+                s_said_layout = 1;
+                fprintf(stderr, "[upscale] camera: CView 0x%08X, projection %s-vector, depth is view axis %d; "
+                        "P x %.4f (1/tan_x %.4f) y %.4f (1/tan_y %.4f), z %.5f %.5f, w %.1f | eye (%.1f, %.1f, %.1f)\n",
+                        v, (k >> 4) ? "column" : "row", k & 15,
+                        pm[0], 1.0 / g_rdf(v + 0x2A8), pm[5], 1.0 / g_rdf(v + 0x2AC),
+                        z[0], z[1], z[2], rows[12], rows[13], rows[14]);
+            }
+        } else if (!s_said_layout) {
+            s_said_layout = 1;
+            fprintf(stderr, "[upscale] camera: the projection at CView+0xF0 does not look like a perspective "
+                    "(%.4f %.4f %.4f %.4f / %.4f %.4f %.4f %.4f / %.4f %.4f %.4f %.4f / %.4f %.4f %.4f %.4f): no camera motion\n",
+                    pm[0], pm[1], pm[2], pm[3], pm[4], pm[5], pm[6], pm[7], pm[8], pm[9], pm[10], pm[11],
+                    pm[12], pm[13], pm[14], pm[15]);
+        }
+    }
+    __atomic_store_n(&s_cam_pub, seq, __ATOMIC_RELEASE);
+    return seq & 7u;
+}
+
+static void ups_drain_flip(uint32_t tag)
+{
+    __atomic_store_n(&s_drain_tag, tag & 7u, __ATOMIC_RELEASE);
+}
+
+/* The snapshot for the frame the drain just finished: by its flip's tag (and
+ * the configured lag), else the newest. 0 when there is none. */
+static int ups_cam_for_frame(ups_cam* out)
+{
+    const uint32_t pub = __atomic_load_n(&s_cam_pub, __ATOMIC_ACQUIRE);
+    if (!pub) return 0;
+    const uint32_t tag = __atomic_load_n(&s_drain_tag, __ATOMIC_ACQUIRE);
+    uint32_t seq = pub;
+    if (tag != 0xFFFFFFFFu) {
+        /* The newest published seq with that tag: the flip in flight is at
+         * most a few behind the guest, well under 8. */
+        seq = pub - ((pub - tag) & 7u);
+    }
+    seq -= (uint32_t)g_ups_cfg.cam_lag;
+    const ups_cam* c = &s_cam[seq & 7u];
+    ups_cam tmp;
+    memcpy(&tmp, c, sizeof tmp);
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (tmp.seq != seq || !tmp.ok) return 0;
+    *out = tmp;
+    return 1;
+}
+
+/* ---- the frame record ring (drain -> Vulkan) ------------------------------ */
+#define UPS_RING 8u
+static ups_frame s_ring[UPS_RING];
+static volatile uint32_t s_ring_w, s_ring_r;
+
+void ups_frame_push(const ups_frame* f)
+{
+    const uint32_t w = __atomic_load_n(&s_ring_w, __ATOMIC_RELAXED);
+    const uint32_t r = __atomic_load_n(&s_ring_r, __ATOMIC_ACQUIRE);
+    if (w - r >= UPS_RING) __atomic_store_n(&s_ring_r, r + 1u, __ATOMIC_RELEASE);  /* drop the oldest */
+    s_ring[w % UPS_RING] = *f;
+    __atomic_store_n(&s_ring_w, w + 1u, __ATOMIC_RELEASE);
+}
+
+int ups_frame_pop(ups_frame* f)
+{
+    const uint32_t r = __atomic_load_n(&s_ring_r, __ATOMIC_RELAXED);
+    const uint32_t w = __atomic_load_n(&s_ring_w, __ATOMIC_ACQUIRE);
+    if (r == w) return 0;
+    *f = s_ring[r % UPS_RING];
+    __atomic_store_n(&s_ring_r, r + 1u, __ATOMIC_RELEASE);
+    return 1;
+}
+
+static volatile uint32_t s_render_w, s_render_h;
+void ups_set_render_size(uint32_t w, uint32_t h)
+{
+    __atomic_store_n(&s_render_w, w, __ATOMIC_RELAXED);
+    __atomic_store_n(&s_render_h, h, __ATOMIC_RELAXED);
+}
+
+/* ---- the drain side: jitter and the scene of each frame -------------------- */
+#define UPS_CAND 8
+static struct {
+    uint32_t frame;
+    /* This frame's jitter: render pixels, and as NDC for the draws. */
+    float jx, jy, jndc_x, jndc_y;
+    uint32_t jit_zeta;             /* the depth buffer the jitter goes to: last frame's scene */
+    uint32_t scene_w, scene_h;     /* the display buffer's guest size */
+    /* Candidates for this frame's scene depth: draws that test or write it at the scene's size. */
+    uint32_t cand[UPS_CAND], cand_n[UPS_CAND];
+    float    cand_xf[UPS_CAND][8];
+    uint32_t jittered;             /* draws given the jitter this frame */
+    uint32_t draws;                /* every draw this frame */
+    uint32_t scene_draws;          /* draws that went to a candidate scene depth */
+    int      snap_asked;           /* the HUD's snapshot was asked for this frame */
+    uint32_t snap_surface, snap_tex;
+    int      have_prev;
+    m4       prev_world_to_clip;
+    double   prev_eye[3];
+    uint32_t prev_zeta;
+    uint32_t log_frames;
+    uint64_t log_jit;
+} D;
+
+static void ups_next_jitter(void)
+{
+    const uint32_t rw = __atomic_load_n(&s_render_w, __ATOMIC_RELAXED);
+    const uint32_t rh = __atomic_load_n(&s_render_h, __ATOMIC_RELAXED);
+    D.jx = D.jy = D.jndc_x = D.jndc_y = 0.0f;
+    if (!g_ups_cfg.jitter || !rw || !rh) return;
+    const uint32_t phases = ups_jitter_phases(g_ups_cfg.ratio > 1.0f ? g_ups_cfg.ratio : 1.0f);
+    const uint32_t i = D.frame % phases + 1u;
+    D.jx = ups_halton(i, 2u) - 0.5f;
+    D.jy = ups_halton(i, 3u) - 0.5f;
+    /* Host NDC runs down with the image rows (Vulkan), so a +y pixel is +y NDC. */
+    D.jndc_x = 2.0f * D.jx / (float)rw;
+    D.jndc_y = 2.0f * D.jy / (float)rh;
+}
+
+/* The HUD: the first flat draw into the display buffer, after the scene,
+ * that reads no render target (the composite and the post passes do). The
+ * buffer as it stands then is the picture without the HUD; the Vulkan side
+ * upscales that and lays the HUD back over it (upscale_hud.comp), so the
+ * upscaler's history never holds the HUD. */
+static uint32_t ups_hud_start(const rsx_ups_draw* d)
+{
+    /* PS3RECOMP_TU_LOG: the display buffer's draws of one 3D frame, to see
+     * what the HUD's first draw looks like. */
+    static int said_frames;
+    if (g_ups_cfg.log && d->display_target && D.scene_draws >= 16u && said_frames < 2 && D.frame > 2000u) {
+        static uint32_t last_frame, n;
+        if (last_frame != D.frame) { if (n) said_frames++; last_frame = D.frame; n = 0; }
+        if (said_frames < 2 && n++ < 24)
+            fprintf(stderr, "[upscale] frame %u display draw %u: targets %u zeta %u test %u write %u samples-target %u verts %u\n",
+                    D.frame, n, d->n_targets, d->zeta, d->depth_test, d->depth_write, d->samples_target, d->n_draw);
+    }
+    if (D.snap_asked || D.scene_draws < 16u || !d->display_target || d->n_targets != 1) return 0;
+    if (d->depth_test || d->depth_write || d->samples_target) return 0;
+    D.snap_asked = 1;
+    D.snap_surface = d->color;
+    return RSX_UPS_SNAPSHOT;
+}
+
+static void ups_snapshot(uint32_t tex)
+{
+    D.snap_tex = tex;
+}
+
+static uint32_t ups_draw(const rsx_ups_draw* d, float xf[8])
+{
+    D.draws++;
+    const uint32_t hud = ups_hud_start(d);
+    if (hud) return hud;
+    if (!D.scene_w || !d->zeta || d->clip_w != D.scene_w || d->clip_h != D.scene_h) return 0;
+    if (!d->depth_test && !d->depth_write) return 0;
+    /* Candidates: the first transform seen with each depth buffer. */
+    uint32_t i = 0;
+    while (i < UPS_CAND && D.cand_n[i] && D.cand[i] != d->zeta) i++;
+    if (i < UPS_CAND) {
+        if (!D.cand_n[i]) { D.cand[i] = d->zeta; memcpy(D.cand_xf[i], xf, sizeof D.cand_xf[i]); }
+        D.cand_n[i]++;
+    }
+    D.scene_draws++;
+    if (d->zeta == D.jit_zeta && (D.jndc_x != 0.0f || D.jndc_y != 0.0f)) {
+        xf[4] += D.jndc_x;
+        xf[5] += D.jndc_y;
+        D.jittered++;
+    }
+    return 0;
+}
+
+static void ups_present(uint32_t surface, uint32_t w, uint32_t h)
+{
+    ups_frame f;
+    memset(&f, 0, sizeof f);
+    /* A present with nothing drawn since the last shows the same image: the
+     * Vulkan side shows its last result again, and nothing moves on. */
+    if (!D.draws && D.frame) {
+        f.repeat = 1;
+        ups_frame_push(&f);
+        return;
+    }
+    f.seq = D.frame;
+    f.jx = D.jx; f.jy = D.jy;
+    f.split = cellGcm_flip_split_view() >= 0;
+    /* The scene: the depth buffer most of this frame's 3D draws went to. */
+    uint32_t best = UPS_CAND;
+    for (uint32_t i = 0; i < UPS_CAND; i++)
+        if (D.cand_n[i] && (best == UPS_CAND || D.cand_n[i] > D.cand_n[best])) best = i;
+    if (best < UPS_CAND && D.cand_n[best] >= 16u) {
+        f.scene = 1;
+        f.zeta = D.cand[best];
+        f.zgw = D.scene_w; f.zgh = D.scene_h;
+        memcpy(f.xf, D.cand_xf[best], sizeof f.xf);
+        /* The jitter only went to it if it was last frame's scene too. */
+        if (D.cand[best] != D.jit_zeta) f.jx = f.jy = 0.0f;
+        if (D.snap_asked && D.snap_tex && D.snap_surface == surface) f.hud_snap = D.snap_tex;
+    }
+    ups_cam cam;
+    if (f.scene && ups_cam_for_frame(&cam)) {
+        const m4 prev = D.have_prev ? D.prev_world_to_clip : cam.world_to_clip;
+        if (ups_reproj(&cam.world_to_clip, &prev, f.reproj)) {
+            f.z_a = (float)cam.z_a; f.z_b = (float)cam.z_b; f.z_s = (float)cam.z_s;
+            /* Near and far as the depth buffer's 0 and 1 map them. */
+            const double z[3] = { cam.z_a, cam.z_b, cam.z_s };
+            f.near_z = (float)ups_view_depth(z, 0.0, f.xf[2], f.xf[6]);
+            f.far_z = (float)ups_view_depth(z, 1.0, f.xf[2], f.xf[6]);
+            f.fov_y = (float)(2.0 * atan(cam.tan_y > 0.0f ? cam.tan_y : 0.7));
+            f.has_cam = isfinite(f.near_z) && isfinite(f.far_z) && f.near_z != f.far_z;
+            /* A cut: the eye jumped (more than 8 m in a frame is no run, no
+             * glide) -- the history would only ghost. */
+            if (D.have_prev) {
+                const double dx = cam.eye[0] - D.prev_eye[0], dy = cam.eye[1] - D.prev_eye[1], dz = cam.eye[2] - D.prev_eye[2];
+                if (dx * dx + dy * dy + dz * dz > 64.0) f.reset = 1;
+            }
+            D.prev_world_to_clip = cam.world_to_clip;
+            for (int i = 0; i < 3; i++) D.prev_eye[i] = cam.eye[i];
+            if (!D.have_prev) f.reset = 1;
+            D.have_prev = 1;
+        }
+    } else {
+        D.have_prev = 0;
+    }
+    if (f.scene && f.zeta != D.prev_zeta) f.reset = 1;
+    D.prev_zeta = f.scene ? f.zeta : 0u;
+    ups_frame_push(&f);
+
+    if (g_ups_cfg.log && f.scene && (D.frame % 120u) == 0u) {
+        ups_cam c2;
+        if (ups_cam_for_frame(&c2))
+            fprintf(stderr, "[upscale] camera at frame %u: view 0x%08X eye (%.2f, %.2f, %.2f) axis2 (%.3f, %.3f, %.3f), "
+                    "reproj t (%.4f, %.4f, %.4f)\n", D.frame, c2.view, c2.eye[0], c2.eye[1], c2.eye[2],
+                    c2.axis2[0], c2.axis2[1], c2.axis2[2], f.reproj[12], f.reproj[13], f.reproj[14]);
+        else
+            fprintf(stderr, "[upscale] camera at frame %u: no snapshot\n", D.frame);
+    }
+    if (g_ups_cfg.log) {
+        D.log_jit += D.jittered;
+        if (++D.log_frames == 600u) {
+            fprintf(stderr, "[upscale] 600 frames: scene depth %u (%u draws at %ux%u), %.0f jittered draws a frame, "
+                    "camera %s, jitter (%.3f, %.3f), near %.3f far %.1f\n",
+                    f.zeta, best < UPS_CAND ? D.cand_n[best] : 0u, D.scene_w, D.scene_h,
+                    (double)D.log_jit / 600.0, f.has_cam ? "yes" : "no", f.jx, f.jy, f.near_z, f.far_z);
+            D.log_frames = 0; D.log_jit = 0;
+        }
+    }
+
+    /* The next frame. */
+    D.scene_w = w; D.scene_h = h;
+    D.jit_zeta = f.scene ? f.zeta : 0u;
+    memset(D.cand_n, 0, sizeof D.cand_n);
+    D.jittered = 0;
+    D.draws = 0;
+    D.scene_draws = 0;
+    D.snap_asked = 0;
+    D.snap_tex = 0;
+    D.frame++;
+    ups_next_jitter();
+    if (f.split) D.jndc_x = D.jndc_y = 0.0f;
+}
+
+/* ---- the table and the switch ------------------------------------------------ */
+static const rsx_upscale_hooks k_hooks = {
+    .guest_flip = ups_guest_flip,
+    .drain_flip = ups_drain_flip,
+    .draw = ups_draw,
+    .snapshot = ups_snapshot,
+    .present = ups_present,
+    .vk_instance_setup = ups_vk_instance_setup,
+    .vk_device_setup = ups_vk_device_setup,
+    .vk_frame = ups_vk_frame,
+    .vk_scale = ups_vk_scale,
+    .vk_shutdown = ups_vk_shutdown,
+};
+
+static const char* const k_method_names[UPS_N_METHODS] = { "none", "fsr2", "dlss", "xess" };
+static const struct { const char* name; float ratio; } k_quality[] = {
+    { "native", 1.0f }, { "quality", 1.5f }, { "balanced", 1.7f },
+    { "performance", 2.0f }, { "ultra_performance", 3.0f },
+};
+
+static float env_float(const char* name, float def, float lo, float hi)
+{
+    const char* e = getenv(name);
+    if (!e || !*e) return def;
+    char* end;
+    const double v = strtod(e, &end);
+    if (end == e || !isfinite(v)) return def;
+    return v < lo ? lo : v > hi ? hi : (float)v;
+}
+
+/* The render size for the quality preset: the screen-family targets'
+ * per-axis scale (rsx_res_axis.h), unless the environment already says. The
+ * window rect is the monitor's height in full screen, else the scale's. */
+static void ups_apply_quality(const char* q)
+{
+    if (!q || !*q || !strcmp(q, "custom")) return;
+    if (getenv("PS3RECOMP_RES_SCALE_Y") || getenv("PS3RECOMP_RES_SCALE_X")) {
+        fprintf(stderr, "[upscale] quality %s: PS3RECOMP_RES_SCALE_X/_Y already set, left as they are\n", q);
+        return;
+    }
+    const char* oh = getenv("PS3RECOMP_TU_OUTPUT_H");   /* set by the export: the window's height */
+    const long out_h = oh ? strtol(oh, NULL, 10) : 0;
+    if (out_h < 360 || out_h > 8640) return;
+    const double y = (double)out_h / (double)g_ups_cfg.ratio / 720.0;
+    char b[32];
+    /* A multiple of 1/1280 is what rsx_res_axis keeps exactly. */
+    snprintf(b, sizeof b, "%.6f", floor(y * 1280.0 + 0.5) / 1280.0);
+#ifdef _WIN32
+    if (!getenv("PS3RECOMP_RES_SCALE_Y")) _putenv_s("PS3RECOMP_RES_SCALE_Y", b);
+#else
+    setenv("PS3RECOMP_RES_SCALE_Y", b, 0);
+#endif
+    fprintf(stderr, "[upscale] quality %s (%.2fx): picture drawn at %.0f rows for a %ld-row window (RES_SCALE_Y %s)\n",
+            q, g_ups_cfg.ratio, y * 720.0, out_h, b);
+}
+
+void upscale_mod_init(void)
+{
+    const char* on = getenv("PS3RECOMP_MOD_UPSCALE");
+    if (!on || on[0] != '1') return;
+    ups_config* c = &g_ups_cfg;
+    memset(c, 0, sizeof *c);
+    c->method = UPS_FSR2;
+    const char* m = getenv("PS3RECOMP_TU");
+    if (m && *m) {
+        c->method = -1;
+        for (int i = 0; i < UPS_N_METHODS; i++) if (!strcmp(m, k_method_names[i])) c->method = i;
+        if (c->method < 0) { fprintf(stderr, "[upscale] PS3RECOMP_TU=%s unknown: fsr2\n", m); c->method = UPS_FSR2; }
+    }
+    const char* e = getenv("PS3RECOMP_VK_MV_DEBUG");
+    c->debug = e ? atoi(e) : 0;
+    if (c->debug < 0 || c->debug >= UPS_DBG_N) c->debug = 0;
+    e = getenv("PS3RECOMP_TU_JITTER");
+    c->jitter = !(e && e[0] == '0');
+    c->jitter_sign = env_float("PS3RECOMP_TU_JITTER_SIGN", 1.0f, -1.0f, 1.0f) < 0.0f ? -1.0f : 1.0f;
+    e = getenv("PS3RECOMP_TU_CAM_LAG");
+    c->cam_lag = e ? atoi(e) : 0;
+    if (c->cam_lag < 0 || c->cam_lag > 2) c->cam_lag = 0;
+    c->sharpness = env_float("PS3RECOMP_TU_SHARPNESS", 0.5f, 0.0f, 1.0f);
+    e = getenv("PS3RECOMP_TU_LOG");
+    c->log = e && e[0] && e[0] != '0';
+    const char* q = getenv("PS3RECOMP_TU_QUALITY");
+    c->ratio = 1.5f;
+    if (q && *q) {
+        int found = 0;
+        for (size_t i = 0; i < sizeof k_quality / sizeof k_quality[0]; i++)
+            if (!strcmp(q, k_quality[i].name)) { c->ratio = k_quality[i].ratio; found = 1; }
+        if (!found && strcmp(q, "custom")) {
+            const float r = env_float("PS3RECOMP_TU_QUALITY", 0.0f, 1.0f, 4.0f);
+            if (r >= 1.0f) c->ratio = r; else fprintf(stderr, "[upscale] PS3RECOMP_TU_QUALITY=%s unknown: quality\n", q);
+        }
+    }
+    ups_apply_quality(q ? q : "quality");
+    rsx_upscale_install(&k_hooks);
+    fprintf(stderr, "[upscale] mod on: %s, jitter %s, sharpness %.2f, debug view %d, camera lag %d\n",
+            k_method_names[c->method], c->jitter ? "on" : "off", c->sharpness, c->debug, c->cam_lag);
+}
