@@ -462,3 +462,76 @@ Regressão (`runs/coopui_pause_*`, `runs/coopui_map_*` de 08:2x) **[log]**:
 - os dois pausam → mundo para e volta;
 - mapa do P1 e do P2 por jogador;
 - P1 abre o mapa com o P2 segurando QUADRADO → mapa do P1.
+
+---
+
+## 15. Brilho do pulso por view e teste do put-back (13/11, tarde)
+
+### 15.1 Brilho das fontes de eletricidade só na view de quem pulsou
+
+**[code]** O update do ping (`0x28AAA4`) acende um alvo chamando o `vf2` dele em `lr 0x28AD3C`. Numa fonte
+de eletricidade (vt `0x8DBEB8`, `vf2` = `0xF1C14`) isso cai em `func_000F1934(fonte, alvo, f1, 0, 1)`, que
+pega o `CLightningEmitter` (classe 341) do particle system da fonte (`[fonte+0x1C]`, senão o compartilhado
+em `[0x9D6470]`) e põe raios nele (`func_000F1658`). Os raios são o brilho. Eles desenham por view:
+`CParticleSystem::vf43` (`0x2A5BBC`, r4 = view) chama o `vf13` de cada emissor filho (lista `+0x170`, elo
+`+0x58`; `CLightningEmitter::vf13` = `0x2B91F4`). A tentativa de 10.2 (esconder os slots do pulso durante o
+driver de render) não pegava isso: o raio já existe no emissor, o slot não importa mais no desenho.
+
+Correção (`coop.c`, 3 PROBEs novos em `ppu_native_entries.py`):
+- `0xF1934` (observador, só com `lr 0x28AD3C`): acha o nó do alvo na lista do ping (`[0xA111E0+0x1C]`, nó
+  `+0..+0xC` = hora de cada slot, `+0x10` alvo, próximo `+0x1C`) e marca o particle system com os jogadores
+  cujo slot vivo acendeu o alvo (P1, P2; os dois = nada a fazer);
+- `0x2A5BBC` (observador): lê os `CLightningEmitter` (vt `0x8E3270`) do particle system marcado;
+- `0x2B91F4`: na view do outro jogador, pula o `vf13` desses emissores por `PS3RECOMP_COOP_PING_GLOW_MS`
+  (3000; 0 desliga) a partir da última vez que o pulso acendeu algo. Linha `[coop] ping glow: window over:`
+  com os desenhos pulados/feitos por view.
+
+**[log]** Todas as fontes acesas no harness usam o particle system **compartilhado** (`(the shared one)`),
+com 2 emissores de raio. Então, por 3 s, qualquer raio desse emissor (não só o do pulso) some da outra view.
+
+**[measured]** `CASES=ping`, mesmo save e mesmos passos, A/B:
+- sem a correção (`PS3RECOMP_COOP_PING_GLOW_MS=0`, `runs/coopui_ping_124735_202255`): pulso do P1 → raios
+  grandes na parede e no poste **na view do P2**; pulso do P2 → raios na placa da farmácia e na parede do beco
+  **na view do P1**;
+- com a correção (`runs/coopui_ping_124855_212891`): pulso do P1 → `draws kept out of P1's view 0 (drawn there
+  56), out of P2's view 58 (drawn there 0)`; pulso do P2 → `kept out of P1's view 48 (drawn there 0), out of
+  P2's view 0 (drawn there 46)`. Nos prints, nenhum raio na view do outro; o brilho continua na do dono.
+- Comparação lado a lado (linha de cima sem, de baixo com): `ab_p1_pulse.png` (view do P2 depois do pulso do
+  P1) e `ab_p2_pulse.png` (view do P1 depois do pulso do P2, e a do P2 à direita), na pasta da execução com a
+  correção. Folhas completas: `ping_p1.png`, `ping_p2.png`; os quadros em `ping_p1/`, `ping_p2/`.
+
+O harness agora tira print a cada 3 quadros no caso `ping` (as views alternam), guarda os de 0,3 s a 3 s
+depois de cada pulso e apaga o resto durante a execução.
+
+**Ainda aberto:** a onda do pulso (o anel que cresce e o tom azul quando passa pela câmera) continua nas duas
+views: não é do emissor de raio. O ícone do pulso no minimapa também aparece nos dois.
+
+### 15.2 Teste do put-back com o P1 no ar (seção 14, achado 8)
+
+O replay do bot não reproduz (física diverge). Agora há um gancho de teste em `coop.c`:
+`PS3RECOMP_COOP_TEST_PUTBACK=1` pede o put-back do leash quando o P1 está há 100 ms sem chão (`+0x390`), duas
+vezes com 500 ms entre elas, pelas mesmas guardas do leash, e segue o z do P2 por 3 s. `=old` roda a regra de
+antes de ce9dea7 (ponto do P1 como está, sem intervalo de 2 s). Linha por episódio:
+`[coop] putback test: episode N ... -> ok | FAIL under the map | FAIL launched | FAIL target is P1's mid-air spot`
+(embaixo do mapa: 300 cm abaixo do z do último chão do P1 sem chão; lançado: subida de mais de 400 cm num tick
+ou 1500 cm acima desse z).
+
+Caso `CASES=putback` (`PUTBACK_RULE=old` para a regra velha): o P2 anda para longe, o P1 pula 6 vezes.
+
+**[log]**
+- regra atual (`runs/coopui_putback_125224_242679`): `6 episodes, 6 ok, 0 FAIL`. Em 2 episódios o 2º pedido
+  veio a 500 ms com o P1 ainda no ar e foi recusado (`2 s spacing`); o alvo foi sempre o último ponto com chão
+  (z 116-126 = chão do P1 + 50); P2 de z 16 a 22, subida máxima 0 cm, chão achado logo depois;
+- regra velha (`runs/coopui_putback_125328_252194`): `1 ok, 5 FAIL` — dois put-backs em 1 s aceitos e o alvo
+  no ponto do P1 no ar (z 188-206).
+
+Limite: no harness o P1 pula numa rua plana, então mesmo a regra velha não enterra nem lança o P2 (z 16..23):
+o caso prova que a regra atual nunca mira o ponto no ar e nunca põe dois put-backs em 1 s, que eram as duas
+condições do lançamento; não reproduz o lançamento físico (para isso o ponto no ar do P1 precisa cair dentro
+de geometria, como no telhado do achado 8).
+
+Regressão: `CASES=pause` (`runs/coopui_pause_125509_264734`) igual a 14 (pausa do P2 só na metade dele,
+os dois pausam → 0 ticks, volta a 88). O "P2 moved 0 cm" depois do primeiro passo é a mesma parede de 11.3
+(-50635,-16276), igual à execução de 08:20.
+
+As execuções desta seção rodaram com o trabalho dos aliados ainda não commitado no `coop.c`/`coop_ally.c`.

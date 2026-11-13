@@ -15,6 +15,10 @@ fs_guard || exit 2
 fs_new_run "coopui_${CASES:-pause}"
 fs_env
 OUT=$FS_OUT; LOG=$FS_LOG; P1=$FS_PAD1; P2=$FS_PAD2; STEPS=$OUT/steps.txt; : > "$STEPS"
+# putback: the leash put-back asked while P1 is in the air (coop.c, PS3RECOMP_COOP_TEST_PUTBACK); PUTBACK_RULE=old
+# runs the rule before ce9dea7 to see what the case catches. ping: shots every 3 frames (the halves alternate)
+[ "${CASES:-pause}" = putback ] && export PS3RECOMP_COOP_TEST_PUTBACK="${PUTBACK_RULE:-1}"
+[ "${CASES:-pause}" = ping ] && SHOT_EVERY=${SHOT_EVERY:-3}
 fs_launch PS3RECOMP_ENG_SHOT="$OUT/shots" PS3RECOMP_ENG_SHOT_EVERY="${SHOT_EVERY:-400}" \
           PS3RECOMP_COOP_MODE=stream PS3RECOMP_COOP_VIEW2=1 PS3RECOMP_COOP_SPLIT=1
 TPID=$FS_PID
@@ -53,16 +57,29 @@ step "P1 walks? (world runs)";           sleep 3
 step "P2 CIRCLE (close)";                press "$P2" CIRCLE 0.4; sleep 3
 step "P2 walks at the end";              walk "$P2" 5; sleep 1
 elif [ "${CASES:-pause}" = ping ]; then
-# P2's power menu (LEFT held) and walk; then a ping by each player with shots 1 s apart (SHOT_EVERY odd: the
-# shots alternate between the halves)
+# P2's power menu (LEFT held) and walk; then a ping by each player. Shots every 3 frames alternate between the
+# halves; the ones from 0.3 s to 3 s after each ping go to ping_pN/ (and a sheet ping_pN.png), the rest are
+# pruned as the run goes (a PPM is 5 MB)
+( while kill -0 "$TPID" 2>/dev/null; do touch -d '6 seconds ago' "$OUT/.prune"; find "$OUT/shots" -maxdepth 1 -name '*.ppm' ! -newer "$OUT/.prune" -delete 2>/dev/null; sleep 2; done ) &
+PRUNE=$!
+keep() { local d=$OUT/$1; mkdir -p "$d"; touch -d "@$2" "$OUT/.keep"; find "$OUT/shots" -maxdepth 1 -name '*.ppm' -newer "$OUT/.keep" -exec mv {} "$d/" \; ; }
 step "P2 holds LEFT 2 s";                echo "LEFT" > "$P2"; sleep 2; : > "$P2"; sleep 3
 step "P2 walks after own menu";          walk "$P2" 3; sleep 1
-step "P1 pings (L3)";                    press "$P1" L3 0.4; sleep 1
-for i in 1 2 3 4 5 6; do step "after P1 ping $i"; sleep 1; done
+step "P1 pings (L3)";                    T=$(date +%s.%N); press "$P1" L3 0.4; sleep 3; keep ping_p1 "$(echo "$T + 0.3" | bc)"
+for i in 1 2 3; do step "after P1 ping $i"; sleep 1; done
 sleep 6
-step "P2 pings (L3)";                    press "$P2" L3 0.4; sleep 1
-for i in 1 2 3 4 5 6; do step "after P2 ping $i"; sleep 1; done
+step "P2 pings (L3)";                    T=$(date +%s.%N); press "$P2" L3 0.4; sleep 3; keep ping_p2 "$(echo "$T + 0.3" | bc)"
+for i in 1 2 3; do step "after P2 ping $i"; sleep 1; done
+kill "$PRUNE" 2>/dev/null
 step "P1 holds LEFT 2 s";                echo "LEFT" > "$P1"; sleep 2; : > "$P1"; sleep 3
+step "P2 walks at the end";              walk "$P2" 3; sleep 1
+elif [ "${CASES:-pause}" = putback ]; then
+# P1 jumps; while P1 has no ground, coop.c asks the leash put-back twice 500 ms apart and follows P2's z for 3 s
+# ([coop] putback test: ... -> ok / FAIL under the map / FAIL launched). P2 first walks off a little.
+step "P2 walks away";                    walk "$P2" 3; sleep 1
+for i in 1 2 3 4 5 6; do
+    step "P1 jumps ($i)";                press "$P1" CROSS 0.25; sleep 0.25; press "$P1" CROSS 0.4; sleep 3.6
+done
 step "P2 walks at the end";              walk "$P2" 3; sleep 1
 elif [ "${CASES:-pause}" = power1 ]; then
 # P1's power menu for comparison, then the ping buttons on P1 (P2 stays free)
@@ -120,12 +137,23 @@ for i, (t, ln, name) in enumerate(steps):
     moved = max((((x - pos[0][0]) ** 2 + (y - pos[0][1]) ** 2) ** 0.5 for x, y in pos), default=0.0) if pos else -1
     print(f"== {name}: hero1 ticks/2s {ticks} | P2 moved {moved:.0f} cm | P2 reads pad {','.join(pad) or '?'}")
     for s in seg:
-        if re.search(r"menu2:|menu trace|hud2: P2|focus:|P2 stuck|ping:|rumble|relax|put back|P2 down|P2 respawn|P2 file pad|both players|left the menus", s): print("   ", s[:240])
+        if re.search(r"menu2:|menu trace|hud2: P2|focus:|P2 stuck|ping:|rumble|relax|put back|putback test|ping glow|P2 down|P2 respawn|P2 file pad|both players|left the menus", s): print("   ", s[:240])
     pick = [p for p in shots if t0 + 2 <= os.path.getmtime(p) <= t1]
     if pick:
         png = os.path.join(os.path.dirname(sys.argv[3]), f"step{i:02d}.png")
         subprocess.run(["magick", pick[-1], "-resize", "1720x", png], check=False)
         print(f"    shot {png}")
 for p in ([] if os.environ.get("KEEP_SHOTS") else shots): os.remove(p)
+# the ping windows: one sheet per pulse, frame numbers under each shot (the halves alternate: compare neighbours)
+for k in ("ping_p1", "ping_p2"):
+    d = os.path.join(os.path.dirname(sys.argv[3]), k)
+    ppm = sorted(glob.glob(os.path.join(d, "*.ppm")))
+    if not ppm: continue
+    sheet = os.path.join(os.path.dirname(sys.argv[3]), k + ".png")
+    subprocess.run(["magick", "montage", *ppm[:16], "-resize", "430x", "-tile", "4x", "-geometry", "+2+2", "-title", k, "-label", "%t", sheet], check=False)
+    for p in ppm: subprocess.run(["magick", p, "-resize", "860x", p[:-4] + ".png"], check=False); os.remove(p)
+    print(f"{k}: {len(ppm)} shots, sheet {sheet}")
+pb = [s for s in log if "putback test: episode" in s]
+if pb: print(f"putback: {len(pb)} episodes, {sum('-> ok' in s for s in pb)} ok, {sum('FAIL' in s for s in pb)} FAIL")
 EOF
 echo "log: $LOG"

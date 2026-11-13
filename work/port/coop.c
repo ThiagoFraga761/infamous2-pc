@@ -593,10 +593,11 @@ static void log_skills(uint32_t h1, uint32_t cl)
  * (falling off a roof) put P2 at P1's mid-air spot, once at z -10 inside the map with no ground, and the
  * body was thrown 400 m up and died [AUTOPLAY_FINDINGS.md 8, runs/autoplay_coop_20261113_074102] */
 static float g_p1_ground_pos[3]; static int g_p1_ground_have;
+static int g_pbt;                     /* the put-back test (stream_leash): 0 off, 1 the current rule, 2 the old rule */
 static void place_clone(ppu_context* c, uint32_t hero, uint32_t cl, float side)
 {
     ppu_context saved = *c;
-    const int air = rd32(hero + 0x390) == 0 && g_p1_ground_have;
+    const int air = rd32(hero + 0x390) == 0 && g_p1_ground_have && g_pbt != 2;   /* 2: the test's old rule */
     float p[4] = { (air ? g_p1_ground_pos[0] : rdpos(hero, 0)) + side, air ? g_p1_ground_pos[1] : rdpos(hero, 1),
                    (air ? g_p1_ground_pos[2] : rdpos(hero, 2)) + 50.0f, 1.0f };
     c->gpr[3] = cl;
@@ -1118,6 +1119,106 @@ static int on_ping_measure(ppu_context* x)
     x->lr = lr;
     if (g_ping_swaps++ < 4) fprintf(stderr, "[coop] ping: targets measured from P2 (newest pulse is P2's)\n");
     return 1;
+}
+
+/* The ping's glow per view [code]. The update (0x28AAA4) lights a target by calling its vf2 at
+ * lr 0x28AD3C; an electricity source's (vt 0x8DBEB8, 0xF1C14) tail-calls func_000F1934(src, target, f1,
+ * 0, 1), which takes the CLightningEmitter (class 341) under the source's particle system ([src+0x1C],
+ * else the shared one at [0x9D6470]) and adds bolts to it (func_000F1658). Those bolts are the glow. They
+ * draw per view: CParticleSystem::vf43 (0x2A5BBC, r4 = the view) calls each child emitter's vf13
+ * (CLightningEmitter::vf13 0x2B91F4, list at +0x170, link +0x58). So the particle system a pulse lit is
+ * remembered with the players whose pulse lit it (the target node's slot times equal to their pulse
+ * slots), and its lightning emitters skip their vf13 in the other view for PS3RECOMP_COOP_PING_GLOW_MS. */
+static int draw_view_k(uint32_t v);
+#define PING_LIT_LR 0x0028AD3Cu
+#define LIGHTNING_EMITTER_VT 0x008E3270u
+#define GLOW_N 16
+typedef struct { uint32_t ps, until, em[4]; int mask, nem; } glow_t;
+static glow_t g_glow[GLOW_N];
+static int g_glow_live;                       /* entries not yet expired: the draw hooks' fast path */
+static uint32_t g_glow_ms = 3000, g_glow_said[3], g_glow_hidden[2], g_glow_drawn[2], g_glow_lit, g_glow_nem;
+/* the players whose live pulse slot lit target t (node: +0..+0xC slot times, +0x10 target, next +0x1C) */
+static int ping_target_mask(uint32_t t)
+{
+    uint32_t n = rd32(PING_SYS + 0x1C);
+    for (int guard = 0; n && ok(n, 0x20) && guard < 4096; guard++, n = rd32(n + 0x1C)) {
+        if (rd32(n + 0x10) != t) continue;
+        int m = 0;
+        for (int i = 0; i < 4; i++) {
+            const uint32_t v = rd32(PING_SYS + 8 + 4 * i);
+            if (v != PING_FREE && v == g_ping_val[i] && g_ping_own[i] && rd32(n + 4 * i) == v) m |= 1 << (g_ping_own[i] - 1);
+        }
+        return m;
+    }
+    return 0;
+}
+static glow_t* glow_find(uint32_t ps)
+{
+    const uint32_t now = ms_now_c();
+    for (int i = 0; i < GLOW_N; i++) if (g_glow[i].ps == ps && (int32_t)(g_glow[i].until - now) > 0) return &g_glow[i];
+    return NULL;
+}
+/* func_000F1934, observer: the lit source's particle system, once per lighting by the ping */
+static int on_ping_light(ppu_context* x)
+{
+    if ((uint32_t)x->lr != PING_LIT_LR || !g_puppet_ref || !(g_split_on || g_remote_alt) || coop_tid() != g_game_tid) return 0;
+    const uint32_t src = (uint32_t)x->gpr[3], tgt = (uint32_t)x->gpr[4];
+    if (!ok(src, 0x20) || !rd32(src)) return 0;
+    uint32_t ps = rd32(src + 0x1C); const int shared = ps == 0;
+    if (shared) ps = rd32(0x009D6470u);
+    const int m = ping_target_mask(tgt);
+    if (!ps || !m || m == 3) return 0;       /* nobody's or both players': drawn in both views */
+    const uint32_t now = ms_now_c();
+    glow_t* g = glow_find(ps);
+    if (!g) {
+        int best = 0;
+        for (int i = 0; i < GLOW_N; i++) if ((int32_t)(g_glow[i].until - g_glow[best].until) < 0) best = i;
+        g = &g_glow[best]; memset(g, 0, sizeof *g); g->ps = ps;
+    }
+    g->mask |= m; g->until = (now + g_glow_ms) | 1u;
+    g_glow_live = 1; g_glow_lit++;
+    if (g_glow_said[m - 1]++ < 3)
+        fprintf(stderr, "[coop] ping glow: P%s's pulse lit source 0x%08X (target 0x%08X) -> particle system 0x%08X%s, only in that view for %u ms\n",
+                g->mask == 1 ? "1" : g->mask == 2 ? "2" : "1+2", src, tgt, ps, shared ? " (the shared one)" : "", g_glow_ms);
+    return 0;
+}
+/* CParticleSystem::vf43 (ps, view), observer: the lit system's lightning emitters, read where they draw */
+static int on_ps_draw(ppu_context* x)
+{
+    if (!g_glow_live) return 0;
+    glow_t* g = glow_find((uint32_t)x->gpr[3]);
+    if (!g) return 0;
+    g->nem = 0;
+    uint32_t e = rd32(g->ps + 0x170);
+    for (int guard = 0; e && ok(e, 0x60) && guard < 64 && g->nem < 4; guard++, e = rd32(e + 0x58))
+        if (rd32(e) == LIGHTNING_EMITTER_VT) g->em[g->nem++] = e;
+    g_glow_nem = (uint32_t)g->nem;
+    return 0;
+}
+/* CLightningEmitter::vf13 (emitter, view): skipped in the view of the player who did not pulse */
+static int on_lightning_draw(ppu_context* x)
+{
+    if (!g_glow_live) return 0;
+    const uint32_t e = (uint32_t)x->gpr[3], now = ms_now_c();
+    int live = 0;
+    glow_t* g = NULL;
+    for (int i = 0; i < GLOW_N; i++) {
+        if (!g_glow[i].ps || (int32_t)(g_glow[i].until - now) <= 0) continue;
+        live = 1;
+        for (int j = 0; j < g_glow[i].nem; j++) if (g_glow[i].em[j] == e) g = &g_glow[i];
+    }
+    if (!live) {                              /* the window is over: one line for it */
+        fprintf(stderr, "[coop] ping glow: window over: %u lightings, %u lightning emitter(s) | draws kept out of P1's view %u (drawn there %u), out of P2's view %u (drawn there %u)\n",
+                g_glow_lit, g_glow_nem, g_glow_hidden[0], g_glow_drawn[0], g_glow_hidden[1], g_glow_drawn[1]);
+        g_glow_live = 0; g_glow_lit = 0; g_glow_hidden[0] = g_glow_hidden[1] = g_glow_drawn[0] = g_glow_drawn[1] = 0;
+        return 0;
+    }
+    if (!g) return 0;
+    const int k = draw_view_k((uint32_t)x->gpr[4]);
+    if (k < 0) return 0;
+    if (g->mask & (1 << k)) { g_glow_drawn[k]++; return 0; }
+    g_glow_hidden[k]++;
+    return 1;                                 /* vf13 returns nothing: skipping it draws nothing */
 }
 
 /* docs/AUTOPLAY_FINDINGS.md 1: the host stack overflowed 14 s after P2 died in water: the gun tick went
@@ -1860,9 +1961,54 @@ static int on_render_driver(ppu_context* c)
     return 1;
 }
 
+/* Test of the put-back while P1 is in the air (AUTOPLAY_FINDINGS.md 8; tests/coop_ui_test.sh CASES=putback).
+ * PS3RECOMP_COOP_TEST_PUTBACK=1: each time P1 has had no ground (+0x390) for 100 ms, a put-back is asked twice,
+ * 500 ms apart, through the leash's own guards; =old asks the same with the rule before ce9dea7 (P1's spot as
+ * it is, no 2 s spacing) to show what the case catches. For 3 s from the first ask P2's z is followed: lowest
+ * and highest z against P1's last grounded z, the largest rise in one frame, frames without ground, and one
+ * line [coop] putback test: ... verdict ok/FAIL (under the map: 300 cm below that z with no ground; a
+ * launch: a rise over 400 cm in one frame or 1500 cm above it). */
+static struct { uint32_t air_ms, ask_ms, t0, n_ep, frames, noground; int asks, ep_asks, placed, refused, air_target; float gz, zmin, zmax, rise, zlast, tz; } g_pb;
+static int putback_test_ask(uint32_t hero)
+{
+    if (!g_pbt) return 0;
+    const uint32_t now = ms_now_c();
+    if (rd32(hero + 0x390)) { g_pb.air_ms = 0; g_pb.asks = 0; return 0; }
+    if (!g_pb.air_ms) { g_pb.air_ms = now | 1u; return 0; }
+    if (now - g_pb.air_ms < 100u || g_pb.asks >= 2 || (g_pb.asks && now - g_pb.ask_ms < 500u) || g_pb.n_ep >= 6) return 0;
+    if (!g_pb.asks && g_pb.t0) return 0;      /* the last episode's 3 s are still followed */
+    g_pb.ask_ms = now; g_pb.asks++; g_pb.ep_asks++;
+    return 1;
+}
+static void putback_test_follow(uint32_t cl)
+{
+    if (!g_pbt || !g_pb.t0) return;
+    const float z = rdpos(cl, 2);
+    if (g_pb.frames++) { if (z - g_pb.zlast > g_pb.rise) g_pb.rise = z - g_pb.zlast; }
+    g_pb.zlast = z;
+    if (z < g_pb.zmin) g_pb.zmin = z;
+    if (z > g_pb.zmax) g_pb.zmax = z;
+    if (!rd32(cl + 0x390)) g_pb.noground++;
+    if (ms_now_c() - g_pb.t0 < 3000u) return;
+    const int under = g_pb.zmin < g_pb.gz - 300.0f && !rd32(cl + 0x390), sky = g_pb.rise > 400.0f || g_pb.zmax > g_pb.gz + 1500.0f;
+    const int midair = g_pb.air_target && fabsf(g_pb.tz - (g_pb.gz + 50.0f)) > 1.0f;
+    fprintf(stderr, "[coop] putback test: episode %u (%s rule): asks %d, placed %d, refused %d | P1's grounded z %.0f, target z %.0f%s | P2 z %.0f..%.0f over 3 s, "
+            "largest rise in a tick %.0f cm, %u/%u ticks without ground, ground now 0x%08X -> %s\n",
+            g_pb.n_ep, g_pbt == 2 ? "old" : "current", g_pb.ep_asks, g_pb.placed, g_pb.refused, g_pb.gz, g_pb.tz, g_pb.air_target ? " (P1 in the air)" : "",
+            g_pb.zmin, g_pb.zmax, g_pb.rise, g_pb.noground, g_pb.frames, rd32(cl + 0x390),
+            under ? "FAIL under the map" : sky ? "FAIL launched" : midair ? "FAIL target is P1's mid-air spot" : "ok");
+    g_pb.t0 = 0;
+}
+
 /* stream mode: one camera, so the clone may not wander off screen: teleport it back when too far */
 static void stream_leash(ppu_context* c, uint32_t hero, uint32_t cl)
 {
+    putback_test_follow(cl);
+    const int forced = putback_test_ask(hero);
+    if (forced && !g_pb.t0) {
+        g_pb.t0 = ms_now_c() | 1u; g_pb.n_ep++; g_pb.placed = g_pb.refused = 0; g_pb.ep_asks = 1; g_pb.air_target = 0; g_pb.frames = g_pb.noground = 0; g_pb.rise = 0;
+        g_pb.gz = g_p1_ground_have ? g_p1_ground_pos[2] : rdpos(hero, 2); g_pb.zmin = g_pb.zmax = rdpos(cl, 2);
+    }
     float dx = rdpos(cl, 0) - rdpos(hero, 0), dy = rdpos(cl, 1) - rdpos(hero, 1), dz = rdpos(cl, 2) - rdpos(hero, 2);
     const float d2 = dx * dx + dy * dy;
     const uint32_t ground = rd32(cl + 0x390);
@@ -1887,17 +2033,26 @@ static void stream_leash(ppu_context* c, uint32_t hero, uint32_t cl)
      * In split screen P2 may well stand 8 m below P1 (a street under a roof): there the fall rule
      * also needs P2 to have no ground. */
     const int falling = dz <= -800.0f && (!g_split_on || ground == 0);
-    if (d2 < g_leash * g_leash && !falling) return;
+    if (d2 < g_leash * g_leash && !falling && !forced) return;
     /* one put-back per 2 s: the second one of the sky case came 1 s after the first, measured against a
      * P1 still falling [AUTOPLAY_FINDINGS.md 8]; and none while P1 itself has no ground and no grounded
      * spot is known yet */
     static uint32_t last_ms;
-    if (last_ms && ms_now_c() - last_ms < 2000u) return;
-    if (rd32(hero + 0x390) == 0 && !g_p1_ground_have) return;
+    if (g_pbt != 2) {
+        const int spaced = last_ms && ms_now_c() - last_ms < 2000u, blind = rd32(hero + 0x390) == 0 && !g_p1_ground_have;
+        if (spaced || blind) {
+            if (forced) { g_pb.refused++; fprintf(stderr, "[coop] putback test: ask %d refused (%s)\n", g_pb.asks, spaced ? "2 s spacing" : "no grounded spot of P1 yet"); }
+            return;
+        }
+    }
     last_ms = ms_now_c();
+    if (forced) {                             /* where place_clone puts P2, read the way it does */
+        g_pb.placed++; g_pb.air_target = rd32(hero + 0x390) == 0;
+        g_pb.tz = (g_pb.air_target && g_p1_ground_have && g_pbt != 2 ? g_p1_ground_pos[2] : rdpos(hero, 2)) + 50.0f;
+    }
     place_clone(c, hero, cl, 250.0f);
     fprintf(stderr, "[coop] stream: clone was %.0f cm away (dz %.0f), put back beside the hero%s -> z %.0f ground 0x%08X\n",
-            sqrtf(dx * dx + dy * dy + dz * dz), dz, rd32(hero + 0x390) ? "" : " (P1 in the air: at P1's last grounded spot)", rdpos(cl, 2), rd32(cl + 0x390));
+            sqrtf(dx * dx + dy * dy + dz * dz), dz, rd32(hero + 0x390) ? "" : g_pbt == 2 ? " (P1 in the air: the test's old rule, at P1's spot)" : " (P1 in the air: at P1's last grounded spot)", rdpos(cl, 2), rd32(cl + 0x390));
 }
 
 
@@ -2322,6 +2477,7 @@ __attribute__((constructor)) static void coop_register(void)
     /* BUG_HUNT.md H1: P2 goes down and comes back beside P1 instead of dying the hero's death */
     { const char* rs = getenv("PS3RECOMP_COOP_RESPAWN_MS"); if (rs && atoi(rs) >= 0) g_respawn_ms = atoi(rs); }
     { const char* us = getenv("PS3RECOMP_COOP_UNSTICK_MS"); if (us) g_unstick_ms = atoi(us); }
+    { const char* pb = getenv("PS3RECOMP_COOP_TEST_PUTBACK"); if (pb && *pb && *pb != '0') { g_pbt = !strcmp(pb, "old") ? 2 : 1; fprintf(stderr, "[coop] putback test: on (%s rule): put-backs asked while P1 is in the air\n", g_pbt == 2 ? "old" : "current"); } }
     { const char* sd = getenv("PS3RECOMP_COOP_SPAWN_DELAY_MS"); if (sd && atoi(sd) >= 0) { g_spawn_delay_ms = (uint32_t)atoi(sd); fprintf(stderr, "[coop] test: P2 spawns %u ms after the hero (PS3RECOMP_COOP_SPAWN_DELAY_MS)\n", g_spawn_delay_ms); } }
     { const char* kd = getenv("PS3RECOMP_COOP_SKILLS_DELAY_MS"); if (kd && atoi(kd) >= 0) { g_skills_delay_ms = (uint32_t)atoi(kd); fprintf(stderr, "[coop] test: P2's skills/pad/view %u ms after the spawn (PS3RECOMP_COOP_SKILLS_DELAY_MS)\n", g_skills_delay_ms); } }
     { const char* ph = getenv("PS3RECOMP_COOP_PAUSE_HERO"); g_pause_hero_p1 = ph && !strcmp(ph, "p1"); }
@@ -2384,6 +2540,10 @@ __attribute__((constructor)) static void coop_register(void)
           ppu_native_register(0x001BABD0u, on_cmenu_deactivate);
           ppu_native_register(0x001BAE80u, on_cmenu_deact78);
           ppu_native_register(0x0028A380u, on_ping_measure);
+          if (g_split_on || g_remote_on) {        /* the ping's glow only in the pulser's view */
+              const char* gm = getenv("PS3RECOMP_COOP_PING_GLOW_MS"); if (gm) g_glow_ms = (uint32_t)atoi(gm);
+              if (g_glow_ms) { ppu_native_register(0x000F1934u, on_ping_light); ppu_native_register(0x002A5BBCu, on_ps_draw); ppu_native_register(0x002B91F4u, on_lightning_draw); }
+          }
           ppu_native_register(0x00254ACCu, on_relax);
           ppu_native_register(0x002D2150u, on_rumble);
           if (g_pause2_on) ppu_native_register(0x00189F74u, on_pad_start);

@@ -109,6 +109,9 @@ PROBES = [
     0x0028A380,     # ping targets' distances from pad 0's Po (co-op: P2's ping measured from P2, docs/coop/SPLIT_UI.md)
     0x00254ACC,     # graph relax the gun tick reaches (co-op: depth guard, docs/AUTOPLAY_FINDINGS.md 1)
     0x002D2150,     # pad rumble patterns (co-op: a zero-length pattern looped forever, AUTOPLAY_FINDINGS.md 3)
+    0x000F1934,     # an electricity source lit by the ping (co-op: the glow only in the pulser's view, docs/coop/SPLIT_UI.md)
+    0x002A5BBC,     # CParticleSystem::vf43 draw for a view (co-op: the lit source's emitters)
+    0x002B91F4,     # CLightningEmitter::vf13 draw for a view (co-op: the ping's glow skipped in the other view)
 ]
 
 # func_00314BC8's inner loop, ~85% of the function and ~5% of the main thread
