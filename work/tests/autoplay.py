@@ -30,8 +30,30 @@ NULL_PAD = "0x00A065F0"
 
 # ---------------------------------------------------------------------------------------------- guards
 
+PLAY_SH = os.path.join(WORK, "play.sh")
+
 def player_is_playing():
-    return subprocess.run(["pgrep", "-f", "work/[p]lay.sh"], stdout=subprocess.DEVNULL).returncode == 0
+    """A shell running work/play.sh (as `bash work/play.sh`, `./play.sh` from work/, or exec'd), or a game
+    without the test marker in its env. `pgrep -f work/play.sh` also matched any command line that only
+    mentions the path (an editor, a grep from another agent) and ended a 2 h soak at 10 min (13/11)."""
+    for d in os.listdir("/proc"):
+        if not d.isdigit(): continue
+        try:
+            with open(f"/proc/{d}/cmdline", "rb") as f: argv = f.read().split(b"\0")
+            name = os.path.basename(argv[0].decode(errors="replace"))
+            if name == "MyGameRecomp":
+                with open(f"/proc/{d}/environ", "rb") as f:
+                    if b"\0PS3RECOMP_TEST_FAST=" not in b"\0" + f.read(): return True
+                continue
+            if name in ("bash", "sh", "dash", "zsh", "fish") and len(argv) > 1: script = argv[1]
+            elif name == "play.sh": script = argv[0]
+            else: continue
+            script = script.decode(errors="replace")
+            if not script.endswith("play.sh"): continue
+            if os.path.realpath(os.path.join(os.readlink(f"/proc/{d}/cwd"), script)) == PLAY_SH: return True
+        except (OSError, IndexError):
+            continue
+    return False
 
 def games_running():
     r = subprocess.run(["pgrep", "-x", "MyGameRecomp"], stdout=subprocess.PIPE, text=True)
