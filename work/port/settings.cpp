@@ -261,6 +261,7 @@ int port_settings_load(port_settings* s, const char* path)
             if (k == "fullres_particles") set_int(&s->fullres_particles, v, 0, 1);
             else if (k == "aniso") set_int(&s->aniso, v, 0, 16);
             else if (k == "enabled") snprintf(s->mods_on, sizeof s->mods_on, "%s", v.c_str());
+            else if (k == "coop_characters") set_int(&s->mod_coop_chars, v, 0, 1);
         } else if (section == "keyboard") {
             if (k == "enabled") set_int(&s->kbm, v, 0, 1);
             else if (k == "sensitivity") set_hundredths(&s->kbm_sens, v, 10, 500);
@@ -285,6 +286,12 @@ int port_settings_load(port_settings* s, const char* path)
             else if (k == "mute") set_int(&s->coop_mute, v, 0, 1);
             else if (k == "mouse") set_int(&s->coop_mouse, v, 0, 1);
             else if (k == "mouse_sensitivity") set_hundredths(&s->coop_mouse_sens, v, 10, 500);
+            else if (k == "p2_skin" || k == "p1_skin") {
+                char* dst = k == "p2_skin" ? s->coop_p2_skin : s->coop_p1_skin;
+                bool ok = v.size() < sizeof s->coop_p2_skin;
+                for (char ch : v) if (!((ch >= 'a' && ch <= 'z') || ch == '_')) ok = false;
+                if (ok) snprintf(dst, sizeof s->coop_p2_skin, "%s", v.c_str());
+            }
             else if (k == "p2_char") {
                 /* a name from coop_ally.c's table: lower-case letters and '_' only */
                 bool ok = !v.empty() && v.size() < sizeof s->coop_p2_char;
@@ -370,6 +377,7 @@ int port_settings_save(const port_settings* in, const char* path)
             "fullres_particles = %d ; fire, sparks, smoke at the picture's resolution\n"
             "aniso = %d             ; 0 = the game's own, 2..16\n"
             "enabled = %s ; mod folders under mods/, in load order (later wins)\n"
+            "coop_characters = %d ; co-op mod: P2/P1 skins and P2 as an ally ([coop] p2_skin, p1_skin, p2_char)\n"
             "\n[keyboard]\n"
             "enabled = %d     ; keyboard and mouse play the game (WASD, mouse = camera)\n"
             "sensitivity = %.2f ; mouse, 0.10..5.00\n"
@@ -389,15 +397,17 @@ int port_settings_save(const port_settings* in, const char* path)
             "mute = %d\n"
             "mouse = %d         ; friend: the mouse turns the camera in the co-op window\n"
             "mouse_sensitivity = %.2f\n"
+            "p2_skin = %s      ; P2's Cole skin: default, kessler, gold_amp, jbintro (empty: P1's)\n"
+            "p1_skin = %s      ; P1's skin, through the game's own change (saved, reloads the world)\n"
             "p2_char = %s      ; who P2 plays: cole, zeke, kuo, nix (zeke_classic, kuo_fbi, kuo_prisoner, nix_militia)\n",
             s->scale, s->fullscreen, s->vsync, s->stretch, s->display, s->display_name,
             k_aa_names[s->post_aa], k_up_names[s->upscale], k_down_names[s->downscale],
             sharpen_text(s->sharpen).c_str(), s->fov, s->ultrawide,
             s->voice, s->text, s->fps_limit, s->fps_counter, s->record_thread, s->async_effects,
-            s->skip_launcher, s->fullres_particles, s->aniso, s->mods_on,
+            s->skip_launcher, s->fullres_particles, s->aniso, s->mods_on, s->mod_coop_chars,
             s->kbm, s->kbm_sens / 100.0, s->kbm_invert_y, s->kbm_deadzone / 100.0, s->kbm_map,
             s->coop_port, s->coop_peer, s->coop_quality, s->coop_split, s->coop_icon, s->coop_overlay_video,
-            s->coop_code, s->coop_peer_code, s->coop_volume, s->coop_mute, s->coop_mouse, s->coop_mouse_sens / 100.0, s->coop_p2_char);
+            s->coop_code, s->coop_peer_code, s->coop_volume, s->coop_mute, s->coop_mouse, s->coop_mouse_sens / 100.0, s->coop_p2_skin, s->coop_p1_skin, s->coop_p2_char);
     /* The mods' keys (s_mod_extra): the [mods] switches again under their
      * own header, then each [mod.<name>]. */
     for (const auto& sec : s_mod_extra) {
@@ -569,7 +579,11 @@ void port_settings_export(const port_settings* s)
     put("PS3RECOMP_KBM_INVERT_Y", s->kbm_invert_y ? "1" : "0");
     snprintf(b, sizeof b, "%.2f", s->kbm_deadzone / 100.0); put("PS3RECOMP_KBM_DEADZONE", b);
     if (s->kbm_map[0]) put("PS3RECOMP_KBM_MAP", s->kbm_map);
-    if (s->coop_p2_char[0] && strcmp(s->coop_p2_char, "cole")) put("PS3RECOMP_COOP_P2_CHAR", s->coop_p2_char);
+    if (s->mod_coop_chars) {   /* docs/MODS.md: off = the game's own Cole for both players */
+        if (s->coop_p2_char[0] && strcmp(s->coop_p2_char, "cole")) put("PS3RECOMP_COOP_P2_CHAR", s->coop_p2_char);
+        if (s->coop_p2_skin[0]) put("PS3RECOMP_COOP_P2_SKIN", s->coop_p2_skin);
+        if (s->coop_p1_skin[0]) put("PS3RECOMP_COOP_P1_SKIN", s->coop_p1_skin);
+    }
     /* The enabled mods that are there, as the paths the filesystem overlays
      * (runtime/ppu/ppu_fs.cpp, mod_overlay). */
     std::string mods;

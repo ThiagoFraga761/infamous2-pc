@@ -564,7 +564,6 @@ if(INFAMOUS_MOD_REMASTER)
     set_property(SOURCE settings.cpp ui.cpp APPEND PROPERTY COMPILE_DEFINITIONS
                  "$<$<STREQUAL:$<TARGET_PROPERTY:NAME>,${PROJECT_NAME}>:INFAMOUS_MOD_REMASTER=1>")
 endif()
-
 if(INFAMOUS_MOD_UPSCALE)
     # As above: the game's target only (the JOIN client builds settings.cpp and ui.cpp too).
     set_property(SOURCE main.cpp APPEND PROPERTY COMPILE_DEFINITIONS

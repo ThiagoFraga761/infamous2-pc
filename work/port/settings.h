@@ -61,6 +61,9 @@ typedef struct port_settings {
     int coop_mute;          /* friend: the host's sound off */
     int coop_mouse;         /* friend: the mouse turns P2's camera (JOIN window) */
     int coop_mouse_sens;    /* friend: that mouse's sensitivity in hundredths, 10..500 */
+    int mod_coop_chars;     /* [mods] coop_characters: the co-op mod's skins/allies below on (0 = the game's Cole) */
+    char coop_p2_skin[24];  /* P2's Cole skin: default, kessler, gold_amp, jbintro (PS3RECOMP_COOP_P2_SKIN) */
+    char coop_p1_skin[24];  /* P1's, through the game's own skin change (PS3RECOMP_COOP_P1_SKIN) */
     char coop_p2_char[16];  /* who P2 plays: cole, zeke, kuo, nix (PS3RECOMP_COOP_P2_CHAR, docs/coop/ALLIES.md) */
 } port_settings;
 
