@@ -94,8 +94,15 @@ static uint32_t g_t0, g_ally_rec, g_ally_model;
 #define COLE_MAX_J 128
 static uint32_t g_cole_j[COLE_MAX_J], g_cole_nj, g_ally_x;   /* Cole's joint symbols; the ally rig's extra one */
 static uint32_t g_ally_j[COLE_MAX_J], g_ally_nj, g_cole_model;   /* the ally's joint symbols (rig order) */
-static int g_rigid_off;   /* PS3RECOMP_COOP_P2_RIGID=1|t: try the head joints' bind offset from the neck (ALLIES.md 10.4: both layouts wrong so far) */
-static int g_map_by_name;   /* PS3RECOMP_COOP_P2_JMAP=name: the by-name maps (ALLIES.md 10.3: they crumple the body) */
+static int g_rigid_off;   /* PS3RECOMP_COOP_P2_RIGID=0: the head joints copy the neck's matrix as it is (stretched head) */
+static int g_map_by_name;
+static int g_head_free;
+static uint32_t g_dop;   /* the ally body (CDoppelganger), 0 when none */
+static struct { uint32_t j; uint8_t m[48]; } g_bind_save[64];
+static uint32_t g_nbind, g_bind_tab;
+static struct { uint32_t aj, cj; } g_head[128];
+static uint32_t g_nhead;
+static uint32_t g_maptest;   /* PS3RECOMP_COOP_P2_MAPTEST: 1 + the probed map */   /* PS3RECOMP_COOP_P2_JMAP=name: the by-name maps (ALLIES.md 10.3: they crumple the body) */
 static uint32_t g_dop_xsrc = 5;   /* PS3RECOMP_COOP_P2_XJOINT: Cole's joint that drives the ally rig's extra one */
 static uint32_t g_cell, g_cell_orig;   /* the swapped entry, while a spawn runs */
 /* P2/P1 skins (ALLIES.md 9) */
@@ -144,7 +151,8 @@ static void read_env(void)
     g_body_full = !b || !b[0] ? BODY_DOP : !strcasecmp(b, "model") ? BODY_MODEL : !strcasecmp(b, "full") ? BODY_FULL
                 : !strcasecmp(b, "anim") ? BODY_ANIM : BODY_DOP;
     g_state = g_def ? A_SUBMIT : A_OFF;
-    { const char* rg = getenv("PS3RECOMP_COOP_P2_RIGID"); if (rg && rg[0] == '1') g_rigid_off = 1; if (rg && rg[0] == 't') g_rigid_off = 2; }
+    { const char* rg = getenv("PS3RECOMP_COOP_P2_RIGID"); if (rg && rg[0] == '0') g_rigid_off = 1; }
+    { const char* hf = getenv("PS3RECOMP_COOP_P2_HEAD"); g_head_free = hf && !strcasecmp(hf, "free"); }
     { const char* jm = getenv("PS3RECOMP_COOP_P2_JMAP"); g_map_by_name = jm && !strcasecmp(jm, "name"); }
     { const char* xj = getenv("PS3RECOMP_COOP_P2_XJOINT"); if (xj && atoi(xj) >= 0 && atoi(xj) < 88) g_dop_xsrc = (uint32_t)atoi(xj); }
     const char* k2 = getenv("PS3RECOMP_COOP_P2_SKIN"); const char* k1 = getenv("PS3RECOMP_COOP_P1_SKIN");
@@ -370,12 +378,18 @@ void coop_ally_swap_out(void)
 #define TYPE_DOP    0x27Bu
 #define VT_DOP      0x8D4E18u
 #define DOP_SO_SIZE 0x250u
-static uint32_t g_dop, g_dop_cl, g_dop_hero, g_dop_t0, g_dop_log_ms;
+static uint32_t g_dop_cl, g_dop_hero, g_dop_t0, g_dop_log_ms;
 static int g_dop_tried, g_dop_logs;
 static uint32_t g_cl_seen, g_cl_seen_ms;
 
+static void bind_restore(void)
+{
+    for (uint32_t i = 0; i < g_nbind; i++) if (ok(g_bind_tab, 48 * (g_bind_save[i].j + 1))) memcpy(vm_base + g_bind_tab + 48 * g_bind_save[i].j, g_bind_save[i].m, 48);
+    g_nbind = 0;
+}
 static void dop_drop(ppu_context* c, const char* why)
 {
+    bind_restore();
     if (g_dop && ok(g_dop, 0x1CF0) && rd32(g_dop) == VT_DOP) {
         wr32(g_dop + 0x2B4, 0); wr32(g_dop + 0x2B0, g_dop + 0x2C0);   /* the maps back inline (empty) before it goes */
         call(c, 0x001B1AC8u, g_dop, 0, 0);                            /* UNSPAWN */
@@ -438,6 +452,71 @@ static void mul34(const float a[12], const float b[12], float o[12])
     for (int y = 0; y < 3; y++) for (int x = 0; x < 4; x++)
         o[4 * y + x] = a[4 * y] * b[x] + a[4 * y + 1] * b[4 + x] + a[4 * y + 2] * b[8 + x] + (x == 3 ? a[4 * y + 3] : 0.0f);
 }
+
+/* the rigid maps: map index and O in row form (4x4) */
+static struct { uint32_t map; float o[16], prev[16]; int have; } g_rigid[64];
+static uint32_t g_nrigid;
+static void rd44(uint32_t ea, float m[16]) { for (int k = 0; k < 16; k++) m[k] = rdf(ea + 4 * (uint32_t)k); }
+static void mul44(const float a[16], const float b[16], float o[16])
+{
+    for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) {
+        float t = 0; for (int k = 0; k < 4; k++) t += a[4 * y + k] * b[4 * k + x];
+        o[4 * y + x] = t;
+    }
+}
+/* inverse of a row-vector affine (last column 0 0 0 1) */
+static int inv44a(const float m[16], float o[16])
+{
+    float c[12] = { m[0], m[4], m[8], m[12], m[1], m[5], m[9], m[13], m[2], m[6], m[10], m[14] };   /* column form 3x4 */
+    float ic[12];
+    if (!inv34(c, ic)) return 0;
+    for (int y = 0; y < 3; y++) { for (int x = 0; x < 3; x++) o[4 * y + x] = ic[4 * x + y]; o[4 * y + 3] = 0; }
+    o[12] = ic[3]; o[13] = ic[7]; o[14] = ic[11]; o[15] = 1;
+    return 1;
+}
+/* once a frame: M = S^-1 * O * S for each rigid map, S = the clone's +0xF8 matrix of the source joint */
+static uint32_t g_rig_frame, g_rig_calls, g_rig_frames, g_rig_en;
+static float g_rig_ea, g_rig_eb;
+static int g_rig_log = -1;
+static int g_rig_mode = -1;   /* PS3RECOMP_COOP_P2_RIGLAG: unset (-3) = skin copy after the update (coop_ally_frame); -2 the ally's bind table; 0 a per-frame map from this frame's source, 1 last frame's, 2+ extrapolated */
+static void dop_rigid_tick(uint32_t cl)
+{
+    /* puppet_tick can come more than once a frame: work once per game frame (0x9BFC74, the counter WRAP stamps) */
+    g_rig_calls++;
+    const uint32_t fr = rd32(0x9BFC74u);
+    if (fr == g_rig_frame) return;
+    g_rig_frame = fr; g_rig_frames++;
+    if (g_rig_log < 0) g_rig_log = getenv("PS3RECOMP_COOP_P2_RIGLOG") != NULL;
+    const uint32_t f8 = rd32(cl + 0xF8);
+    for (uint32_t r = 0; r < g_nrigid; r++) {
+        const uint32_t m = DOP_MAPS + DOP_MAP_SZ * g_rigid[r].map, si = rd32(m + 0x64);
+        if (si > 255 || !ok(f8, 64 + 64 * (si + 1))) continue;
+        float S0[16], S[16], Si[16], t[16], M[16];
+        rd44(f8 + 64 + 64 * si, S0);
+        /* +0xF8 here is the frame the body has already used: vf33 runs on the next one, a frame later
+         * (measured: exact standing, 25 cm behind at a run). Extrapolate one frame, S0 * (prev^-1 * S0) */
+        if (r == 0 && g_rig_log && g_rigid[0].have) {
+            /* timing probe: the body's joint now (written by the last vf33) against O * S, S = last frame's / this one's */
+            const uint32_t m0 = DOP_MAPS + DOP_MAP_SZ * g_rigid[0].map, di = rd32(m0 + 0x60);
+            float D[16], a[16], b[16]; rd44(rd32(g_dop + 0xF8) + 64 + 64 * di, D);
+            mul44(g_rigid[0].o, g_rigid[0].prev, a); mul44(g_rigid[0].o, S0, b);
+            float ea = 0, eb = 0; for (int q = 12; q < 15; q++) { ea += (D[q] - a[q]) * (D[q] - a[q]); eb += (D[q] - b[q]) * (D[q] - b[q]); }
+            g_rig_ea += sqrtf(ea); g_rig_eb += sqrtf(eb); g_rig_en++;
+            if (g_rig_en == 60) { fprintf(stderr, "[coop ally] rig timing: mean |body - O*S_prev| %.1f, |body - O*S_now| %.1f over 60 frames\n", (double)(g_rig_ea / 60), (double)(g_rig_eb / 60)); g_rig_ea = g_rig_eb = 0; g_rig_en = 0; }
+        }
+        memcpy(S, S0, sizeof S);
+        if (g_rigid[r].have && g_rig_mode == 1) memcpy(S, g_rigid[r].prev, sizeof S);   /* one frame back */
+        else if (g_rigid[r].have && g_rig_mode >= 2) {
+            float pi[16], dd[16], t2[16];
+            if (inv44a(g_rigid[r].prev, pi)) { mul44(pi, S0, dd); mul44(S0, dd, S); for (int k2 = 2; k2 < g_rig_mode; k2++) { mul44(S, dd, t2); memcpy(S, t2, sizeof S); } }
+        }
+        memcpy(g_rigid[r].prev, S0, sizeof S0); g_rigid[r].have = 1;
+        if (!inv44a(S, Si)) continue;
+        mul44(Si, g_rigid[r].o, t); mul44(t, S, M);
+        for (int k = 0; k < 16; k++) wrf(m + 0x10 + 4 * (uint32_t)k, M[k]);
+    }
+}
+
 static int bind_pos(uint32_t model, uint32_t j, float p[3])
 {
     const uint32_t tab = ok(model, 0x18) ? rd32(rd32(model + 0x14) + 0x24) : 0;
@@ -481,6 +560,7 @@ static uint32_t map_by_bind(uint32_t d, uint32_t pairs[][2])
         g_map_rigid[n] = 0;
         if (k * pa[j][2] > ctop + 8.0f) { best = itop; bd = 0; g_map_rigid[n] = 1; }
         g_map_aj[n] = j; g_map_cj[n] = best;
+        if (g_map_rigid[n] && g_head_free) continue;   /* PS3RECOMP_COOP_P2_HEAD=free: head joints unmapped */
         pairs[n][0] = g_ally_j[j]; pairs[n][1] = g_cole_j[best]; n++;
         if (g_cole_j[best] == g_ally_j[j]) same++;
         if (bd > worst) worst = bd;
@@ -570,25 +650,64 @@ static uint32_t dop_attach(ppu_context* c, uint32_t cl)
      * O = B_cole * B_ally^-1 (B = the bind table's world->joint), so the body's joint keeps its bind offset
      * from the neck instead of taking the neck's frame */
     uint32_t nrig = 0;
-    if (g_rigid_off && !g_map_by_name && nm == np) {
+    if (getenv("PS3RECOMP_COOP_P2_MAPTEST")) {
+        /* probe: the rigid maps get identity + translation (10,20,30); dop_log prints what +0xF8 becomes */
+        for (uint32_t i = 0; i < nm; i++) if (g_map_rigid[i]) { const uint32_t m = DOP_MAPS + DOP_MAP_SZ * i; wrf(m + 0x40, 10.0f); wrf(m + 0x44, 20.0f); wrf(m + 0x48, 30.0f); if (!g_maptest) g_maptest = i + 1; }
+    } else if (!g_map_by_name && nm == np) {
+        /* the head and face joints ride the neck rigidly. vf33 applies a map's matrix after the source
+         * joint, in world space (probe: +0x40 = (10,20,30) moved the target by exactly that, unrotated):
+         * target = source * M, row vectors (+0x10/+0x20/+0x30 axes, +0x40 translation). A rigid offset O
+         * (ally joint -> Cole joint, from the binds: O = B_cole * B_ally^-1 in column form) needs
+         * target = O * source, so M = source^-1 * O * source, rewritten every frame (dop_rigid_tick) */
         const uint32_t ma = rd32(rd32(d + 0x190) + 0x614);
-        for (uint32_t i = 0; i < nm; i++) {
+        g_nrigid = 0;
+        for (uint32_t i = 0; i < nm && g_nrigid < 64; i++) {
             if (!g_map_rigid[i]) continue;
             float bc[12], ba[12], wa[12], o[12];
             rd34(g_cole_model, g_map_cj[i], bc); rd34(ma, g_map_aj[i], ba);
             if (!inv34(ba, wa)) continue;
             mul34(bc, wa, o);
-            const uint32_t m = DOP_MAPS + DOP_MAP_SZ * i;
-            for (int r = 0; r < 3; r++) {
-                if (g_rigid_off == 2) { wrf(m + 0x10 + 16 * r, o[4 * r]); wrf(m + 0x14 + 16 * r, o[4 * r + 1]); wrf(m + 0x18 + 16 * r, o[4 * r + 2]); }
-                else { wrf(m + 0x10 + 16 * r, o[r]); wrf(m + 0x14 + 16 * r, o[4 + r]); wrf(m + 0x18 + 16 * r, o[8 + r]); }
-                wrf(m + 0x1C + 16 * r, 0.0f);
+            float* r = g_rigid[g_nrigid].o;   /* row form: O^T */
+            for (int y = 0; y < 3; y++) { for (int x = 0; x < 3; x++) r[4 * y + x] = o[4 * x + y]; r[4 * y + 3] = 0; }
+            r[12] = o[3]; r[13] = o[7]; r[14] = o[11]; r[15] = 1;
+            g_rigid[g_nrigid].map = i; g_rigid[g_nrigid].have = 0;
+            g_nrigid++;
+        }
+        nrig = g_nrigid;
+        if (g_rig_mode < 0) { const char* v = getenv("PS3RECOMP_COOP_P2_RIGLAG"); g_rig_mode = v ? atoi(v) : -3; }
+        if (g_rig_mode == -3) {
+            /* default: the head joints' final skin matrices are copied from Cole's neck after the update, in
+             * coop_ally_frame (render driver): no frame lag, nothing in the model touched */
+            g_nhead = 0;
+            /* which joints: the trunk (|y| < 30 in the ally's bind: hips, spine, neck, head, face, feet) by
+             * default; arms keep the frame copy (the ally binds them in T, Cole in A: a copied skin matrix would
+             * hold them out). PS3RECOMP_COOP_P2_SKIN=all|head */
+            const char* sk = getenv("PS3RECOMP_COOP_P2_SKIN");
+            const int all = sk && !strcasecmp(sk, "all"), headonly = sk && !strcasecmp(sk, "head");
+            for (uint32_t i = 0; i < nm && g_nhead < 128; i++) {
+                float pa[3];
+                const int trunk = bind_pos(ma, g_map_aj[i], pa) && fabsf(pa[1]) < 30.0f;
+                if (!(all || (headonly ? g_map_rigid[i] : (trunk || g_map_rigid[i])))) continue;
+                g_head[g_nhead].aj = g_map_aj[i]; g_head[g_nhead].cj = g_map_cj[i]; g_nhead++;
             }
-            wrf(m + 0x40, o[3]); wrf(m + 0x44, o[7]); wrf(m + 0x48, o[11]); wrf(m + 0x4C, 1.0f);
-            nrig++;
+            fprintf(stderr, "[coop ally] %u joints take Cole's skin matrix after the update (%s)\n", g_nhead, all ? "all" : headonly ? "head" : "trunk + head");
+            g_nrigid = 0;
+        } else if (g_rig_mode == -2) {
+            /* default: no per-frame matrix (the world-space map lags the source by a frame or two, measured
+             * 20..70 cm at a run). Instead each head joint's inverse bind in the ally's own model becomes the
+             * Cole joint's: its vertices then take exactly the skin matrix of Cole's neck (target = neck
+             * world, skin = neck world * B_cole). Saved here, put back by dop_drop. */
+            const uint32_t tab = rd32(rd32(ma + 0x14) + 0x24), ctab = rd32(rd32(g_cole_model + 0x14) + 0x24);
+            g_bind_tab = tab; g_nbind = 0;
+            for (uint32_t r = 0; r < g_nrigid && g_nbind < 64; r++) {
+                const uint32_t aj = g_map_aj[g_rigid[r].map], cj = g_map_cj[g_rigid[r].map];
+                g_bind_save[g_nbind].j = aj; memcpy(g_bind_save[g_nbind].m, vm_base + tab + 48 * aj, 48); g_nbind++;
+                memcpy(vm_base + tab + 48 * aj, vm_base + ctab + 48 * cj, 48);
+            }
+            g_nrigid = 0;   /* nothing to do per frame */
         }
     }
-    fprintf(stderr, "[coop ally] %u head joints on the neck with their bind offset\n", nrig);
+    fprintf(stderr, "[coop ally] %u head joints on the neck with their bind offset%s\n", nrig, g_rigid_off ? " (off: PS3RECOMP_COOP_P2_RIGID)" : "");
     fprintf(stderr, "[coop ally] doppelganger 0x%08X (%s body, parent clone 0x%08X): %u joint maps of %u, %u with a source; wrapped 0x%08X; model inst 0x%08X\n",
             d, g_def->pack, cl, nm, g_cole_nj, src_ok, rd32(d + 0x1CD0), rd32(d + 0x190));
     if (rd32(d + 0x1CD0) != cl || !nm) { wr32(d + 0x2B4, 0); wr32(d + 0x2B0, d + 0x2C0); call(c, 0x001B1AC8u, d, 0, 0); fprintf(stderr, "[coop ally] dop: not wrapped, unspawned\n"); return 0; }
@@ -604,6 +723,30 @@ static void dop_log(uint32_t cl)
             (double)rdf(cl + 0x90), (double)rdf(cl + 0x94), (double)rdf(cl + 0x98),
             (double)rdf(d + 0x90), (double)rdf(d + 0x94), (double)rdf(d + 0x98),
             rd32(d + 0x1CD0), (int)(int8_t)vm_base[cl + 0x11E], (int)(int8_t)vm_base[d + 0x11E], rd32(d + 0x1C));
+    if (g_nrigid && getenv("PS3RECOMP_COOP_P2_RIGLOG")) {
+        /* the first rigid map: where the body's joint is against O * S, S from the clone's +0xF8 and from its
+         * pose buffer (skin * bind^-1) */
+        const uint32_t m = DOP_MAPS + DOP_MAP_SZ * g_rigid[0].map, di = rd32(m + 0x60), si = rd32(m + 0x64);
+        float S[16], E[16], D[16];
+        rd44(rd32(cl + 0xF8) + 64 + 64 * si, S); mul44(g_rigid[0].o, S, E); rd44(rd32(d + 0xF8) + 64 + 64 * di, D);
+        const int sl = (int8_t)vm_base[cl + 0x11E];
+        const uint32_t sk = rd32(cl + 0x238 + 0x60 * (uint32_t)sl) + 48 * si;
+        float k[12], b[12], w[12]; for (int q = 0; q < 12; q++) k[q] = rdf(sk + 4 * (uint32_t)q);
+        rd34(g_cole_model, si, b); float bi[12]; inv34(b, bi); (void)bi; mul34(k, b, w);
+        fprintf(stderr, "[coop ally] riglog calls %u frames %u | body (%.1f %.1f %.1f) O*S_f8 (%.1f %.1f %.1f) S_f8 (%.1f %.1f %.1f) skin*B (%.1f %.1f %.1f)\n",
+                g_rig_calls, g_rig_frames, (double)D[12], (double)D[13], (double)D[14], (double)E[12], (double)E[13], (double)E[14], (double)S[12], (double)S[13], (double)S[14], (double)w[3], (double)w[7], (double)w[11]);
+    }
+    if (g_dop_logs == 2 && g_maptest) {
+        const uint32_t m = DOP_MAPS + DOP_MAP_SZ * (g_maptest - 1), di = rd32(m + 0x60), si = rd32(m + 0x64);
+        const uint32_t fd = rd32(d + 0xF8) + 64 + 64 * di, fs = rd32(cl + 0xF8) + 64 + 64 * si;
+        fprintf(stderr, "[coop ally] maptest map %u dst %u src %u\n[coop ally] maptest dst f8", g_maptest - 1, di, si);
+        for (uint32_t k = 0; k < 16; k++) fprintf(stderr, " %.3f", (double)rdf(fd + 4 * k));
+        fprintf(stderr, "\n[coop ally] maptest src f8");
+        for (uint32_t k = 0; k < 16; k++) fprintf(stderr, " %.3f", (double)rdf(fs + 4 * k));
+        fprintf(stderr, "\n[coop ally] maptest dst world");
+        for (uint32_t k = 0; k < 16; k++) fprintf(stderr, " %.3f", (double)rdf(rd32(d + 0xF8) + 4 * k));
+        fprintf(stderr, "\n");
+    }
     if (g_dop_logs == 3 && getenv("PS3RECOMP_COOP_P2_NOWRAP")) {
         /* the body's own pose is its bind pose: +0xF8 joints against its bind table, and the clone's */
         for (int w = 0; w < 2; w++) {
@@ -635,5 +778,20 @@ void coop_ally_tick(struct ppu_context* c, uint32_t hero, uint32_t cl)
         if (g_dop) { g_dop_cl = cl; g_dop_hero = hero; g_dop_t0 = g_dop_log_ms = ms_now(); g_dop_logs = 0; }
         return;
     }
-    if (g_dop_logs < 4 && ms_now() - g_dop_log_ms > 2000u) { g_dop_log_ms = ms_now(); g_dop_logs++; dop_log(cl); }
+    if (!g_rigid_off) dop_rigid_tick(cl);
+    if (g_dop_logs < (getenv("PS3RECOMP_COOP_P2_RIGLOG") ? 40 : 4) && ms_now() - g_dop_log_ms > (getenv("PS3RECOMP_COOP_P2_RIGLOG") ? 500u : 2000u)) { g_dop_log_ms = ms_now(); g_dop_logs++; dop_log(cl); }
+}
+
+/* Once a frame after the world update (coop.c's render-driver hook): the head and face joints of the ally
+ * body take the final skin matrix (pose buffer, 48 B a joint) of the Cole joint they ride, so the head moves
+ * rigidly with Cole's neck, in the frame being drawn. The pose buffer the renderer reads is the one of the
+ * current slot (obj+0x11E: +0x238 + slot*0x60), written by each object's job during the update. */
+void coop_ally_frame(void)
+{
+    if (!g_dop || !g_nhead || !g_dop_cl || !ok(g_dop, 0x1CF0) || rd32(g_dop) != VT_DOP || !ok(g_dop_cl, 0x400)) return;
+    const int sd = (int8_t)vm_base[g_dop + 0x11E], sc = (int8_t)vm_base[g_dop_cl + 0x11E];
+    if (sd < 0 || sd > 1 || sc < 0 || sc > 1) return;
+    const uint32_t bd = rd32(g_dop + 0x238 + 0x60 * (uint32_t)sd), bc = rd32(g_dop_cl + 0x238 + 0x60 * (uint32_t)sc);
+    if (!ok(bd, 48 * g_ally_nj) || !ok(bc, 48 * g_cole_nj)) return;
+    for (uint32_t i = 0; i < g_nhead; i++) memcpy(vm_base + bd + 48 * g_head[i].aj, vm_base + bc + 48 * g_head[i].cj, 48);
 }

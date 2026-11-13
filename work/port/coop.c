@@ -1873,6 +1873,7 @@ static int on_uno_draw(ppu_context* x)
 static int on_render_driver(ppu_context* c)
 {
     if (t_in_rdrv || coop_tid() != g_game_tid || (uint32_t)c->gpr[3] != RMGR) return 0;
+    coop_ally_frame();   /* the ally body's head, after the update (ALLIES.md 10.8) */
     const int remote = g_remote_on && !g_split_on && !g_alt_broken && cv_host_alternate();
     if (remote != g_remote_alt) {
         g_remote_alt = remote;

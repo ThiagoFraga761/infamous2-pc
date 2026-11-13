@@ -414,7 +414,7 @@ tronco seguindo o clone enquanto anda; sem T-pose, sem travar, 89 mapas, ~120 qu
 outras 2 instâncias rodando.
 
 Defeitos que sobram:
-- **cabeça esticada** para cima: as juntas da cabeça copiam o *frame* da junta do pescoço do Cole, não
+- ~~**cabeça esticada**~~ (resolvido em 10.8). Histórico: as juntas da cabeça copiam o *frame* da junta do pescoço do Cole, não
   o deslocamento. Tentei pôr no mapa a matriz `O = B_cole * B_aliado⁻¹` (`PS3RECOMP_COOP_P2_RIGID=1` e
   `t`, as duas ordens de linha): as duas viram polígonos pretos enormes. A composição do `vf33` com a
   matriz do mapa (`+0x10..+0x4F`, identidade por padrão, translação em `+0x40`) não está decodificada.
@@ -458,3 +458,44 @@ desenham (glob em `[+0x128]+0x54`) além do próprio `CHero` (17 globs) e do HUD
 na cadeia de pais (`+0x1C`, até 8 níveis): 6 objetos. Esconder só os filhos diretos deixava o Amp
 (`runs/allyanim_zeke_131725_446698`). Depois: Zeke sem o Amp nas costas,
 `runs/allyanim_zeke_131945_467233/zeke_no_amp.png`. Os `CSwoosh` ficam (só aparecem com golpe).
+
+### 10.8 A cabeça: cópia da matriz de skin depois do update [código + medido + testado]
+
+**Como o `vf33` aplica a matriz do mapa** (sonda `PS3RECOMP_COOP_P2_MAPTEST`: `+0x40 = (10,20,30)` num
+mapa): o alvo ficou na origem + (10,20,30) exatos, sem rotação. Ou seja, `alvo = origem * M` em
+vetores-linha, **M em espaço de mundo, aplicada depois** (`+0x10/+0x20/+0x30` eixos, `+0x40`
+translação). Um deslocamento rígido `O` no espaço da junta (`O = B_cole * B_aliado⁻¹`) precisa de
+`M = S⁻¹ * O * S`, que depende da pose `S` do quadro.
+
+O que foi tentado e medido:
+
+| Tentativa | Resultado |
+|---|---|
+| `M` constante (`RIGID` antigo, as duas ordens) | polígonos pretos enormes |
+| `M` reescrita por quadro no `puppet_tick` | parado: exato (erro 0,1 cm); correndo: 20..70 cm de atraso |
+| idem, com extrapolação de 1 e 2 quadros | 13 cm / pior; o `puppet_tick` roda ~25 vezes por quadro (contador de quadro `0x9BFC74`), agora só 1 |
+| sobrescrever o bind inverso do aliado (`PS3RECOMP_COOP_P2_RIGLAG=-2`) | estica igual: o `vf33` usa o bind do próprio rig no cálculo |
+| cópia da **matriz de skin final** depois do update (padrão) | sem atraso; cabeça no lugar |
+
+**O padrão**: `coop_ally_frame()`, chamado no começo do hook do render driver do `coop.c`
+(`0x2D07CC`, depois do update do mundo e antes de desenhar), copia para o buffer de pose do corpo
+(slot atual `+0x238 + slot*0x60`, 48 B por junta, o que o renderer lê) a matriz de skin da junta do Cole
+que cada junta "do tronco" monta: skin do aliado = skin do Cole, logo os vértices andam com o delta do
+Cole desde o bind dele. Isso vale para as juntas com `|y| < 30` no bind do aliado (quadril, coluna,
+pescoço, cabeça, rosto, pés: 37 no Zeke). Os braços continuam com a cópia de matriz do `vf33`
+(o aliado tem o braço em T no bind e o Cole em A; com skin copiado o braço fica aberto:
+`PS3RECOMP_COOP_P2_SKIN=all`, `runs/allyanim_zeke_133913_625073`).
+
+Misturar as duas convenções em juntas vizinhas é o que esticava: com só a cabeça (24 juntas) copiando
+skin e o pescoço copiando matriz, o pescoço ainda puxava a malha (`PS3RECOMP_COOP_P2_SKIN=head`,
+`runs/allyanim_zeke_133758_617264`).
+
+Resultado: `runs/allyanim_zeke_134024_635073/zeke_head_zoom.png` (Zeke de costas andando, cabeça e
+cabelo no lugar, braços para baixo) e `zeke_head_sheet.png`.
+
+Limite: só existe quando o hook do render driver está ligado (tela dividida ou stream para o amigo, ou
+seja, quando o P2 tem câmera). Sem ele as juntas do tronco ficam com a cópia de matriz (cabeça esticada).
+
+Variáveis: `PS3RECOMP_COOP_P2_SKIN=all|head`, `PS3RECOMP_COOP_P2_RIGLAG` (`-2` bind, `0..3` mapa
+por quadro), `PS3RECOMP_COOP_P2_RIGLOG=1` (sonda de atraso), `PS3RECOMP_COOP_P2_HEAD=free` (juntas da
+cabeça sem mapa), `PS3RECOMP_COOP_P2_MAPTEST=1`.

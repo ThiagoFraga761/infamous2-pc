@@ -58,6 +58,10 @@ void coop_ally_swap_out(void);
  * Cole clone's pose (ALLIES.md 10); made once per clone, unspawned when the clone goes. */
 void coop_ally_tick(struct ppu_context* c, uint32_t hero, uint32_t cl);
 
+/* Once a frame after the world update, before drawing (coop.c's render-driver hook): the ally body's head
+ * joints take Cole's neck skin matrix (ALLIES.md 10.8). No guest calls. */
+void coop_ally_frame(void);
+
 #ifdef __cplusplus
 }
 #endif
