@@ -44,7 +44,9 @@ run_one() {   # variant, then NAME=value...
         PS3RECOMP_POST_AA=smaa PS3RECOMP_FPS_LIMIT=0 "$@" \
         timeout -k 5 "$TMAX" "$WORK/port/build-vk/MyGameRecomp" disc/PS3_GAME/USRDIR/EBOOT.elf > "$d/game.log" 2>&1 ) &
     local tp=$!
-    ( sleep "$TURN_AT"; echo "RX=$TURN" > "$pf"; sleep "$TURN_S"; : > "$pf" ) &
+    # PAD="LY=0" (any pad-file line, e.g. run forward) for PAD_S seconds at
+    # TURN_AT instead of the camera turn.
+    ( sleep "$TURN_AT"; echo "${PAD:-RX=$TURN}" > "$pf"; sleep "${PAD_S:-$TURN_S}"; : > "$pf" ) &
     wait $tp
     grep -a "rsx fps\] [0-9]" "$d/game.log" | awk '{printf "%s ", int($3)} END {print ""}' > "$d/fps.txt"
     grep -a "rsx fps\] [0-9]" "$d/game.log" | awk 'NR>=12 {s+=$3;n++} END {if (n) printf "steady %.1f\n", s/n}' >> "$d/fps.txt"
@@ -69,7 +71,7 @@ for v in "${VARIANTS[@]}"; do
     [ -n "${LOCK_MODE:-}" ] && mode=$LOCK_MODE   # -s: a picture comparison, not a frame-rate number
     wait_slot
     # flock re-enters this script for one variant; EXTRA_ENV adds variables to every run.
-    export -f run_one wait_slot; export OUT WORK SRC TMAX TURN TURN_AT TURN_S SHOT_EVERY
+    export -f run_one wait_slot; export OUT WORK SRC TMAX TURN TURN_AT TURN_S SHOT_EVERY PAD PAD_S
     flock $mode /tmp/infamous-perf.lock bash -c 'wait_slot; run_one "$@"' _ "$v" "${args[@]}" ${EXTRA_ENV:-}
 done
 echo "$OUT"

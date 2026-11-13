@@ -22,8 +22,19 @@ layout(set = 0, binding = 3, std140) uniform Params {
     vec4  zconv;         // view depth = |z_b / (ndc_z * z_s - z_a)|; .w 1 when the camera is known
     vec4  enc;           // near, far: the depth handed on is D3D's f(z-n)/(z(f-n))
     ivec4 size;          // render w, h; depth image w, h
-    vec4  dmap;          // render pixel -> depth image pixel, x and y
+    vec4  dmap;          // render pixel -> depth image pixel, x and y; .z 1 when pre/post below hold the HUD's snapshot
+    ivec4 nobj;          // .x objects below
+    // Objects that moved on their own: guest NDC rect (x0, y0, x1, y1), depth
+    // range (.xy) and their own reprojection, nearest first.
+    vec4  obj_rect[16];
+    vec4  obj_z[16];
+    mat4  obj_m[16];
 } P;
+// The display buffer before the HUD and as presented: where they differ the
+// HUD drew, and it wrote the scene's depth there (the power meter does) --
+// that depth is no surface of the scene, so the far plane stands in for it.
+layout(set = 0, binding = 4) uniform texture2D u_pre;
+layout(set = 0, binding = 5) uniform texture2D u_post;
 
 void main()
 {
@@ -32,7 +43,11 @@ void main()
     const vec2 uv = (vec2(p) + 0.5) / vec2(P.size.xy);
     const vec2 host = uv * 2.0 - 1.0;
     const ivec2 dp = clamp(ivec2((vec2(p) + 0.5) * P.dmap.xy), ivec2(0), P.size.zw - 1);
-    const float d = texelFetch(u_depth, dp, 0).r;
+    float d = texelFetch(u_depth, dp, 0).r;
+    if (P.dmap.z > 0.5) {
+        const vec3 dc = abs(texelFetch(u_pre, p, 0).rgb - texelFetch(u_post, p, 0).rgb);
+        if (max(dc.r, max(dc.g, dc.b)) > 2.5 / 255.0) d = 1.0;
+    }
 
     vec3 g;
     g.xy = (host - P.xf_trans.xy) / P.xf_scale.xy;
@@ -41,7 +56,15 @@ void main()
     vec2 mv = vec2(0.0);
     float enc = d;
     if (P.zconv.w > 0.5) {
-        const vec4 c = P.reproj * vec4(g, 1.0);
+        mat4 m = P.reproj;
+        for (int k = 0; k < P.nobj.x; k++) {
+            const vec4 r = P.obj_rect[k];
+            if (g.x >= r.x && g.x <= r.z && g.y >= r.y && g.y <= r.w && g.z >= P.obj_z[k].x && g.z <= P.obj_z[k].y) {
+                m = P.obj_m[k];
+                break;
+            }
+        }
+        const vec4 c = m * vec4(g, 1.0);
         if (c.w > 1e-6) {
             const vec2 prev = (c.xy / c.w) * P.xf_scale.xy + P.xf_trans_unj.xy;
             const vec2 cur = g.xy * P.xf_scale.xy + P.xf_trans_unj.xy;

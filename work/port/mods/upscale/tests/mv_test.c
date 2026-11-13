@@ -155,16 +155,18 @@ int main(void)
     float* zp = buffer(&zbuf, W * H * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
     uint16_t* mvp = buffer(&mvbuf, W * H * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     float* dp = buffer(&dbuf, W * H * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
-    float* u = buffer(&ubuf, 256, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+    float* u = buffer(&ubuf, 2048, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
 
     VkShaderModuleCreateInfo si = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = sizeof ups_mv_spv, .pCode = ups_mv_spv };
     VkShaderModule sm; pvkCreateShaderModule(dev, &si, NULL, &sm);
-    VkDescriptorSetLayoutBinding b[4] = {
+    VkDescriptorSetLayoutBinding b[6] = {
         { 0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
         { 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
         { 2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
-        { 3, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL } };
-    VkDescriptorSetLayoutCreateInfo lci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 4, .pBindings = b };
+        { 3, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+        { 4, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },   /* the HUD's pre/post: unused here */
+        { 5, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL } };
+    VkDescriptorSetLayoutCreateInfo lci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 6, .pBindings = b };
     VkDescriptorSetLayout dsl; pvkCreateDescriptorSetLayout(dev, &lci, NULL, &dsl);
     VkPipelineLayoutCreateInfo plci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &dsl };
     VkPipelineLayout pl; pvkCreatePipelineLayout(dev, &plci, NULL, &pl);
@@ -173,25 +175,29 @@ int main(void)
         .layout = pl };
     VkPipeline pipe;
     if (pvkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpi, NULL, &pipe)) { fprintf(stderr, "pipeline\n"); return 2; }
-    VkDescriptorPoolSize ps[3] = { { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1 }, { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2 }, { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1 } };
+    VkDescriptorPoolSize ps[3] = { { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 3 }, { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2 }, { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1 } };
     VkDescriptorPoolCreateInfo dpi = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1, .poolSizeCount = 3, .pPoolSizes = ps };
     VkDescriptorPool pool; pvkCreateDescriptorPool(dev, &dpi, NULL, &pool);
     VkDescriptorSetAllocateInfo dai = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = pool, .descriptorSetCount = 1, .pSetLayouts = &dsl };
     VkDescriptorSet set; pvkAllocateDescriptorSets(dev, &dai, &set);
-    VkDescriptorImageInfo ii[3] = { { 0, zview, VK_IMAGE_LAYOUT_GENERAL }, { 0, mvview, VK_IMAGE_LAYOUT_GENERAL }, { 0, dview, VK_IMAGE_LAYOUT_GENERAL } };
-    VkDescriptorBufferInfo bi = { ubuf, 0, 256 };
-    VkWriteDescriptorSet wr[4];
-    for (uint32_t i = 0; i < 4; i++)
+    VkDescriptorImageInfo ii[6] = { { 0, zview, VK_IMAGE_LAYOUT_GENERAL }, { 0, mvview, VK_IMAGE_LAYOUT_GENERAL }, { 0, dview, VK_IMAGE_LAYOUT_GENERAL },
+                                    { 0, 0, VK_IMAGE_LAYOUT_GENERAL }, { 0, zview, VK_IMAGE_LAYOUT_GENERAL }, { 0, zview, VK_IMAGE_LAYOUT_GENERAL } };
+    VkDescriptorBufferInfo bi = { ubuf, 0, 2048 };
+    VkWriteDescriptorSet wr[6];
+    for (uint32_t i = 0; i < 6; i++)
         wr[i] = (VkWriteDescriptorSet){ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = i, .descriptorCount = 1,
-            .descriptorType = b[i].descriptorType, .pImageInfo = i < 3 ? &ii[i] : NULL, .pBufferInfo = i == 3 ? &bi : NULL };
-    pvkUpdateDescriptorSets(dev, 4, wr, 0, NULL);
+            .descriptorType = b[i].descriptorType, .pImageInfo = i != 3 ? &ii[i] : NULL, .pBufferInfo = i == 3 ? &bi : NULL };
+    pvkUpdateDescriptorSets(dev, 6, wr, 0, NULL);
     VkCommandPoolCreateInfo cpci = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = qf };
     VkCommandPool cpool; pvkCreateCommandPool(dev, &cpci, NULL, &cpool);
 
     int fails = 0;
-    /* layout 0 row-vector (as inFAMOUS stores it), 1 column-vector; viewport y down or up. */
-    for (int cs = 0; cs < 4; cs++) {
-        const int rowv = !(cs & 1), yflip = cs >> 1;
+    /* layout 0 row-vector (as inFAMOUS stores it), 1 column-vector; viewport y down or up.
+     * Case 4: case 0 plus an object that moved on its own (a region with its
+     * own reprojection, as the mod finds for Cole). */
+    for (int cs = 0; cs < 5; cs++) {
+        const int obj = cs == 4;
+        const int rowv = !(cs & 1) || obj, yflip = obj ? 0 : cs >> 1;
         const double tan_y = tan(0.5 * 1.05), tan_x = tan_y * 16.0 / 9.0, zn = 0.5, zf = 2000.0;
         const double eye0[3] = { 100.0, 20.0, -300.0 }, eye1[3] = { 100.6, 20.1, -300.4 };   /* moved */
         float r0[16], r1[16], pm[16];
@@ -212,6 +218,11 @@ int main(void)
         const double nz = ups_view_depth(z1, 0.0, xf[2], xf[6]), fz = ups_view_depth(z1, 1.0, xf[2], xf[6]);
         /* The surface: per pixel, a view depth; its world point; its depth value. */
         m4 inv1; m4_inv(&c1, &inv1);
+        /* The object went +delta (world units) since the previous frame. */
+        static const double orect[4] = { -0.5, -0.5, 0.0, 0.5 }, delta[3] = { 1.5, -0.8, 0.6 };
+        m4 tback = { { 1,0,0,0, 0,1,0,0, 0,0,1,0, -delta[0],-delta[1],-delta[2],1 } };
+        const m4 c0t = m4_mul(&c0, &tback), objm = m4_mul(&c0t, &inv1);
+        uint32_t nobj_px = 0;
         static double want[W * H][2], wdep[W * H];
         for (uint32_t y = 0; y < H; y++)
             for (uint32_t x = 0; x < W; x++) {
@@ -225,13 +236,15 @@ int main(void)
                 const double g[4] = { gx, gy, gz, 1.0 };
                 double wp[4], p0[4];
                 apply(&inv1, g, wp);
+                const int in_obj = obj && gx >= orect[0] && gx <= orect[2] && gy >= orect[1] && gy <= orect[3];
+                if (in_obj) { for (int k = 0; k < 3; k++) wp[k] -= delta[k] * wp[3]; nobj_px++; }
                 apply(&c0, wp, p0);
                 const double ph[2] = { p0[0] / p0[3] * xf[0] + xf[4], p0[1] / p0[3] * xf[1] + xf[5] };
                 want[y * W + x][0] = (ph[0] - (hx - jnx)) * 0.5;
                 want[y * W + x][1] = (ph[1] - (hy - jny)) * 0.5;
                 wdep[y * W + x] = fz * (vz - nz) / (vz * (fz - nz));
             }
-        memset(u, 0, 256);
+        memset(u, 0, 2048);
         memcpy(u, reproj, 64);
         u[16] = (float)xf[0]; u[17] = (float)xf[1]; u[18] = (float)xf[2];
         u[20] = (float)(xf[4] + jnx); u[21] = (float)(xf[5] + jny); u[22] = (float)xf[6];
@@ -240,6 +253,12 @@ int main(void)
         u[32] = (float)nz; u[33] = (float)fz;
         int32_t* sz = (int32_t*)(u + 36); sz[0] = W; sz[1] = H; sz[2] = W; sz[3] = H;
         u[40] = 1.0f; u[41] = 1.0f;
+        if (obj) {   /* nobj at int 44, rects at 48, depth ranges at 112, matrices at 176 */
+            ((int32_t*)u)[44] = 1;
+            for (int k = 0; k < 4; k++) u[48 + k] = (float)orect[k];
+            u[112] = -10.0f; u[113] = 10.0f;
+            for (int k = 0; k < 16; k++) u[176 + k] = (float)objm.m[k];
+        }
 
         VkCommandBuffer cb;
         VkCommandBufferAllocateInfo cai = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = cpool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1 };
@@ -288,6 +307,7 @@ int main(void)
             maxd = de > maxd ? de : maxd;
         }
         const int ok = maxe < 0.05 && maxd < 1e-4;
+        if (obj) printf("case %d: an object moving on its own over %u pixels\n", cs, nobj_px);
         printf("case %d (%s-vector projection, viewport y %s): vectors up to %.2f px, error max %.4f px mean %.5f px; "
                "depth error max %.2e -> %s\n", cs, rowv ? "row" : "column", yflip ? "up" : "down", maxmv, maxe, sume / (W * H),
                maxd, ok ? "ok" : "FAIL");

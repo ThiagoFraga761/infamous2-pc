@@ -238,18 +238,96 @@ void ups_set_render_size(uint32_t w, uint32_t h)
  * candidate each; the moving ones (Cole, cars) disagree, so the candidate
  * nearest all the others (the medoid, on a few test points) is the camera.
  * Frame-synced by construction: no guest memory, no timing. */
-#define UPS_WVP_MAX 64
-typedef struct { uint64_t key; m4 m; } ups_wvp;
+#define UPS_WVP_MAX 256
+typedef struct {
+    uint64_t key, key2, prog, base; m4 m;
+    /* Sampled when the draw moved unlike last frame's camera: its vertices'
+     * clip positions now, for its screen region. */
+    uint32_t ns; float clip[32][4];
+} ups_wvp;
+static float s_last_cam[16];   /* last frame's camera reprojection, for "moved on its own?" */
+static int s_have_last_cam;
+static int s_obj_mv = 0;      /* PS3RECOMP_TU_OBJECT_MV=1: objects' own motion too (experimental, off) */
+
 static ups_wvp s_wvp[2][UPS_WVP_MAX];
 static uint32_t s_nwvp[2], s_wcur;
+static uint64_t s_wvp_seen, s_wvp_nonlin, s_wvp_by_key, s_wvp_by_key2;
+/* Diagnostics of the "moved on its own" test: compared, over 0.001/0.004/0.02/0.1
+ * NDC, sampled (3+ vertices), and the largest difference seen. */
+static uint64_t s_od_cmp, s_od_over[4], s_od_sampled, s_od_nosample;
+static double s_od_max;
+static uint64_t s_od_max_prog;
+static float s_od_max_at[2];
+/* The previous frame's entry for this draw: the same key, else the only
+ * one with the same program and count (a buffer rewritten every frame). */
+static const ups_wvp* ups_wvp_prev(const ups_wvp* w, uint32_t prev)
+{
+    const ups_wvp* by2 = NULL;
+    int n2 = 0;
+    for (uint32_t j = 0; j < s_nwvp[prev]; j++) {
+        const ups_wvp* p = &s_wvp[prev][j];
+        if (p->key == w->key) return p;
+        if (w->key2 && p->key2 == w->key2) { by2 = p; n2++; }
+    }
+    return n2 == 1 ? by2 : NULL;
+}
+
+/* Where five test points (guest NDC) land through a reprojection, flattened. */
+static int ups_probe(const double* m, double out[10])
+{
+    static const double T[5][3] = { { -0.5, -0.5, 0.5 }, { 0.5, -0.5, 0.5 }, { 0.0, 0.0, 0.9 }, { -0.5, 0.5, 0.99 }, { 0.5, 0.5, 0.2 } };
+    for (int t = 0; t < 5; t++) {
+        double p[4];
+        for (int r = 0; r < 4; r++) p[r] = m[r] * T[t][0] + m[4 + r] * T[t][1] + m[8 + r] * T[t][2] + m[12 + r];
+        if (!(p[3] > 1e-9) || !isfinite(p[0]) || !isfinite(p[1])) return 0;
+        out[t * 2] = p[0] / p[3]; out[t * 2 + 1] = p[1] / p[3];
+    }
+    return 1;
+}
+/* The largest difference between two probe sets, in NDC. */
+static double ups_probe_diff(const double a[10], const double b[10])
+{
+    double d = 0.0;
+    for (int k = 0; k < 10; k++) d = fmax(d, fabs(a[k] - b[k]));
+    return d;
+}
 static int s_cam_src_wvp = 1;
+
+/* Which draws to read (each costs five runs of its vertex program on the
+ * CPU, on the drain thread): the first 48 of the frame, for the camera;
+ * every draw whose program has moved on its own before (characters, cars);
+ * and a rotating slice of the rest, so a new mover is found within a few
+ * dozen frames. */
+#define UPS_MOVER_PROGS 64
+static uint64_t s_mover_prog[UPS_MOVER_PROGS];
+static uint32_t s_n_mover_prog, s_frame_draw, s_frame_no;
+static int ups_is_mover_prog(uint64_t prog)
+{
+    for (uint32_t i = 0; i < s_n_mover_prog; i++) if (s_mover_prog[i] == prog) return 1;
+    return 0;
+}
+static int ups_wvp_want(const rsx_ups_draw* d)
+{
+    const uint32_t i = s_frame_draw++;
+    if (i < 48u) return 1;
+    if (!s_obj_mv) return i < 64u;   /* the camera needs no more */
+    if (d->prog && ups_is_mover_prog(d->prog)) return 1;
+    /* Two frames in a row, so the second can match the first. */
+    return ((d->key2 >> 7) % 61u) == ((s_frame_no >> 1) % 61u);
+}
 
 static void ups_wvp_note(const rsx_ups_draw* d)
 {
     ups_wvp* list = s_wvp[s_wcur];
     uint32_t* n = &s_nwvp[s_wcur];
     if (*n >= UPS_WVP_MAX || !d->eval_pos || !d->key) return;
-    for (uint32_t i = 0; i < *n; i++) if (list[i].key == d->key) return;
+    /* The same buffers drawn again (instances of one mesh: lamp posts, cars)
+     * are told apart by their order in the frame -- matching the first
+     * instance now with another one last frame looks like a large motion. */
+    uint64_t key = d->key, occ = 0;
+    for (uint32_t i = 0; i < *n; i++) if (list[i].base == d->key) occ++;
+    if (occ) key ^= occ * 0x9E3779B97F4A7C15ull;
+    s_wvp_seen++;
     static const float in[5][4] = { { 0, 0, 0, 1 }, { 1, 0, 0, 1 }, { 0, 1, 0, 1 }, { 0, 0, 1, 1 }, { 1, 1, 1, 1 } };
     float o[5][4];
     for (int k = 0; k < 5; k++) if (!d->eval_pos(in[k], o[k])) return;
@@ -259,14 +337,44 @@ static void ups_wvp_note(const rsx_ups_draw* d)
         const double want = (double)o[1][r] + o[2][r] + o[3][r] - 2.0 * o[0][r];
         const double err = fabs(want - o[4][r]);
         mag += fabs(o[4][r]);
-        if (!(err <= 1e-3 * (fabs(want) + 1.0))) return;
+        if (!(err <= 1e-3 * (fabs(want) + 1.0))) { s_wvp_nonlin++; return; }
     }
     if (!(mag > 0.0) || !isfinite(mag)) return;
     ups_wvp* w = &list[(*n)++];
-    w->key = d->key;
+    w->base = d->key;
+    w->key = key;
+    w->key2 = d->key2;
+    w->prog = d->prog;
+    w->ns = 0;
     for (int r = 0; r < 4; r++) {
         for (int c = 0; c < 3; c++) w->m.m[c * 4 + r] = (double)o[c + 1][r] - o[0][r];
         w->m.m[12 + r] = o[0][r];
+    }
+    /* Moved on its own? Its reprojection against last frame's camera; only
+     * those get their vertices sampled (32 through the vertex program). */
+    if (!s_obj_mv || !s_have_last_cam || !d->sample_clip) return;
+    const ups_wvp* p = ups_wvp_prev(w, s_wcur ^ 1u);
+    if (!p) return;
+    m4 inv;
+    if (!m4_inv(&w->m, &inv)) return;
+    const m4 r = m4_mul(&p->m, &inv);
+    double a[10], b[10], cam[16];
+    for (int i = 0; i < 16; i++) cam[i] = s_last_cam[i];
+    if (!ups_probe(r.m, a) || !ups_probe(cam, b)) return;
+    const double dd = ups_probe_diff(a, b);
+    s_od_cmp++;
+    static const double lim[4] = { 0.001, 0.004, 0.02, 0.1 };
+    for (int k = 0; k < 4; k++) if (dd > lim[k]) s_od_over[k]++;
+    if (dd > s_od_max && dd < 10.0) {
+        s_od_max = dd; s_od_max_prog = d->prog;
+        s_od_max_at[0] = o[0][3] > 1e-6f ? o[0][0] / o[0][3] : 9.f;
+        s_od_max_at[1] = o[0][3] > 1e-6f ? o[0][1] / o[0][3] : 9.f;
+    }
+    /* Over 0.25 NDC (an eighth of the screen) in one frame: not one object's
+     * motion but two different draws matched; left with the camera's. */
+    if (dd > 0.004 && dd < 0.25) {
+        w->ns = d->sample_clip(w->clip, 32);
+        if (w->ns >= 3) s_od_sampled++; else s_od_nosample++;
     }
 }
 
@@ -280,11 +388,13 @@ static int ups_wvp_reproj(float out[16], uint32_t* used)
     static const double T[5][3] = { { -0.5, -0.5, 0.5 }, { 0.5, -0.5, 0.5 }, { 0.0, 0.0, 0.9 }, { -0.5, 0.5, 0.99 }, { 0.5, 0.5, 0.2 } };
     uint32_t n = 0;
     for (uint32_t i = 0; i < s_nwvp[cur]; i++)
-        for (uint32_t j = 0; j < s_nwvp[prev]; j++) {
-            if (s_wvp[prev][j].key != s_wvp[cur][i].key) continue;
+        for (uint32_t once = 0; once < 1u; once++) {
+            const ups_wvp* p = ups_wvp_prev(&s_wvp[cur][i], prev);
+            if (!p) break;
+            if (p->key == s_wvp[cur][i].key) s_wvp_by_key++; else s_wvp_by_key2++;
             m4 inv;
             if (!m4_inv(&s_wvp[cur][i].m, &inv)) break;
-            cand[n] = m4_mul(&s_wvp[prev][j].m, &inv);
+            cand[n] = m4_mul(&p->m, &inv);
             int ok = 1;
             for (int t = 0; t < 5 && ok; t++) {
                 double p[4];
@@ -310,6 +420,54 @@ static int ups_wvp_reproj(float out[16], uint32_t* used)
     return 1;
 }
 
+/* The objects that moved unlike the camera this frame, nearest first. */
+static void ups_wvp_objects(const float cam[16], ups_frame* f)
+{
+    const uint32_t cur = s_wcur, prev = cur ^ 1u;
+    double pc[10], camd[16];
+    for (int i = 0; i < 16; i++) camd[i] = cam[i];
+    if (!ups_probe(camd, pc)) return;
+    f->n_obj = 0;
+    for (uint32_t i = 0; i < s_nwvp[cur] && f->n_obj < UPS_MAX_OBJ; i++) {
+        const ups_wvp* w = &s_wvp[cur][i];
+        if (w->ns < 3) continue;
+        for (uint32_t once = 0; once < 1u; once++) {
+            const ups_wvp* p = ups_wvp_prev(w, prev);
+            if (!p) break;
+            m4 inv;
+            if (!m4_inv(&w->m, &inv)) break;
+            const m4 r = m4_mul(&p->m, &inv);
+            double pr[10];
+            if (!ups_probe(r.m, pr)) break;
+            const double od = ups_probe_diff(pr, pc);
+            if (od <= 0.004 || od >= 0.25) break;
+            float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f, z0 = 1e9f, z1 = -1e9f;
+            for (uint32_t k = 0; k < w->ns; k++) {
+                const float* c = w->clip[k];
+                if (!(c[3] > 1e-6f)) continue;
+                const float x = c[0] / c[3], y = c[1] / c[3], z = c[2] / c[3];
+                x0 = fminf(x0, x); x1 = fmaxf(x1, x); y0 = fminf(y0, y); y1 = fmaxf(y1, y); z0 = fminf(z0, z); z1 = fmaxf(z1, z);
+            }
+            if (x1 < x0 || x1 < -1.2f || x0 > 1.2f || y1 < -1.2f || y0 > 1.2f) break;
+            /* 32 vertices miss the extremes: 10% of the size around, and some depth. */
+            const float mx = 0.1f * (x1 - x0) + 0.01f, my = 0.1f * (y1 - y0) + 0.01f, mz = 0.1f * (z1 - z0) + 0.0005f;
+            if (w->prog && !ups_is_mover_prog(w->prog))
+                s_mover_prog[s_n_mover_prog++ % UPS_MOVER_PROGS] = w->prog;
+            if (s_n_mover_prog > UPS_MOVER_PROGS) s_n_mover_prog = UPS_MOVER_PROGS;
+            const uint32_t o = f->n_obj++;
+            f->obj[o].rect[0] = x0 - mx; f->obj[o].rect[1] = y0 - my; f->obj[o].rect[2] = x1 + mx; f->obj[o].rect[3] = y1 + my;
+            f->obj[o].z[0] = z0 - mz; f->obj[o].z[1] = z1 + mz;
+            for (int q = 0; q < 16; q++) f->obj[o].m[q] = (float)r.m[q];
+            break;
+        }
+    }
+    /* Nearest first: the shader takes the first region that holds a pixel. */
+    for (uint32_t a = 1; a < f->n_obj; a++)
+        for (uint32_t b = a; b > 0 && f->obj[b].z[0] < f->obj[b - 1].z[0]; b--) {
+            __typeof__(f->obj[0]) t = f->obj[b]; f->obj[b] = f->obj[b - 1]; f->obj[b - 1] = t;
+        }
+}
+
 /* ---- the drain side: jitter and the scene of each frame -------------------- */
 #define UPS_CAND 8
 static struct {
@@ -324,6 +482,7 @@ static struct {
     uint32_t jittered;             /* draws given the jitter this frame */
     uint32_t draws;                /* every draw this frame */
     uint64_t wvp_used;             /* draws matched across frames for the camera, for the log */
+    uint64_t obj_n;                /* moving objects given their own motion, for the log */
     uint32_t scene_draws;          /* draws that went to a candidate scene depth */
     int      snap_asked;           /* the HUD's snapshot was asked for this frame */
     uint32_t snap_surface, snap_tex;
@@ -405,7 +564,8 @@ static uint32_t ups_draw(const rsx_ups_draw* d, float xf[8])
         D.cand_n[i]++;
     }
     D.scene_draws++;
-    if (s_cam_src_wvp && d->depth_write && (!D.jit_zeta || d->zeta == D.jit_zeta)) ups_wvp_note(d);
+    if (s_cam_src_wvp && d->depth_write && (!D.jit_zeta || d->zeta == D.jit_zeta) && ups_wvp_want(d))
+        ups_wvp_note(d);
     /* Not the HUD's own 3D bits (the minimap, the meters): they test the
      * scene's depth but draw into the display buffer, where nothing is 3D. */
     if (d->zeta == D.jit_zeta && (D.jndc_x != 0.0f || D.jndc_y != 0.0f) && !ups_is_presented(d->color) &&
@@ -479,6 +639,10 @@ static void ups_present(uint32_t surface, uint32_t w, uint32_t h)
         float re[16];
         if (ups_wvp_reproj(re, &used)) {
             memcpy(f.reproj, re, sizeof re);
+            ups_wvp_objects(re, &f);
+            memcpy(s_last_cam, re, sizeof re);
+            s_have_last_cam = 1;
+            D.obj_n += f.n_obj;
             if (!f.has_cam) {   /* depth conversion still needs the CView's projection */
                 f.reset = 1;
             }
@@ -489,6 +653,8 @@ static void ups_present(uint32_t surface, uint32_t w, uint32_t h)
     }
     s_wcur ^= 1u;
     s_nwvp[s_wcur] = 0;
+    s_frame_draw = 0;
+    s_frame_no++;
     if (f.scene && f.zeta != D.prev_zeta) f.reset = 1;
     D.prev_zeta = f.scene ? f.zeta : 0u;
     ups_frame_push(&f);
@@ -508,11 +674,23 @@ static void ups_present(uint32_t surface, uint32_t w, uint32_t h)
         D.log_jit += D.jittered;
         if (++D.log_frames == 600u) {
             fprintf(stderr, "[upscale] 600 frames: scene depth %u (%u draws at %ux%u), %.0f jittered draws a frame, "
-                    "camera %s (%.1f draws matched a frame), jitter (%.3f, %.3f), near %.3f far %.1f\n",
+                    "camera %s (%.1f draws matched, %.1f moving objects a frame), jitter (%.3f, %.3f), near %.3f far %.1f\n",
                     f.zeta, best < UPS_CAND ? D.cand_n[best] : 0u, D.scene_w, D.scene_h,
-                    (double)D.log_jit / 600.0, f.has_cam ? "yes" : "no", (double)D.wvp_used / 600.0,
+                    (double)D.log_jit / 600.0, f.has_cam ? "yes" : "no", (double)D.wvp_used / 600.0, (double)D.obj_n / 600.0,
                     f.jx, f.jy, f.near_z, f.far_z);
-            D.log_frames = 0; D.log_jit = 0; D.wvp_used = 0;
+            fprintf(stderr, "[upscale] per frame: %.1f depth-writing draws looked at, %.1f not linear in the position "
+                    "(skinned on the GPU), matched by buffer %.1f, by program and count %.1f\n",
+                    s_wvp_seen / 600.0, s_wvp_nonlin / 600.0, s_wvp_by_key / 600.0, s_wvp_by_key2 / 600.0);
+            if (s_obj_mv)
+                fprintf(stderr, "[upscale] own motion per frame: %.1f compared, over 0.001/0.004/0.02/0.1 NDC %.1f/%.1f/%.1f/%.1f, "
+                        "sampled %.1f, no vertices %.1f; largest %.4f (program %016llx, origin at %.2f, %.2f)\n",
+                        s_od_cmp / 600.0, s_od_over[0] / 600.0, s_od_over[1] / 600.0, s_od_over[2] / 600.0, s_od_over[3] / 600.0,
+                        s_od_sampled / 600.0, s_od_nosample / 600.0, s_od_max, (unsigned long long)s_od_max_prog,
+                        s_od_max_at[0], s_od_max_at[1]);
+            s_od_cmp = s_od_sampled = s_od_nosample = 0; s_od_max = 0.0;
+            memset(s_od_over, 0, sizeof s_od_over);
+            s_wvp_seen = s_wvp_nonlin = s_wvp_by_key = s_wvp_by_key2 = 0;
+            D.log_frames = 0; D.log_jit = 0; D.wvp_used = 0; D.obj_n = 0;
         }
     }
 
@@ -617,6 +795,8 @@ void upscale_mod_init(void)
     s_cam_at_flip = !(e && !strcmp(e, "setfov"));
     e = getenv("PS3RECOMP_TU_CAM_SRC");   /* wvp (default), cview, wvp_only */
     s_cam_src_wvp = !(e && !strcmp(e, "cview")) + (e && !strcmp(e, "wvp_only"));
+    e = getenv("PS3RECOMP_TU_OBJECT_MV");
+    s_obj_mv = e && e[0] == '1';
     e = getenv("PS3RECOMP_TU_CAM_TICKS");
     s_cam_ticks = e ? atoi(e) : 0;
     if (s_cam_ticks < 0 || s_cam_ticks > 3) s_cam_ticks = 0;

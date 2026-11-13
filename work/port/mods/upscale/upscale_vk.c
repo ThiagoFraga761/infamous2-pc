@@ -49,6 +49,7 @@ typedef struct { VkImage img; VkDeviceMemory mem; VkImageView view; VkFormat fmt
 typedef struct { VkBuffer buf; VkDeviceMemory mem; void* ptr; VkDeviceSize size; } ups_vbuf;
 
 #define UPS_SLOTS 3u
+#define UPS_UBO_BYTES 2048u   /* upscale_mv.comp's Params: 432 floats */
 typedef struct {
     VkCommandBuffer owner;
     VkDescriptorSet mv_set, dbg_set, hud_set;
@@ -296,14 +297,15 @@ static int ups_vk_init(const rsx_ups_vk_ctx* c)
         fprintf(stderr, "[upscale] off: the device lacks the storage-image formats the passes write\n");
         return -1;
     }
-    const VkDescriptorType mv_t[4] = { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-                                       VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER };
+    const VkDescriptorType mv_t[6] = { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                                       VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                                       VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE };
     const VkDescriptorType dbg_t[6] = { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
                                         VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
                                         VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER };
     const VkDescriptorType hud_t[4] = { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
                                         VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE };
-    if (ups_dsl(mv_t, 4, &V.mv_dsl) || ups_dsl(dbg_t, 6, &V.dbg_dsl) || ups_dsl(hud_t, 4, &V.hud_dsl) ||
+    if (ups_dsl(mv_t, 6, &V.mv_dsl) || ups_dsl(dbg_t, 6, &V.dbg_dsl) || ups_dsl(hud_t, 4, &V.hud_dsl) ||
         ups_pipeline(ups_hud_spv, sizeof ups_hud_spv, V.hud_dsl, 32, &V.hud_sm, &V.hud_pl, &V.hud_pipe) ||
         ups_pipeline(ups_mv_spv, sizeof ups_mv_spv, V.mv_dsl, 0, &V.mv_sm, &V.mv_pl, &V.mv_pipe) ||
         ups_pipeline(ups_debug_spv, sizeof ups_debug_spv, V.dbg_dsl, 32, &V.dbg_sm, &V.dbg_pl, &V.dbg_pipe)) {
@@ -311,7 +313,7 @@ static int ups_vk_init(const rsx_ups_vk_ctx* c)
         return -1;
     }
     const VkDescriptorPoolSize ps[4] = {
-        { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 8u * UPS_SLOTS }, { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 4u * UPS_SLOTS },
+        { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 10u * UPS_SLOTS }, { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 4u * UPS_SLOTS },
         { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, UPS_SLOTS }, { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, UPS_SLOTS } };
     VkDescriptorPoolCreateInfo pci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
                                        .maxSets = 3u * UPS_SLOTS, .poolSizeCount = 4, .pPoolSizes = ps };
@@ -325,7 +327,7 @@ static int ups_vk_init(const rsx_ups_vk_ctx* c)
                                      .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2 };
         if (pvkCreateQueryPool(V.dev.device, &qi, NULL, &V.slot[i].qp) != VK_SUCCESS) V.slot[i].qp = VK_NULL_HANDLE;
         if (pvkAllocateDescriptorSets(V.dev.device, &ai, s) != VK_SUCCESS ||
-            ups_buf(&V.slot[i].ubo, 256, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT) ||
+            ups_buf(&V.slot[i].ubo, UPS_UBO_BYTES, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT) ||
             ups_buf(&V.slot[i].stats, 64, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT))
             return -1;
         V.slot[i].mv_set = s[0]; V.slot[i].dbg_set = s[1]; V.slot[i].hud_set = s[2];
@@ -561,7 +563,7 @@ static int ups_vk_scale_frame(const rsx_ups_vk_ctx* c, rsx_ups_vk_out* out)
     /* 2. Motion vectors and depth. */
     {
         float* u = (float*)sl->ubo.ptr;
-        memset(u, 0, 256);
+        memset(u, 0, UPS_UBO_BYTES);
         for (int i = 0; i < 16; i++) u[i] = f->has_cam ? f->reproj[i] : (i % 5 == 0 ? 1.0f : 0.0f);
         const float jnx = 2.0f * f->jx / (float)sw, jny = 2.0f * f->jy / (float)sh;
         u[16] = f->xf[0] != 0.0f ? f->xf[0] : 1.0f; u[17] = f->xf[1] != 0.0f ? f->xf[1] : 1.0f;
@@ -575,20 +577,31 @@ static int ups_vk_scale_frame(const rsx_ups_vk_ctx* c, rsx_ups_vk_out* out)
         const uint32_t fgw = c->gw ? c->gw : sw, fgh = c->gh ? c->gh : sh;
         u[40] = (float)fgw / (float)sw * (float)zd.mw / (float)zd.mgw;
         u[41] = (float)fgh / (float)sh * (float)zd.mh / (float)zd.mgh;
-        VkDescriptorImageInfo ii[3] = {
+        u[42] = has_hud ? 1.0f : 0.0f;   /* the HUD's depth writes go to the far plane */
+        /* std140: nobj at 44, then 16 rects, 16 depth ranges, 16 matrices. */
+        ((int32_t*)u)[44] = f->has_cam ? (int32_t)f->n_obj : 0;
+        for (uint32_t k = 0; k < f->n_obj && k < UPS_MAX_OBJ; k++) {
+            memcpy(u + 48 + k * 4, f->obj[k].rect, 16);
+            u[48 + 64 + k * 4] = f->obj[k].z[0]; u[48 + 64 + k * 4 + 1] = f->obj[k].z[1];
+            memcpy(u + 48 + 128 + k * 16, f->obj[k].m, 64);
+        }
+        VkDescriptorImageInfo ii[6] = {
             { VK_NULL_HANDLE, V.zcopy.view, VK_IMAGE_LAYOUT_GENERAL },
             { VK_NULL_HANDLE, V.mv.view, VK_IMAGE_LAYOUT_GENERAL },
-            { VK_NULL_HANDLE, V.denc.view, VK_IMAGE_LAYOUT_GENERAL } };
-        VkDescriptorBufferInfo bi = { sl->ubo.buf, 0, 256 };
-        VkWriteDescriptorSet w[4];
-        for (uint32_t i = 0; i < 4; i++)
+            { VK_NULL_HANDLE, V.denc.view, VK_IMAGE_LAYOUT_GENERAL },
+            { VK_NULL_HANDLE, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL },
+            { VK_NULL_HANDLE, col->view, VK_IMAGE_LAYOUT_GENERAL },
+            { VK_NULL_HANDLE, has_hud ? V.post.view : col->view, VK_IMAGE_LAYOUT_GENERAL } };
+        VkDescriptorBufferInfo bi = { sl->ubo.buf, 0, UPS_UBO_BYTES };
+        VkWriteDescriptorSet w[6];
+        for (uint32_t i = 0; i < 6; i++)
             w[i] = (VkWriteDescriptorSet){ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sl->mv_set,
                                            .dstBinding = i, .descriptorCount = 1,
-                                           .descriptorType = i == 0 ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
+                                           .descriptorType = i == 0 || i >= 4 ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
                                                            : i < 3 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
                                                                    : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-                                           .pImageInfo = i < 3 ? &ii[i] : NULL, .pBufferInfo = i == 3 ? &bi : NULL };
-        pvkUpdateDescriptorSets(V.dev.device, 4, w, 0, NULL);
+                                           .pImageInfo = i != 3 ? &ii[i] : NULL, .pBufferInfo = i == 3 ? &bi : NULL };
+        pvkUpdateDescriptorSets(V.dev.device, 6, w, 0, NULL);
         pvkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, V.mv_pipe);
         pvkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, V.mv_pl, 0, 1, &sl->mv_set, 0, NULL);
         pvkCmdDispatch(cb, (sw + 7u) / 8u, (sh + 7u) / 8u, 1);

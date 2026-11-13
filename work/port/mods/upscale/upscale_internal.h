@@ -10,6 +10,7 @@ extern "C" {
 #endif
 
 enum { UPS_NONE = 0, UPS_FSR2, UPS_DLSS, UPS_XESS, UPS_N_METHODS };
+#define UPS_MAX_OBJ 16
 enum { UPS_DBG_OFF = 0, UPS_DBG_MV, UPS_DBG_ERROR, UPS_DBG_DEPTH, UPS_DBG_HUD, UPS_DBG_N };
 
 /* Read once by upscale_mod_init, from the environment. */
@@ -35,6 +36,11 @@ typedef struct ups_frame {
     float    jx, jy;       /* the jitter its draws got, render pixels (y down) */
     int      has_cam;      /* reproj, z_* are good */
     float    reproj[16];   /* guest NDC now -> guest clip of the previous frame, column-major */
+    /* Objects that moved on their own (a car, a running NPC's body): where
+     * they are now on screen -- guest NDC rect and depth range -- and their
+     * own reprojection, which wins over the camera's inside it. */
+    uint32_t n_obj;
+    struct { float rect[4], z[2], m[16]; } obj[UPS_MAX_OBJ];
     float    z_a, z_b, z_s;/* view depth from guest NDC z: |z_b / (ndc * z_s - z_a)| */
     float    near_z, far_z, fov_y;
     int      reset;        /* history is no good: a cut, the first frame, a resize */
