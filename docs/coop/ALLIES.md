@@ -32,7 +32,9 @@ Legenda: **[medido]** = lido no core ou nos pacotes; **[código]** = lido na ins
    aliado.** Pede o pacote pela fila, faz uma cópia do registro do herói com `+0x110` (e o
    `ROOT_SCALE`) do aliado e aponta a entrada 0 do arquivo do herói para a cópia só durante o
    `func_00158998` do clone. Pad, poderes, câmera, skills e HUD do P2 ficam como estão.
-   `work/port/coop_ally.c`, atrás de `PS3RECOMP_COOP_P2_CHAR` (padrão: cole).
+   `work/port/coop_ally.c`, atrás de `PS3RECOMP_COOP_P2_CHAR` (padrão: cole). **Substituído em 13/11
+   pela seção 10**: o clone fica Cole (escondido) e o corpo do aliado é um `CDoppelganger` que copia a
+   pose dele.
 
 ## 1. Onde os personagens estão
 
@@ -270,9 +272,10 @@ Com o jogo congelado (processo do teste, `/proc/<pid>/mem`):
   dicionário do NPC; o Zeke aparece **em T-pose e não anda** (P2 moveu 46 cm num teste de 6 s).
   Screenshot: `work/runs/coopui_zanim_031018/step11.png` (Zeke de jaqueta amarela em T-pose).
 
-Estado: `p2_char` não congela mais (padrão `anim`), mas o P2 aliado ainda não é jogável.
+Estado em 13/11 de manhã: `p2_char` não congelava mais (`anim`), mas o aliado ficava em T-pose. Ver a
+seção 10 para o caminho que substituiu este.
 
-## 8. Próximos passos
+## 8. Próximos passos (antigos; ver 10.6 para os atuais)
 
 1. Animação do aliado: descobrir por que o job do SPU (`jobmod_2025343b09d0`, espera mailbox em
    `0x161DC`) trava com clipes do Cole num rig de 89 juntas (ligação de trilha por índice?
@@ -322,5 +325,118 @@ como o menu faz. No save de teste a Kessler está bloqueada (`unlock 4`) e o log
 
 `[mods] coop_characters = 1` liga tudo; `[coop] p1_skin`, `p2_skin`, `p2_char`; ou as variáveis
 `PS3RECOMP_COOP_P1_SKIN`, `PS3RECOMP_COOP_P2_SKIN`, `PS3RECOMP_COOP_P2_CHAR`,
-`PS3RECOMP_COOP_P2_BODY=anim|model|full`. Só existe com `-DINFAMOUS_COOP=ON`. Troca durante a
-sessão não foi feita.
+`PS3RECOMP_COOP_P2_BODY=dop|anim|model|full` (padrão `dop`, seção 10). Só existe com
+`-DINFAMOUS_COOP=ON`. Troca durante a sessão não foi feita.
+
+## 10. Corpo do aliado como `CDoppelganger` (caminho 3, 13/11)
+
+Os caminhos 1 e 2 do pedido, olhando o lift:
+
+- **1 (o grafo de animação do aliado no clone)**: é o modo `anim` da seção 7.1. O dicionário do NPC
+  não tem os clipes que as skills do herói pedem; o clone fica em T-pose. Ligar o NPC inteiro (tática,
+  `CNpcSkill`) tiraria pad/poderes do P2. Descartado.
+- **2 (remapear o esqueleto para os clipes do Cole)**: os clipes são amostrados no job do SPU, por índice
+  do rig, e o formato não está decodificado; com rig de NPC o job nunca termina (7.1). Descartado.
+- **3 (corpo visual copiando a pose de um Cole escondido)**: o jogo já tem a máquina, o `CDoppelganger`
+  (classe 75, do `CIceShell` e do `CPlagueManager`). Escolhido. É o padrão (`PS3RECOMP_COOP_P2_BODY=dop`).
+
+### 10.1 Como fica montado [código + testado]
+
+1. O clone nasce **Cole** (sem trocar o registro: nada de 7.x), com pad, poderes, câmera e física.
+2. O pacote do aliado entra pela fila como antes (3.x) e o registro dele é conferido.
+3. 1,5 s depois do clone, `coop_ally_tick` (chamado do `puppet_tick`, antes do teardown):
+   - copia os primeiros 0x250 B do `SNpcData` do aliado para `0x5A00B000` e troca a palavra 0 para
+     **`0x27B` (`SDoppelgangerData`)**. Tabela de tipos `0x91C514`: 0x27B tem 0x250 B, o mesmo do
+     `SSoData` (0x236/0x237), ou seja, nenhum campo próprio. O modelo (`+0x110`) e o dicionário
+     (`+0x24`) continuam os do aliado. Posicionamento lido por `func_001B2494` nesses tipos: `+0x40`
+     escala (1 1 1), `+0x50` quatérnio (0 0 0 1), `+0x60` posição (0).
+   - `func_001B2494(registro, [clone+0x18], clone)`: um `CDoppelganger` filho do clone (anda com ele;
+     `+0x90` do corpo fica 0, é local).
+   - mapas de junta: vetor em `+0x2B0` (dados) / `+0x2B4` (contagem), entradas de 0x70 B **inline em
+     `+0x2C0` só até 32** (os paradigmas começam em `+0x10C0`; `func_000156B0` não confere limite). O
+     ponteiro de dados vai para `0x5A00C000` (128 x 0x70) e volta para `+0x2C0` antes do `UNSPAWN`.
+   - `ADD_JOINT_MAP` (thunk `0x4E2B48`: `args[0]` junta destino, `[1]` origem, máscara 3 = vetores
+     padrão 0 / 0 / 1 1 1 1) uma vez por junta do aliado; `WRAP` (thunk `0x4E42B8`: `[0]` o clone,
+     `[1]` -1 = sem paradigma).
+   - **conserto obrigatório**: `ADD_JOINT_MAP` e `WRAP` gravam em `mapa+0x60`/`+0x64` o retorno de
+     `func_0030CB80`, um *jntid* (índice + 1000), mas o `vf33` (0x14840 / 0x151E4) usa os dois como
+     índice cru (origem: `buffer + i*48`; destino: `[+0xF8] + 64 + i*64`). Sem subtrair 1000 ele lê e
+     escreve 48..64 KB fora dos buffers (no teste: nenhum efeito visível, T-pose). `coop_ally.c`
+     subtrai depois do `WRAP`.
+   - esconde o corpo do clone: `REMOVE_GEOM` (`func_0030BA6C(obj, grupo)`) para cada grupo das
+     entradas de glob (`[obj+0x128]+0x54`, 16 B, contagem `[[obj+0x128]+0x30]+4`; o bit 3 do byte 0
+     esconde). Cole: 17 entradas, 15 grupos.
+4. A cada quadro o próprio jogo faz o resto: `CDoppelganger::vf33` roda o `CSo::vf33` (o job de pose
+   dele, sem animação = pose de bind) e, com o job pronto, escreve em `+0xF8` (entrada do próximo job:
+   `[0]` = matriz de mundo, depois 64 B por junta) a matriz de mundo da junta de origem do clone. A
+   dependência (`vf32` devolve `wrapped+0xA0`) ordena o clone antes do corpo.
+
+Teardown: clone sumindo → `UNSPAWN` do corpo antes do `coop_teardown`; herói novo (mundo novo) → o
+ponteiro é esquecido sem tocar (o mundo já levou o objeto).
+
+### 10.2 Buffers de pose [medido]
+
+| Onde | Formato | Conteúdo |
+|---|---|---|
+| `obj+0x238 + slot*0x60` (`slot = obj+0x11E`) | 48 B por junta, 3x4 linhas, translação na coluna 3 | saída do job: matriz de *skin* (mundo x bind inverso). Junta em pose de bind = matriz do objeto |
+| `[obj+0xF8]` | 64 B, `[0]` = mundo do objeto, junta `j` em `64 + 64*j`, vetores-linha (translação na 4ª linha) | entrada do job: mundo de cada junta |
+| `[[modelo+0x14]+0x24]` | 48 B por junta, 3x4 `[R\|t]` | bind inverso (mundo → junta). Posição da junta = `-R⁻¹ t`. Dedos do Cole têm escala (norma da linha até 1,71) |
+| `[[modelo+0x14]+0x20]` | 48 B por junta | outra tabela por junta (local?) não decodificada |
+| bloco `[modelo+0x14]` | `+0` hwords total de nomes / primeiro índice de junta (Zeke 263 / 174 → 89) | |
+
+Com o mapa "por nome", o `+0xF8` do corpo ficou igual ao do herói 1 junta a junta (alturas 128,4 /
+131,3 / 120,0... nos dois): a cópia funciona.
+
+### 10.3 Os nomes não dizem a mesma coisa nos dois rigs [medido]
+
+Os dois rigs têm os mesmos símbolos de junta na mesma ordem (2.4), mas posições de bind sem relação:
+`0x7CFB` é raiz no Cole e quadril (z 111) no Zeke; os índices 14..33 são pernas no Cole e mão
+esquerda no Zeke. Estrutura medida (posições de bind, cm do modelo):
+
+| | Cole (88) | Zeke (89) |
+|---|---|---|
+| raiz / quadril | 0, 2, 3, 10 raiz; 1, 4, 5 (108..118); 11, 12, 36 pélvis 97 | 0, 7 raiz; 1, 2, 8, 10 (111..118) |
+| pernas | 14..23 esquerda, 24..33 direita (coxa 86, joelho 46, tornozelo 8, dedos) | só 3..6 (pés, z 2) e 9 |
+| coluna / pescoço | 34, 37, 38, 39/70 (até 135,5) | 11 (123), 12 (145), 13 (172) |
+| braços | 40..69 esquerdo, 71..87 direito, em A (mãos z 70..90, y ±35) | 14..40 esquerdo, 41..68 direito (mãos y ±63..78, z 100..118) |
+| cabeça / rosto | nenhuma junta (topo 135,5) | 69..88 (z 176..206) |
+
+Por isso o mapa por nome amassa o corpo (um tubo com a cabeça esticada,
+`runs/allyanim_zeke_125653_280266`). `PS3RECOMP_COOP_P2_JMAP=name` ainda liga esse mapa.
+
+### 10.4 Mapa por posição de bind (o padrão) [testado]
+
+`map_by_bind`: cada junta do aliado pega a junta do Cole de bind mais perto, com os dois rigs nivelados
+pela junta 1 (escala 0,978); juntas acima do topo do Cole (cabeça e rosto, 24 no Zeke) vão para a junta
+central mais alta do Cole (39). Resultado (`runs/allyanim_zeke_130739_366164`,
+`zeke_walk_3frames.png`): o Zeke aparece inteiro, de jaqueta amarela, braços para baixo, pernas e
+tronco seguindo o clone enquanto anda; sem T-pose, sem travar, 89 mapas, ~120 quadros/5 s por vista com
+outras 2 instâncias rodando.
+
+Defeitos que sobram:
+- **cabeça esticada** para cima: as juntas da cabeça copiam o *frame* da junta do pescoço do Cole, não
+  o deslocamento. Tentei pôr no mapa a matriz `O = B_cole * B_aliado⁻¹` (`PS3RECOMP_COOP_P2_RIGID=1` e
+  `t`, as duas ordens de linha): as duas viram polígonos pretos enormes. A composição do `vf33` com a
+  matriz do mapa (`+0x10..+0x4F`, identidade por padrão, translação em `+0x40`) não está decodificada.
+- braços e pernas são aproximados: rig em T (Zeke) contra rig em A (Cole), e não achei joelhos no Zeke [palpite: a tabela pode não ser a única];
+  nos quadros os passos aparecem pouco.
+- o Amp do Cole (filho do clone, outro objeto) continua visível nas costas.
+- o corpo usa as proporções do Cole (o `ROOT_SCALE` 1,11 vem do clone pai).
+- só Zeke (`zeke_militia`) foi testado; Kuo e Nix usam o mesmo código e o mesmo tipo de rig (2.4).
+
+### 10.5 Variáveis novas (testes)
+
+`PS3RECOMP_COOP_P2_BODY=dop` (padrão), `PS3RECOMP_COOP_P2_JMAP=name`, `PS3RECOMP_COOP_P2_RIGID=1|t`,
+`PS3RECOMP_COOP_P2_XJOINT=<n>` (junta do Cole para a extra do NPC no mapa por nome),
+`PS3RECOMP_COOP_P2_NOWRAP=1` (corpo sem `WRAP`: loga o `+0xF8` em pose de bind e a tabela de bind dos
+dois rigs, foi daí que saiu 10.3).
+
+### 10.6 Próximos passos
+
+1. Ler a matemática do `vf33` (0x14BB8..0x153D0, `func_00032D40`, `func_005FD4FC`) para saber como a
+   matriz do mapa entra; com isso, o deslocamento de bind (`O`) conserta a cabeça e também resolve
+   T contra A nos braços.
+2. Achar a tabela de pais do rig (bloco `[modelo+0x14]`, hwords em `+0x04..+0x14`) e mapear por cadeia
+   (coluna, braço, mão) em vez de só posição.
+3. Esconder o Amp: achar o filho do clone com o modelo do Amp e passar no `hide_body`.
+4. Testar Kuo e Nix.

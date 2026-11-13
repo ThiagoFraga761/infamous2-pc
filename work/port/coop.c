@@ -2316,6 +2316,7 @@ static int puppet_tick(ppu_context* c)
     p2_file_feed();
     uint32_t hero = g_hero;
     if (!hero || coop_tid() != g_game_tid) return 0;   /* one thread only: set_pos races the world update otherwise */
+    if (g_clone_mode) { t_in_puppet = 1; coop_ally_tick(c, hero, g_puppet_ref); t_in_puppet = 0; }   /* the ally body (ALLIES.md 10); before the teardown frees the clone */
     if (g_td_v2 || g_td_c2) { t_in_puppet = 1; coop_teardown(c); t_in_puppet = 0; }
     menu2_tick(c);
     if (!g_puppet_on) return 0;

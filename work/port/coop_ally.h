@@ -10,8 +10,9 @@
  * (+0x250) are the ally's. Every NPC rig, the allies' included, is Cole's 88 joints
  * plus one (measured on the packs), so Cole's clips find every joint they name.
  *
- * EXPERIMENTAL: the pack and the spawn work, but the game then hangs in func_00314BC8
- * (ALLIES.md 7); keep it off for play.
+ * A clone spawned with the ally's model hangs (Cole's clips on the NPC rig, ALLIES.md 7) or stands
+ * in T-pose (the ally's clips, which Cole's skills do not ask for). So by default the clone stays
+ * Cole, hidden, and the ally's model rides on it as a CDoppelganger copying its pose (ALLIES.md 10).
  *
  * All of it runs on the game thread, from puppet_tick and make_site_clone.
  */
@@ -51,6 +52,11 @@ int coop_ally_ready(struct ppu_context* c, uint32_t hero);
  * of the hero record, then put it back. swap_in returns 1 when it swapped. */
 int  coop_ally_swap_in(struct ppu_context* c, uint32_t site, uint32_t hero);
 void coop_ally_swap_out(void);
+
+/* Once a frame from puppet_tick, before the teardown (cl = the clone, 0 when it is gone): with
+ * PS3RECOMP_COOP_P2_BODY=dop (the default) the ally's body is a CDoppelganger that follows the hidden
+ * Cole clone's pose (ALLIES.md 10); made once per clone, unspawned when the clone goes. */
+void coop_ally_tick(struct ppu_context* c, uint32_t hero, uint32_t cl);
 
 #ifdef __cplusplus
 }

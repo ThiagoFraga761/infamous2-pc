@@ -190,6 +190,11 @@ extern "C" int coop_call_addr(struct ppu_context* c, uint32_t addr)
     case 0x000AAFB4u: func_000AAFB4(c); break;   /* proxy file by id (0x9C0100, preferred pack, id) -> holder */
     case 0x00158A3Cu: func_00158A3C(c); break;   /* CHeroSite: set skin by file id and reload (site, id) */
     case 0x00422AA0u: func_00422AA0(c); break;   /* unlock check (0xABB170, id) -> r3 byte */
+    /* P2's ally body as a CDoppelganger on the hidden Cole clone (coop_ally.c BODY_DOP, ALLIES.md 10) */
+    case 0x001B2494u: func_001B2494(c); break;   /* spawn (record, proxy file, parent) -> r3 */
+    case 0x004E2B48u: func_004E2B48(c); break;   /* CDoppelganger::ADD_JOINT_MAP (this, args, mask) */
+    case 0x004E42B8u: func_004E42B8(c); break;   /* CDoppelganger::WRAP (this, args, mask) */
+    case 0x0030BA6Cu: func_0030BA6C(c); break;   /* REMOVE_GEOM (obj, group) */
     default: return 0;
     }
     COOP_DRAIN(c);
