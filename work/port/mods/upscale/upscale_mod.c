@@ -292,6 +292,7 @@ static double ups_probe_diff(const double a[10], const double b[10])
     return d;
 }
 static int s_cam_src_wvp = 1;
+static int s_zkeep = 1;      /* PS3RECOMP_TU_ZKEEP=0: the depth as it stands at the present (A/B) */
 
 /* Which draws to read (each costs five runs of its vertex program on the
  * CPU, on the drain thread): the first 48 of the frame, for the camera;
@@ -486,6 +487,9 @@ static struct {
     uint32_t scene_draws;          /* draws that went to a candidate scene depth */
     int      snap_asked;           /* the HUD's snapshot was asked for this frame */
     uint32_t snap_surface, snap_tex;
+    int      zkeep_asked;          /* the scene's depth was kept at its clear this frame */
+    uint32_t zkeep_tex;
+    uint32_t log_zkept;            /* frames with it, for the log */
     uint32_t presented[2];         /* the last two presented surfaces: the display buffers in use */
     int      have_prev;
     m4       prev_world_to_clip;
@@ -529,23 +533,57 @@ static uint32_t ups_hud_start(const rsx_ups_draw* d)
     if (g_ups_cfg.log && disp && D.scene_draws >= 16u && said_frames < 2 && D.frame > 2000u) {
         static uint32_t last_frame, n;
         if (last_frame != D.frame) { if (n) said_frames++; last_frame = D.frame; n = 0; }
-        if (said_frames < 2 && n++ < 24)
+        if (said_frames < 2 && n++ < 160)
             fprintf(stderr, "[upscale] frame %u display draw %u: registered %u targets %u zeta %u test %u write %u "
                     "samples-target %u verts %u clip %ux%u\n", D.frame, n, d->display_target, d->n_targets, d->zeta,
                     d->depth_test, d->depth_write, d->samples_target, d->n_draw, d->clip_w, d->clip_h);
     }
+    /* The picture before the HUD is not to be had from one snapshot.
+     * Measured (one world frame, 125 draws into the display buffer): 26 flat
+     * depth-writing draws (the power meter) come first, over an intermediate
+     * picture (green-dominant), then the full-screen composite passes, the
+     * transparent 3D, the minimap's 81 tiles, and a last full-screen pass --
+     * the meter is in the buffer before the final picture is. A snapshot at
+     * the first flat draw held the intermediate (the whole frame then read
+     * as "HUD" and the upscaler's result was thrown away), one after the
+     * last render-target read held the HUD. Off unless asked for
+     * (PS3RECOMP_TU_HUD_SNAPSHOT=1, the rule below); by default the HUD goes
+     * through the upscaler and the motion pass gives it zero motion
+     * (upscale_mv.comp: what the game's HUD wrote to the cleared depth). */
+    static int want = -1;
+    if (want < 0) { const char* e = getenv("PS3RECOMP_TU_HUD_SNAPSHOT"); want = e && e[0] == '1'; }
+    if (!want || d->depth_test) return 0;
     if (D.snap_asked || D.scene_draws < 16u || !disp || d->n_targets != 1) return 0;
-    /* Measured: the HUD's first draws (the power meter) write the scene's
-     * depth without testing it, so only the test rules a draw out. */
-    if (d->depth_test || d->samples_target) return 0;
     D.snap_asked = 1;
     D.snap_surface = d->color;
     return RSX_UPS_SNAPSHOT;
 }
 
+static uint64_t s_snaps;   /* snapshots asked, for the log */
 static void ups_snapshot(uint32_t tex)
 {
     D.snap_tex = tex;
+    s_snaps++;
+}
+
+/* The game clears the scene's depth before the HUD (measured: at the present
+ * only the HUD's own depth is left in it), so the motion pass would see the
+ * far plane everywhere. The clear of the depth buffer that most of this
+ * frame's 3D draws went to, once there have been enough of them, keeps a
+ * copy (rsx_upscale_hooks.h depth_clear). */
+static uint32_t ups_depth_clear(uint32_t depth)
+{
+    if (!s_zkeep || D.zkeep_asked || !depth) return 0;
+    uint32_t best = UPS_CAND;
+    for (uint32_t i = 0; i < UPS_CAND; i++)
+        if (D.cand_n[i] && (best == UPS_CAND || D.cand_n[i] > D.cand_n[best])) best = i;
+    if (best == UPS_CAND || D.cand[best] != depth || D.cand_n[best] < 16u) return 0;
+    D.zkeep_asked = 1;
+    return 1;
+}
+static void ups_depth_kept(uint32_t tex)
+{
+    D.zkeep_tex = tex;
 }
 
 static uint32_t ups_draw(const rsx_ups_draw* d, float xf[8])
@@ -603,6 +641,7 @@ static void ups_present(uint32_t surface, uint32_t w, uint32_t h)
         /* The jitter only went to it if it was last frame's scene too. */
         if (D.cand[best] != D.jit_zeta) f.jx = f.jy = 0.0f;
         if (D.snap_asked && D.snap_tex && D.snap_surface == surface) f.hud_snap = D.snap_tex;
+        if (D.zkeep_asked && D.zkeep_tex && s_zkeep) { f.zkept = D.zkeep_tex; D.log_zkept++; }
     }
     ups_cam cam;
     if (f.scene && ups_cam_for_frame(&cam)) {
@@ -681,6 +720,10 @@ static void ups_present(uint32_t surface, uint32_t w, uint32_t h)
             fprintf(stderr, "[upscale] per frame: %.1f depth-writing draws looked at, %.1f not linear in the position "
                     "(skinned on the GPU), matched by buffer %.1f, by program and count %.1f\n",
                     s_wvp_seen / 600.0, s_wvp_nonlin / 600.0, s_wvp_by_key / 600.0, s_wvp_by_key2 / 600.0);
+            fprintf(stderr, "[upscale] scene depth kept at its clear in %u of 600 frames; HUD snapshots %.2f a frame\n",
+                    D.log_zkept, s_snaps / 600.0);
+            s_snaps = 0;
+            D.log_zkept = 0;
             if (s_obj_mv)
                 fprintf(stderr, "[upscale] own motion per frame: %.1f compared, over 0.001/0.004/0.02/0.1 NDC %.1f/%.1f/%.1f/%.1f, "
                         "sampled %.1f, no vertices %.1f; largest %.4f (program %016llx, origin at %.2f, %.2f)\n",
@@ -704,6 +747,8 @@ static void ups_present(uint32_t surface, uint32_t w, uint32_t h)
     D.scene_draws = 0;
     D.snap_asked = 0;
     D.snap_tex = 0;
+    D.zkeep_asked = 0;
+    D.zkeep_tex = 0;
     D.frame++;
     ups_next_jitter();
     if (f.split) D.jndc_x = D.jndc_y = 0.0f;
@@ -721,6 +766,8 @@ static const rsx_upscale_hooks k_hooks = {
     .vk_frame = ups_vk_frame,
     .vk_scale = ups_vk_scale,
     .vk_shutdown = ups_vk_shutdown,
+    .depth_clear = ups_depth_clear,
+    .depth_kept = ups_depth_kept,
 };
 
 static const char* const k_method_names[UPS_N_METHODS] = { "none", "fsr2", "dlss", "xess" };
@@ -797,6 +844,8 @@ void upscale_mod_init(void)
     s_cam_src_wvp = !(e && !strcmp(e, "cview")) + (e && !strcmp(e, "wvp_only"));
     e = getenv("PS3RECOMP_TU_OBJECT_MV");
     s_obj_mv = e && e[0] == '1';
+    e = getenv("PS3RECOMP_TU_ZKEEP");
+    s_zkeep = !(e && e[0] == '0');
     e = getenv("PS3RECOMP_TU_CAM_TICKS");
     s_cam_ticks = e ? atoi(e) : 0;
     if (s_cam_ticks < 0 || s_cam_ticks > 3) s_cam_ticks = 0;

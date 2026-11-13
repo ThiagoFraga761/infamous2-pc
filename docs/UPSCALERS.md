@@ -13,9 +13,10 @@ Estado em 13/11/2026 — o que está **medido** e o que é **código** vai marca
 |---|---|
 | Vetores de movimento + jitter (shader real, câmera sintética) | **medido** offline na RX 9070 XT: erro máx. 0,019 px, médio 0,002 px (`mods/upscale/tests/run_mv_test.sh`) |
 | Vetores no jogo: direção | **medido**: no giro de câmera (stick todo à direita) o campo é coerente em toda a tela (`mv1`, horizontal, ~23 px/quadro) e o erro de reprojeção pelos vetores é 30% menor que pelos vetores invertidos (0,042 × 0,060 de luma) |
-| Vetores no jogo: pareamento quadro↔câmera | **medido, resolvido**: com a câmera tirada das matrizes dos próprios draws (abaixo), num giro rápido (~24 px/quadro, 100% dos pixels em movimento) o erro de luma pelos vetores fica em 0,034–0,046 contra 0,044–0,054 sem vetor (16–23% menor em todas as 16 janelas de 120 quadros) e 0,068–0,078 com os vetores invertidos. Com a câmera do `CView` empatava (0,042 × 0,040) |
-| HUD fora do histórico | **medido**: o primeiro draw do HUD (o medidor de energia) escreve a profundidade da cena sem testar; com a regra corrigida o snapshot é tirado e o log diz `HUD laid over` |
-| FSR 2.2 no jogo | **medido**: roda (2294×961 → 2560×1600, Qualidade), sem erro de Vulkan; parado, a imagem fica no nível da nativa (`docs/screenshots/upscalers/`); em movimento depende do pareamento acima |
+| Vetores no jogo: pareamento quadro↔câmera | **medido, resolvido**: câmera tirada das matrizes dos próprios draws (abaixo) |
+| Vetores no jogo: profundidade da cena | **medido, resolvido em 13/11**: o jogo limpa a profundidade da cena antes do HUD, e o mod lia o buffer no present — só o HUD estava lá, o resto era o plano distante (vetores só de rotação). Agora o mod guarda a profundidade no clear. Num giro rápido (~20 px/quadro, 92% dos pixels em movimento) o erro de luma pelos vetores fica 51% menor que sem vetor (0,023 × 0,048, 6 janelas de 120 quadros seguidas); com a profundidade do present, 1,6–2,4% **pior** que sem vetor |
+| HUD | **medido, corrigido em 13/11**: o snapshot “antes do HUD” pegava uma imagem intermediária, a máscara cobria a tela inteira e a saída do upscaler era jogada fora (ver “O HUD”). Agora o HUD passa pelo upscaler com vetor zero |
+| FSR 2.2 no jogo | **medido**: roda (2294×961 → 2560×1600, Qualidade), sem erro de Vulkan; em movimento, com a profundidade guardada, sem rastro (`motion_fsr2q_depth_kept_vs_present.jpg`). As capturas anteriores a 13/11 08:00 podem mostrar o quadro apresentado em vez do FSR 2 (máscara do HUD cheia) |
 | FSR 2.2 (SDK + passes geradas + shims) | **medido** offline na GPU: 34,36 dB contra 26,13 dB do bilinear (640×360 → 1280×720, 48 quadros com jitter); com o sinal do jitter invertido, 25,43 dB — a convenção do mod é a certa (`tests/run_fsr2_test.sh`) |
 | DLSS | compila com os headers do NGX (`-DUPS_HAVE_DLSS`); não roda nesta máquina (AMD): a sonda diz “not an NVIDIA GPU” |
 | XeSS | compila com os headers do XeSS SDK (`-DUPS_HAVE_XESS`); a Intel só distribui `libxess.dll` (Windows): no Linux a sonda diz que a biblioteca não existe |
@@ -61,6 +62,12 @@ Se `PS3RECOMP_RES_SCALE_X/_Y` já estiverem no ambiente, o preset não mexe.
 | `PS3RECOMP_TU_JITTER=0` | sem jitter |
 | `PS3RECOMP_TU_JITTER_SIGN=-1` | inverte o y do jitter entregue ao upscaler (diagnóstico) |
 | `PS3RECOMP_TU_CAM_LAG=0..2` | usa a câmera de n flips antes (diagnóstico da sincronia) |
+| `PS3RECOMP_TU_OBJECT_MV=1` | vetores por objeto (experimental, abaixo) |
+| `PS3RECOMP_TU_ZKEEP=0` | vetores pela profundidade do present em vez da guardada no clear (A/B) |
+| `PS3RECOMP_TU_HUD_DEPTH=0` | o HUD anda com a cena (sem vetor zero; A/B) |
+| `PS3RECOMP_TU_HUD_SNAPSHOT=1` | regra antiga do snapshot “antes do HUD” + composite (estudo) |
+| `PS3RECOMP_TU_DEBUG_RAWZ=1` | `mv_debug = 3` mostra a profundidade do jogo, não a entregue |
+| `PS3RECOMP_TU_CAM_SRC=wvp\|cview\|wvp_only` | de onde sai a câmera (padrão: draws do quadro) |
 | `PS3RECOMP_TU_LOG=1` | uma linha a cada 600 quadros: profundidade da cena, draws com jitter, câmera |
 | `PS3RECOMP_TU_FSR2_CHECK=1` | `FFX_FSR2_ENABLE_DEBUG_CHECKING` |
 | `PS3RECOMP_TU_XESS_LIB=<arquivo>` | caminho da `libxess` |
@@ -150,15 +157,38 @@ anterior pelo viewport sem jitter. O vetor é anterior − atual, em UV, sem jit
 formato D3D `f(z−n)/(z(f−n))` com o near/far da própria projeção, então o FSR 2
 recebe profundidade “padrão” não invertida, qualquer que seja a convenção do jogo.
 
-### 4. O HUD
+### 4. A profundidade da cena e o HUD
 
-O upscaler roda no quadro final, que já tem o HUD. Para o HUD não entrar no
-histórico (rastro e tremido nos números), o mod pede uma cópia do display buffer
-**antes do primeiro draw de HUD** — o primeiro draw plano no display buffer,
-depois da cena, que não lê nenhum render target (o composite e o pós lêem). O
-upscaler recebe essa cópia (a cena sem HUD); `upscale_hud.comp` compara
-“antes” e “depois” e, onde mudou, põe o quadro apresentado (bilinear) por cima
-do resultado. `mv_debug = 4` mostra a máscara.
+**A profundidade.** O jogo limpa a profundidade da cena antes de desenhar o
+HUD; no present, o buffer só tem o que o HUD escreveu (o medidor de energia, os
+ladrilhos do minimapa) sobre o valor do clear. O fork ganhou um hook
+`depth_clear` (`rsx_upscale_hooks.h`): no clear do buffer que recebeu a maior
+parte dos draws 3D do quadro (16 ou mais), o mod pede uma cópia
+(`depth_snapshot` + `texture_keep`, abaixo) e os vetores saem dela. O log diz
+`scene depth kept at its clear in N of 600 frames`. `PS3RECOMP_TU_ZKEEP=0`
+volta ao buffer do present (A/B).
+
+**Cópias próprias.** Os snapshots do backend são uma textura por alvo,
+reenchida a cada pedido — as passes do próprio jogo que leem e escrevem o mesmo
+alvo reenchem a textura antes de o mod usá-la no present. O backend ganhou
+`texture_keep` (opcional; Vulkan implementa, `rsx_be_thread.c` enfileira na
+ordem do stream): copia um snapshot para uma textura só do mod.
+
+**O HUD.** Medido num quadro de mundo (125 draws no display buffer): 26 draws
+planos que escrevem profundidade (o medidor) vêm **antes** — sobre uma imagem
+intermediária, esverdeada —, depois as passes de composição em tela cheia, o 3D
+transparente, os 81 ladrilhos do minimapa e uma última passe em tela cheia. Não
+existe um ponto do stream com “a imagem final sem HUD”: o snapshot no primeiro
+draw plano pegava a imagem intermediária (a máscara “antes ≠ depois” cobria a
+tela inteira e o composite trocava toda a saída do upscaler pelo quadro
+apresentado em bilinear), e rearmar depois de cada leitura de render target
+pegava o HUD junto. Por isso o snapshot ficou **desligado**
+(`PS3RECOMP_TU_HUD_SNAPSHOT=1` liga a regra antiga, para estudo) e o HUD passa
+pelo upscaler: os pixels onde o buffer de profundidade do present difere do
+clear são do HUD, e lá o vetor é zero (o HUD não anda com a cena). O medidor
+fica nítido no giro (os raios dele são animados de qualquer jeito).
+`mv_debug = 4` só mostra algo com o snapshot ligado;
+`PS3RECOMP_TU_DEBUG_HUDDIFF=1|2` mostra a diferença ×8 ou o próprio snapshot.
 
 ### 5. O upscaler (`upscale_backend.h`)
 
@@ -197,7 +227,7 @@ nada pode, o present chain normal (FSR 1/SMAA) segue.
 | 1 | vetores: matiz = direção, brilho = tamanho (cheio em 16 px), sobre o quadro em cinza |
 | 2 | erro de reprojeção (vermelho), e no log a cada 120 quadros: erro de luma pelo vetor vs. sem vetor, vetor médio em px, % de pixels em movimento |
 | 3 | profundidade entregue ao upscaler |
-| 4 | o resultado do upscaler com a máscara do HUD por cima |
+| 4 | o resultado do upscaler com a máscara do HUD por cima (só com `PS3RECOMP_TU_HUD_SNAPSHOT=1`) |
 
 Screenshot do que vai para a janela: `PS3RECOMP_VK_POST_SHOT=<dir>`
 (`PS3RECOMP_VK_POST_SHOT_EVERY=N`), PPM.
@@ -240,38 +270,98 @@ FSR 1 serrilha e realça demais; o FSR 2 em Qualidade fica perto do nativo.
 `PS3RECOMP_VK_GPUPROF=1` agora também mede as passes do mod
 (`[vk-gpuprof] upscaler mod (...)`): **medido** 0,202 ms/quadro para cópias +
 vetores + FSR 2 + HUD, de 1147×480 para 1280×720 (janela; máquina dividida com
-outros testes, média de 300 quadros).
+outros testes, média de 300 quadros). **Em tela cheia a 2560×1600** (monitor
+HDMI-A-1, lock de performance exclusivo, FSR 2 Qualidade 1896×1067 → 2560×1600):
+**0,594 ms/quadro** (60 amostras, 0,581–0,649), jogo a 107,0 fps estável —
+cópias + profundidade guardada + vetores + FSR 2, sem composite de HUD (a
+versão final). Antes, com o composite do HUD: 0,614 ms em Qualidade e
+0,553 ms em Desempenho (1422×800 → 2560×1600, 62 amostras).
 
-Em movimento (giro rápido, FSR 2 Qualidade, quadro do meio do giro):
+Em movimento (giro rápido, FSR 2 Qualidade, quadro do meio do giro; captura
+de antes da correção da profundidade e do HUD, ver acima):
 `docs/screenshots/upscalers/motion_fsr2q_wvp_vs_cview.jpg` — à esquerda a
 câmera dos draws (sem rastro: o contorno do Cole e da caçamba ficam limpos), à
 direita a câmera antiga do `CView` (Cole duplicado, caçamba borrada).
 
+### Profundidade guardada × do present (**medido**, 13/11)
+
+Mesmo save, giro rápido (stick direito todo, 12 s), `mv_debug = 2`, janelas de
+120 quadros com vetor médio acima de 0,5 px:
+
+| Profundidade | Giro (~20 px/quadro) | Andando / parado |
+|---|---|---|
+| guardada no clear (padrão) | erro pelos vetores 0,0231–0,0234 × 0,0476–0,0484 sem vetor: **51% menor** | +13% a −7,5% |
+| a do present | 0,0461–0,0484 × 0,0450–0,0475: 1,6–2,4% **pior** | −9% a −27% |
+
+FSR 2 Qualidade no meio do giro, recorte do quadro apresentado:
+`docs/screenshots/upscalers/motion_fsr2q_depth_kept_vs_present.jpg` — à
+esquerda a profundidade guardada (Cole e a mureta limpos), à direita a do
+present (rosto do Cole e a borda da mureta borrados). As corridas não são
+idênticas (o jogo não é determinístico): o enquadramento muda um pouco.
+
+### Vetores por objeto (`PS3RECOMP_TU_OBJECT_MV=1`, experimental, desligado)
+
+Cada draw que se moveu diferente da câmera (a reprojeção da própria WVP
+contra a do quadro anterior passa de 0,004 NDC nos 5 pontos de teste) tem 32
+vértices passados pelo vertex program na CPU (`rsx_ups_draw.sample_clip`);
+deles sai um retângulo na tela e uma faixa de profundidade, com a reprojeção
+do próprio objeto. Até 16 regiões por quadro, a mais próxima primeiro; o
+shader usa a primeira que contém o pixel. Instâncias da mesma malha (mesmo
+buffer) são separadas pela ordem no quadro, e um salto acima de 0,25 NDC num
+quadro é tratado como pareamento errado.
+
+- **Medido no jogo, caminho padrão (sem objetos, profundidade guardada)**:
+  Cole correndo com a câmera atrás, FSR 2 Qualidade 1147×480 → 1280×720,
+  quadros 14400, 14700 e 14850 ampliados 1,5×:
+  `docs/screenshots/upscalers/cole_running_fsr2q.jpg` — contorno, mochila e
+  braços sem rastro nem duplicação; só o pé que está subindo sai borrado (o
+  pixel muda de objeto entre quadros e o FSR 2 descarta o histórico ali).
+- As medições de `mv2` com objetos acima foram feitas **antes** da profundidade
+  guardada (com o plano distante no lugar da cena); refazer com ela é o
+  próximo passo do caminho por objeto.
+- **Medido offline**: `run_mv_test.sh` caso 4, um objeto com movimento próprio
+  sobre 7200 pixels, vetores até 41,5 px, erro máx. 0,023 px.
+- **Medido no jogo** (Cole correndo, câmera atrás, `mv2`, janelas de 120 quadros
+  com movimento): com objetos, erro pelos vetores 0,8–5,8% menor que sem vetor;
+  sem objetos, −1,1 a 10,6%. As corridas não são idênticas (o jogo não é
+  determinístico), e a diferença fica dentro do ruído.
+- **Por que não pega o Cole** (medido o sintoma, a causa é hipótese): com o
+  diagnóstico (`own motion per frame` no log), quase todo draw linear do quadro
+  casa com a câmera em menos de 0,001 NDC — os que “se moviam” antes da
+  correção eram instâncias de uma malha pareadas trocadas — e nenhum draw é
+  não linear na posição (0 skinned na GPU). A explicação mais provável: o
+  skinning do Cole é feito antes (SPU), o vertex program recebe só a câmera, e
+  o movimento está no conteúdo do buffer, não na matriz. A outra possibilidade
+  é o draw dele cair depois dos 256 draws lidos por quadro. Vetor por objeto de
+  verdade para malhas assim pediria comparar as posições do buffer entre
+  quadros.
+
 ## Limitações conhecidas
 
-- **HUD e profundidade**: o HUD escreve na profundidade da cena; nos pixels
-  dele o vetor é lixo, mas ali a saída é o quadro apresentado (máscara).
-
-- **Objetos que se movem** (personagens, carros, partículas) ganham só o vetor
-  da câmera: o FSR 2 recupera parte pela checagem de profundidade/cor, mas pode
-  haver rastro curto. Vetores por objeto pediriam a WVP do quadro anterior de
-  cada draw (`rsx_vp_eval.h` já avalia vertex programs na CPU) — próximo passo.
+- **Objetos que se movem** (personagens, carros, partículas) ganham, por
+  padrão, só o vetor da câmera: o FSR 2 recupera pela checagem de
+  profundidade/cor (no A/B correndo, o contorno do Cole sai sem rastro — ver
+  “Vetores por objeto”). O caminho por objeto existe mas fica desligado.
 - O quadro que chega ao upscaler já passou pelo pós do jogo (bloom, DoF): o
   upscaler trabalha sobre ele, não sobre o HDR.
 - Split screen (co-op): sem upscaler temporal (as duas vistas se alternam).
-- A detecção do HUD é heurística; uma tela que desenha UI num render target e
-  depois compõe aparece como cena.
+- O HUD passa pelo upscaler (não há “imagem sem HUD” no stream deste jogo):
+  onde o HUD escreve profundidade ele recebe vetor zero; partes do HUD que não
+  escrevem profundidade (textos, ícones) ficam com o vetor da cena atrás delas
+  e podem deixar rastro curto num giro. Uma máscara reativa para elas é um
+  próximo passo.
+- A profundidade guardada depende do jogo limpar o buffer da cena depois dos
+  draws 3D (é o que o inFAMOUS 2 faz); sem esse clear o mod usa o buffer do
+  present, como antes.
 
 ## Próximos passos
 
-1. Corrida ao vivo com o jogo fechado e uma cópia do save:
-   `work/runs/upscale_ab.sh` (vetores no modo 2, A/B FSR 1+SMAA × FSR 2 em
-   Qualidade/Desempenho, fps de `PS3RECOMP_FTLOG`, screenshots do present
-   chain). Conferir no log: layout da projeção detectado, `CAM_LAG` 0 × 1 pelo
-   erro do modo 2, sinal do jitter (imagem parada tremendo = sinal errado).
+1. Refazer o A/B parado (base × FSR 1 × FSR 2) e o de vetores por objeto com
+   a profundidade guardada e o HUD corrigido (`work/tests/upscale_ab.sh`).
 2. FSR 3.1 (SDK 1.1, mesma estrutura de backend) e FSR 4 — no Linux o FSR 4 não
    tem caminho oficial (o da AMD é o `amdxcffx64.dll` do driver Windows).
-3. Vetores por objeto; máscara reativa para partículas/transparências.
+3. Vetores para malhas skinned na SPU (posições do buffer do quadro anterior);
+   máscara reativa para partículas/transparências.
 4. XeSS com a cadeia de features; DLSS testado numa RTX.
 
 ## Arquivos

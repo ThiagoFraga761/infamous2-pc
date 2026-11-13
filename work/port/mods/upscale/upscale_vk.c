@@ -73,6 +73,7 @@ static struct {
     VkDescriptorPool pool;
     ups_slot slot[UPS_SLOTS];
     ups_vimg zcopy, color[2], mv, denc, out;
+    ups_vimg zkeep;               /* the scene's depth kept at its clear (R32F), when the frame has it */
     ups_vimg post, fin;           /* with a HUD: the frame as presented, and the result with the HUD over */
     ups_vimg* last;               /* what the last frame handed the chain */
     uint32_t cur;                 /* color[cur] is this frame's */
@@ -252,7 +253,7 @@ static void ups_vk_teardown(void)
         if (V.slot[i].qp) pvkDestroyQueryPool(V.dev.device, V.slot[i].qp, NULL);
         ups_buf_free(&V.slot[i].ubo); ups_buf_free(&V.slot[i].stats);
     }
-    ups_img_free(&V.zcopy); ups_img_free(&V.color[0]); ups_img_free(&V.color[1]);
+    ups_img_free(&V.zcopy); ups_img_free(&V.zkeep); ups_img_free(&V.color[0]); ups_img_free(&V.color[1]);
     ups_img_free(&V.mv); ups_img_free(&V.denc); ups_img_free(&V.out);
     ups_img_free(&V.post); ups_img_free(&V.fin);
     VkDevice d = V.dev.device;
@@ -481,10 +482,21 @@ static int ups_vk_scale_frame(const rsx_ups_vk_ctx* c, rsx_ups_vk_out* out)
      * it, the frame as presented goes over the result where they differ. */
     rsx_ups_vk_tex hud = { 0 };
     const int has_hud = f->hud_snap && c->texture && !c->texture(f->hud_snap, &hud) && hud.w == sw && hud.h == sh;
+    if (has_hud && g_ups_cfg.log) {
+        static int said;
+        if (!said++) fprintf(stderr, "[upscale] HUD snapshot %ux%u format %u, frame %ux%u format %u (guest %ux%u)\n",
+                             hud.w, hud.h, hud.format, sw, sh, c->src_format, c->gw, c->gh);
+    }
     if (has_hud) {
         if (ups_mkimg(&V.post, VK_FORMAT_R8G8B8A8_UNORM, sw, sh, rw_use, VK_IMAGE_ASPECT_COLOR_BIT) < 0 ||
             ups_mkimg(&V.fin, VK_FORMAT_R8G8B8A8_UNORM, dw, dh, rw_use, VK_IMAGE_ASPECT_COLOR_BIT) < 0) goto fail;
     }
+    /* The scene's depth as it was before the game cleared it for the HUD. */
+    rsx_ups_vk_tex zk = { 0 };
+    const int has_zk = f->zkept && c->texture && !c->texture(f->zkept, &zk) && zk.w == zd.w && zk.h == zd.h &&
+                       zk.format == (uint32_t)VK_FORMAT_R32_SFLOAT &&
+                       ups_mkimg(&V.zkeep, VK_FORMAT_R32_SFLOAT, zd.w, zd.h,
+                                 VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT) >= 0;
     if (remade) { V.reset_next = 1; V.have_prev = 0; }
 
     /* The upscaler for this rect. */
@@ -514,7 +526,7 @@ static int ups_vk_scale_frame(const rsx_ups_vk_ctx* c, rsx_ups_vk_out* out)
     ups_vimg* prev = &V.color[V.cur ^ 1u];
 
     /* Everything submitted before (the frame, the last frame's reads of these). */
-    VkImageMemoryBarrier ib[8];
+    VkImageMemoryBarrier ib[10];
     uint32_t nib = 0;
     ib[nib++] = ups_to_general(&V.zcopy, (VkImageAspectFlags)zd.aspect, 1);
     ib[nib++] = ups_to_general(col, VK_IMAGE_ASPECT_COLOR_BIT, 1);
@@ -522,6 +534,7 @@ static int ups_vk_scale_frame(const rsx_ups_vk_ctx* c, rsx_ups_vk_out* out)
     ib[nib++] = ups_to_general(&V.denc, VK_IMAGE_ASPECT_COLOR_BIT, 1);
     ib[nib++] = ups_to_general(&V.out, VK_IMAGE_ASPECT_COLOR_BIT, 0);
     if (prev->fresh) ib[nib++] = ups_to_general(prev, VK_IMAGE_ASPECT_COLOR_BIT, 1);
+    if (has_zk) { ib[nib++] = ups_to_general(&V.zkeep, VK_IMAGE_ASPECT_COLOR_BIT, 1); V.zkeep.fresh = 0; }
     if (has_hud) {
         ib[nib++] = ups_to_general(&V.post, VK_IMAGE_ASPECT_COLOR_BIT, 1);
         ib[nib++] = ups_to_general(&V.fin, VK_IMAGE_ASPECT_COLOR_BIT, 1);
@@ -551,6 +564,7 @@ static int ups_vk_scale_frame(const rsx_ups_vk_ctx* c, rsx_ups_vk_out* out)
                              .dstSubresource = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1 },
                              .extent = { zd.w, zd.h, 1 } };
     pvkCmdCopyImage(cb, (VkImage)zd.image, VK_IMAGE_LAYOUT_GENERAL, V.zcopy.img, VK_IMAGE_LAYOUT_GENERAL, 1, &zc);
+    if (has_zk) ups_copy_color(cb, (VkImage)zk.image, VK_FORMAT_R32_SFLOAT, &V.zkeep, zd.w, zd.h);
     if (has_hud) {
         ups_copy_color(cb, (VkImage)hud.image, (VkFormat)hud.format, col, sw, sh);
         ups_copy_color(cb, (VkImage)c->src_image, (VkFormat)c->src_format, &V.post, sw, sh);
@@ -577,7 +591,11 @@ static int ups_vk_scale_frame(const rsx_ups_vk_ctx* c, rsx_ups_vk_out* out)
         const uint32_t fgw = c->gw ? c->gw : sw, fgh = c->gh ? c->gh : sh;
         u[40] = (float)fgw / (float)sw * (float)zd.mw / (float)zd.mgw;
         u[41] = (float)fgh / (float)sh * (float)zd.mh / (float)zd.mgh;
-        u[42] = has_hud ? 1.0f : 0.0f;   /* the HUD's depth writes go to the far plane */
+        static int hud_depth = -1;   /* PS3RECOMP_TU_HUD_DEPTH=0: the HUD's pixels move with the scene (A/B) */
+        if (hud_depth < 0) { const char* e = getenv("PS3RECOMP_TU_HUD_DEPTH"); hud_depth = !(e && e[0] == '0'); }
+        /* With the scene's depth kept at its clear, what is in the buffer at
+         * the present is the HUD's: zero motion there. */
+        u[42] = has_zk && hud_depth ? 1.0f : 0.0f; u[43] = 1.0f;
         /* std140: nobj at 44, then 16 rects, 16 depth ranges, 16 matrices. */
         ((int32_t*)u)[44] = f->has_cam ? (int32_t)f->n_obj : 0;
         for (uint32_t k = 0; k < f->n_obj && k < UPS_MAX_OBJ; k++) {
@@ -586,12 +604,12 @@ static int ups_vk_scale_frame(const rsx_ups_vk_ctx* c, rsx_ups_vk_out* out)
             memcpy(u + 48 + 128 + k * 16, f->obj[k].m, 64);
         }
         VkDescriptorImageInfo ii[6] = {
-            { VK_NULL_HANDLE, V.zcopy.view, VK_IMAGE_LAYOUT_GENERAL },
+            { VK_NULL_HANDLE, has_zk ? V.zkeep.view : V.zcopy.view, VK_IMAGE_LAYOUT_GENERAL },
             { VK_NULL_HANDLE, V.mv.view, VK_IMAGE_LAYOUT_GENERAL },
             { VK_NULL_HANDLE, V.denc.view, VK_IMAGE_LAYOUT_GENERAL },
             { VK_NULL_HANDLE, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL },
-            { VK_NULL_HANDLE, col->view, VK_IMAGE_LAYOUT_GENERAL },
-            { VK_NULL_HANDLE, has_hud ? V.post.view : col->view, VK_IMAGE_LAYOUT_GENERAL } };
+            { VK_NULL_HANDLE, V.zcopy.view, VK_IMAGE_LAYOUT_GENERAL },
+            { VK_NULL_HANDLE, V.zcopy.view, VK_IMAGE_LAYOUT_GENERAL } };
         VkDescriptorBufferInfo bi = { sl->ubo.buf, 0, UPS_UBO_BYTES };
         VkWriteDescriptorSet w[6];
         for (uint32_t i = 0; i < 6; i++)
@@ -616,6 +634,9 @@ static int ups_vk_scale_frame(const rsx_ups_vk_ctx* c, rsx_ups_vk_out* out)
     const int reset = V.reset_next || f->reset || !f->has_cam;
     V.reset_next = 0;
     if (dbg_view) {
+        /* PS3RECOMP_TU_DEBUG_RAWZ=1: view 3 shows the game's depth as drawn, not as handed on. */
+        static int dbg_raw_z = -1;
+        if (dbg_raw_z < 0) { const char* e = getenv("PS3RECOMP_TU_DEBUG_RAWZ"); dbg_raw_z = e && e[0] == '1'; }
         const int stats = g_ups_cfg.debug == UPS_DBG_ERROR && V.have_prev && !reset;
         if (stats) {
             pvkCmdFillBuffer(cb, sl->stats.buf, 0, 64, 0);
@@ -626,7 +647,7 @@ static int ups_vk_scale_frame(const rsx_ups_vk_ctx* c, rsx_ups_vk_out* out)
             { VK_NULL_HANDLE, col->view, VK_IMAGE_LAYOUT_GENERAL },
             { VK_NULL_HANDLE, V.have_prev ? prev->view : col->view, VK_IMAGE_LAYOUT_GENERAL },
             { VK_NULL_HANDLE, V.mv.view, VK_IMAGE_LAYOUT_GENERAL },
-            { VK_NULL_HANDLE, V.denc.view, VK_IMAGE_LAYOUT_GENERAL },
+            { VK_NULL_HANDLE, dbg_raw_z ? (has_zk ? V.zkeep.view : V.zcopy.view) : V.denc.view, VK_IMAGE_LAYOUT_GENERAL },
             { VK_NULL_HANDLE, V.out.view, VK_IMAGE_LAYOUT_GENERAL } };
         VkDescriptorBufferInfo bi = { sl->stats.buf, 0, 64 };
         VkWriteDescriptorSet w[6];
@@ -687,7 +708,10 @@ static int ups_vk_scale_frame(const rsx_ups_vk_ctx* c, rsx_ups_vk_out* out)
                                            .descriptorType = i < 3 ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
                                            .pImageInfo = &ii[i] };
         pvkUpdateDescriptorSets(V.dev.device, 4, w, 0, NULL);
-        const int32_t pc[8] = { (int32_t)sw, (int32_t)sh, g_ups_cfg.debug == UPS_DBG_HUD, 0, (int32_t)dw, (int32_t)dh, 0, 0 };
+        static int hud_diff = -1;   /* PS3RECOMP_TU_DEBUG_HUDDIFF=1: view 4 shows |presented - snapshot| x8 */
+        if (hud_diff < 0) { const char* e = getenv("PS3RECOMP_TU_DEBUG_HUDDIFF"); hud_diff = e && e[0] >= '1' && e[0] <= '2' ? e[0] - '0' : 0; }
+        const int32_t pc[8] = { (int32_t)sw, (int32_t)sh, g_ups_cfg.debug == UPS_DBG_HUD ? 1 + hud_diff : 0, 0,
+                                (int32_t)dw, (int32_t)dh, 0, 0 };
         pvkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, V.hud_pipe);
         pvkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, V.hud_pl, 0, 1, &sl->hud_set, 0, NULL);
         pvkCmdPushConstants(cb, V.hud_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, pc);

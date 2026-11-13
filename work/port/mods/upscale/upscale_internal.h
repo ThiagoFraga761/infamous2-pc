@@ -47,6 +47,7 @@ typedef struct ups_frame {
     int      split;        /* split screen: two views take turns, nothing temporal */
     int      repeat;       /* nothing was drawn since the last present: it shows that frame again */
     uint32_t hud_snap;     /* engine texture: the display buffer just before its HUD, 0 none */
+    uint32_t zkept;        /* engine texture (R32F): the scene's depth just before the game cleared it, 0 none */
 } ups_frame;
 
 /* Drain side -> Vulkan side, one per engine present, in order. */

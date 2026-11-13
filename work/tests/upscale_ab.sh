@@ -64,10 +64,11 @@ for v in "${VARIANTS[@]}"; do
         fsr2p) args=("${MOD[@]}" PS3RECOMP_TU=fsr2 PS3RECOMP_TU_QUALITY=performance) ;;
         mv1)   args=("${MOD[@]}" PS3RECOMP_TU=none PS3RECOMP_TU_QUALITY=quality PS3RECOMP_VK_MV_DEBUG=1) ;;
         mv2)   args=("${MOD[@]}" PS3RECOMP_TU=none PS3RECOMP_TU_QUALITY=quality PS3RECOMP_VK_MV_DEBUG=2) ;;
+        mv3)   args=("${MOD[@]}" PS3RECOMP_TU=none PS3RECOMP_TU_QUALITY=quality PS3RECOMP_VK_MV_DEBUG=3) ;;
         hud)   args=("${MOD[@]}" PS3RECOMP_TU=fsr2 PS3RECOMP_TU_QUALITY=quality PS3RECOMP_VK_MV_DEBUG=4) ;;
         *) echo "unknown variant $v" >&2; continue ;;
     esac
-    case $v in mv1|mv2|hud) mode=-s ;; *) mode=-x ;; esac
+    case $v in mv1|mv2|mv3|hud) mode=-s ;; *) mode=-x ;; esac
     [ -n "${LOCK_MODE:-}" ] && mode=$LOCK_MODE   # -s: a picture comparison, not a frame-rate number
     wait_slot
     # flock re-enters this script for one variant; EXTRA_ENV adds variables to every run.

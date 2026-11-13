@@ -22,7 +22,7 @@ layout(set = 0, binding = 3, std140) uniform Params {
     vec4  zconv;         // view depth = |z_b / (ndc_z * z_s - z_a)|; .w 1 when the camera is known
     vec4  enc;           // near, far: the depth handed on is D3D's f(z-n)/(z(f-n))
     ivec4 size;          // render w, h; depth image w, h
-    vec4  dmap;          // render pixel -> depth image pixel, x and y; .z 1 when pre/post below hold the HUD's snapshot
+    vec4  dmap;          // render pixel -> depth image pixel, x and y; .z 1 when u_hudz below is the HUD's depth, .w its clear value
     ivec4 nobj;          // .x objects below
     // Objects that moved on their own: guest NDC rect (x0, y0, x1, y1), depth
     // range (.xy) and their own reprojection, nearest first.
@@ -30,11 +30,13 @@ layout(set = 0, binding = 3, std140) uniform Params {
     vec4  obj_z[16];
     mat4  obj_m[16];
 } P;
-// The display buffer before the HUD and as presented: where they differ the
-// HUD drew, and it wrote the scene's depth there (the power meter does) --
-// that depth is no surface of the scene, so the far plane stands in for it.
-layout(set = 0, binding = 4) uniform texture2D u_pre;
-layout(set = 0, binding = 5) uniform texture2D u_post;
+// u_depth is the scene's depth as it stood when the game cleared it for the
+// HUD (rsx_upscale_hooks.h depth_clear). u_hudz is the same buffer at the
+// present: the clear value, and what the HUD's own draws wrote (the power
+// meter, the minimap) -- those pixels are the HUD, which does not move with
+// the scene, so their motion is zero.
+layout(set = 0, binding = 4) uniform texture2D u_hudz;
+layout(set = 0, binding = 5) uniform texture2D u_unused;
 
 void main()
 {
@@ -43,11 +45,8 @@ void main()
     const vec2 uv = (vec2(p) + 0.5) / vec2(P.size.xy);
     const vec2 host = uv * 2.0 - 1.0;
     const ivec2 dp = clamp(ivec2((vec2(p) + 0.5) * P.dmap.xy), ivec2(0), P.size.zw - 1);
-    float d = texelFetch(u_depth, dp, 0).r;
-    if (P.dmap.z > 0.5) {
-        const vec3 dc = abs(texelFetch(u_pre, p, 0).rgb - texelFetch(u_post, p, 0).rgb);
-        if (max(dc.r, max(dc.g, dc.b)) > 2.5 / 255.0) d = 1.0;
-    }
+    const float d = texelFetch(u_depth, dp, 0).r;
+    const bool hud = P.dmap.z > 0.5 && texelFetch(u_hudz, dp, 0).r < P.dmap.w;
 
     vec3 g;
     g.xy = (host - P.xf_trans.xy) / P.xf_scale.xy;
@@ -65,7 +64,7 @@ void main()
             }
         }
         const vec4 c = m * vec4(g, 1.0);
-        if (c.w > 1e-6) {
+        if (c.w > 1e-6 && !hud) {
             const vec2 prev = (c.xy / c.w) * P.xf_scale.xy + P.xf_trans_unj.xy;
             const vec2 cur = g.xy * P.xf_scale.xy + P.xf_trans_unj.xy;
             mv = (prev - cur) * 0.5;

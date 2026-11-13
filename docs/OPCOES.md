@@ -44,7 +44,8 @@ PS3RECOMP_RES_SCALE=2 PS3RECOMP_FPS_LIMIT=0 work/play.sh
 | `PS3RECOMP_VK_FULLSCREEN` | `[video] fullscreen` | `0` | Abre em tela cheia. F11 ou Alt+Enter alternam ao vivo |
 | `PS3RECOMP_VK_PRESENT` | `[video] vsync` | `mailbox` | `fifo` = VSync; `mailbox` = sem tearing e sem esperar o monitor |
 | `PS3RECOMP_VK_STRETCH` | `[video] stretch` | `0` | `1` estica o 16:9 para a janela; `0` usa barras pretas |
-| `PS3RECOMP_VK_DISPLAY` | `[video] display` | `0` | Em qual monitor a janela abre |
+| `PS3RECOMP_VK_DISPLAY_NAME` | `[video] display_name` | vazio = o maior monitor (em pixels) | Em qual monitor a janela abre, pelo conector (`DP-2`, `HDMI-A-1`): o número do SDL muda de uma abertura para outra no XWayland do niri. Se o compositor abrir a janela em outro monitor, o port a move (`niri msg`) |
+| `PS3RECOMP_VK_DISPLAY` | — | — | O número do SDL, como antes (scripts); vale só sem `PS3RECOMP_VK_DISPLAY_NAME` |
 | `PS3RECOMP_POST_AA` | `[video] aa` | `off` | `fxaa` ou `smaa` (SMAA 1x) no tamanho do frame. Hoje roda depois do HUD, que também é suavizado |
 | `PS3RECOMP_UPSCALE` | `[video] upscale` | `bilinear` | `fsr1` = FSR 1 (EASU + RCAS) quando o frame é menor que a janela (720p numa tela 1440p) |
 | `PS3RECOMP_DOWNSCALE` | `[video] downscale` | `bilinear` | `area` = média por área em luz linear quando o frame é maior que a janela (4K/5K numa tela 1440p) |
