@@ -282,13 +282,17 @@ class Brain:
 
 class Joint:
     """Actions that need both players at once (co-op only)."""
-    def __init__(self, rng, b1, b2):
+    WATER = (-69300, -6700)   # the river by the pier west of the spawn, where P2 drowned on 13/11 (z -411)
+
+    def __init__(self, rng, b1, b2, profile="default"):
         self.rng, self.b1, self.b2 = rng, b1, b2
         self.counts = Counter()
+        self.state = None          # the launch's GameState (P2's position and camera), set per launch
+        self.profile = profile
 
     def pick(self):
-        names = ("both_pause", "apart", "p2_far", "menus_cross", "both_fight", "p2_risk", "same_time_start")
-        w = (3, 3, 2, 3, 3, 2, 2)
+        names = ("both_pause", "apart", "p2_far", "menus_cross", "both_fight", "p2_risk", "same_time_start", "p2_water", "map_fight")
+        w = (3, 3, 2, 3, 3, 2, 2, 0, 0) if self.profile == "default" else (2, 1, 1, 2, 6, 2, 1, 5, 4)
         name = self.rng.choices(names, w)[0]
         self.counts[name] += 1
         g1, g2 = getattr(self, "j_" + name)()
@@ -344,6 +348,57 @@ class Joint:
     def j_both_fight(self):
         return self.b1.b_shoot(), self.b2.b_combo()
 
+    def j_map_fight(self):
+        """P1 opens and closes the map again and again while P2 fights (the 13/11 hang came right after a map close)."""
+        r = self.rng
+        def p1():
+            for _ in range(r.randint(3, 6)):
+                yield Step(0.3, ("SELECT",), menu=True); yield Step(r.uniform(0.8, 4), menu=True)
+                yield Step(0.3, (r.choice(("SELECT", "CIRCLE")),), menu=True); yield Step(r.uniform(0.5, 2.5), menu=True)
+        def p2():
+            for _ in range(4):
+                yield from self.b2.b_melee(); yield from self.b2.b_shoot()
+        return p1(), p2()
+
+    def j_p2_water(self):
+        """P2 steered into the river by the pier, from its own camera (view2 eye -> clone gives the camera's
+        forward); the sign of the stick's turn is learned from whether the distance drops. Then it stays in
+        the water until it goes down. P1 shoots meanwhile."""
+        r = self.rng
+        tx, ty = self.WATER
+        def p2():
+            sign, t0, check = 1.0, time.time(), None
+            while time.time() - t0 < 150:
+                v = self.state.v2 if self.state else None
+                if not v:
+                    yield Step(1.0, (), *stick(0)); continue
+                _, ex, ey, cx, cy, cz = v
+                dist = math.hypot(tx - cx, ty - cy)
+                if cz < -150 or dist < 400:      # in the water (or on its edge): keep walking in
+                    for _ in range(8): yield Step(1.0, (), *stick(0)); yield Step(0.12, ("CROSS",), *stick(0))
+                    return
+                fx, fy = cx - ex, cy - ey
+                dx, dy = tx - cx, ty - cy
+                ang = math.atan2(fx * dy - fy * dx, fx * dx + fy * dy) * sign
+                if check is None: check = (time.time(), dist, cx, cy)
+                elif time.time() - check[0] > 6:
+                    moved = math.hypot(cx - check[2], cy - check[3])
+                    if moved > 400 and dist > check[1] + 300:
+                        sign = -sign                 # running, but away from it: the other handedness
+                    elif moved < 300:                # blocked: climb over it, then go round
+                        lx, ly = stick(-ang)
+                        for _ in range(4): yield Step(0.7, (), lx, ly); yield Step(0.15, ("CROSS",), lx, ly)
+                        yield Step(r.uniform(1.5, 3), (), *stick(-ang + r.choice((-1.2, 1.2))))
+                    check = (time.time(), dist, cx, cy)
+                lx, ly = stick(-ang)
+                yield Step(0.9, (), lx, ly)
+                if r.random() < 0.3: yield Step(0.12, ("CROSS",), lx, ly)
+        def p1():
+            t0 = time.time()
+            while time.time() - t0 < 60:
+                yield from self.b1.b_shoot(); yield Step(r.uniform(0.5, 2))
+        return p1(), p2()
+
     def j_p2_risk(self):
         """P2 away from P1 into whatever is around, fighting all the way: the best chance of a P2 down."""
         r = self.rng
@@ -368,7 +423,9 @@ R = {
     "mem": re.compile(r"\[mem\] rss (\d+) MB"),
     "hitch": re.compile(r"\[vk hitch\] ([\d.]+) ms"),
     "m_open": re.compile(r"menu2: P([12]) opened menu (\d+)"),
-    "m_open2": re.compile(r"pausing CMenu (\d+) 0x[0-9A-F]+ opened outside menu2 with P([12])'s pad"),
+    "m_open2": re.compile(r"pausing CMenu (\d+) 0x[0-9A-F]+ opened outside menu2 (?:with|by) P([12])\b"),
+    "p2map": re.compile(r"P2's SELECT: map (\d+) opened for P2"),
+    "guard": re.compile(r"\[coop\] (relax 0x00254ACC .*: cut|rumble pattern .* would loop forever: ended)"),
     "m_close": re.compile(r"menu2: menu (\d+) 0x[0-9A-F]+ of P([12]) closed"),
     "null": re.compile(r"\[null-call\]|\[null-read\]|bctr to NULL|unresolved indirect call"),
 }
@@ -385,9 +442,12 @@ class GameState:
         self.ticks = deque(maxlen=50)   # (wall, hero1, clone, sx, sy, b2b4)
         self.p2pos = deque(maxlen=200)  # (wall, x, y, z)
         self.p1eye = deque(maxlen=100)  # (wall, x, y, z)
+        self.v2 = None                  # (wall, eye x, eye y, clone x, clone y, clone z): P2's camera and body
+        self.guards = []                # (wall, line number, kind, line)
         self.mem = []            # (wall, MB)
         self.hitches = []        # (wall, ms)
         self.menus = {1: {}, 2: {}}     # player -> {menu id: opened wall}
+        self.unowned = {}               # menu id -> opened wall: "owner unclear, left to the game"
         self.menu2_pause = False
         self.events = Counter()
         self.event_lines = deque(maxlen=400)   # (wall, kind, line)
@@ -408,7 +468,11 @@ class GameState:
             m = R["ticks"].search(line)
             if m: self.ticks.append((now, int(m.group(1)), int(m.group(2)), float(m.group(3)), float(m.group(4)), m.group(5))); return
             m = R["v2eye"].search(line)
-            if m: self.p2pos.append((now, int(m.group(4)), int(m.group(5)), int(m.group(6)))); return
+            if m:
+                g = [int(v) for v in m.groups()]
+                self.p2pos.append((now, g[3], g[4], g[5])); self.v2 = (now, g[0], g[1], g[3], g[4], g[5])
+                if g[5] < -150: self._ev("p2_below_ground_or_water", line)
+                return
             m = R["stats"].search(line)
             if m:
                 x, y = int(m.group(1)), int(m.group(2))
@@ -427,8 +491,23 @@ class GameState:
             if m: self.menus[int(m.group(1))][m.group(2)] = now; self._ev("menu_open", line); return
             m = R["m_open2"].search(line)
             if m: self.menus[int(m.group(2))][m.group(1)] = now; self._ev("menu_open", line); return
+            mt = re.search(r"menu trace: - CMenu (\d+) ", line)
+            if mt: self.unowned.pop(mt.group(1), None); return
+            m = R["p2map"].search(line)
+            if m: self.menus[2][m.group(1)] = now; self._ev("p2_map_open", line); return
+            m = R["guard"].search(line)
+            if m:
+                kind = "guard_relax_cut" if m.group(1).startswith("relax") else "guard_rumble_ended"
+                self.guards.append((now, self.n, kind, line)); self._ev(kind, line); return
+            if "owner unclear, left to the game" in line:
+                mu = re.search(r"pausing CMenu (\d+)", line)
+                if mu: self.unowned[mu.group(1)] = now
+                self._ev("menu_owner_unclear", line)
             m = R["m_close"].search(line)
-            if m: self.menus[int(m.group(2))].pop(m.group(1), None); self._ev("menu_close", line); return
+            if m:   # one CMenu per id: a close ends it for both (P2 may have "joined" P1's open map)
+                for pl in (1, 2): self.menus[pl].pop(m.group(1), None)
+                self.unowned.pop(m.group(1), None)
+                self._ev("menu_close", line); return
             if "world and sound paused" in line: self.menu2_pause = True; self._ev("both_pause", line); return
             if "world and sound run again" in line: self.menu2_pause = False; return
             if "Erro ao salvar" in line: self.save_err.append(now); self._ev("save_error_dialog", line); return
@@ -665,6 +744,9 @@ class Session:
             if self.args.replay: self.replay(L, pads, deadline)
             else: self.play(L, pads, deadline)
         finally:
+            if getattr(self, "mon", None) and self.mon.L is L:
+                try: self.mon.flush_context()
+                except OSError: pass
             for p in pads.values(): p.release()
             if L.t_world: self.play_s += time.time() - L.t_world
             L.stop()
@@ -705,11 +787,14 @@ class Session:
         brains = {1: Brain(self.rng, 1, coop)}
         if coop: brains[2] = Brain(self.rng, 2, coop)
         self.brains = brains
-        joint = Joint(self.rng, brains[1], brains.get(2)) if coop else None
+        if self.args.profile == "stress":   # P1 map open/close often (findings 3 and 6)
+            brains[1].mix = [(n, w * 3 if n == "map" else w) for n, w in brains[1].mix]
+        joint = Joint(self.rng, brains[1], brains.get(2), self.args.profile) if coop else None
+        if joint: joint.state = L.state
         gens = {p: None for p in pads}; until = {p: 0.0 for p in pads}
         inmenu = {p: False for p in pads}; menu_left = {p: 0.0 for p in pads}
         next_joint = time.time() + self.rng.uniform(40, 90)
-        mon = Monitor(self, L, pads, inmenu, menu_left)
+        mon = self.mon = Monitor(self, L, pads, inmenu, menu_left)
         while time.time() < deadline:
             now = time.time()
             if player_is_playing(): self.ended_by = "player started play.sh"; return
@@ -723,7 +808,8 @@ class Session:
                 name, g1, g2 = joint.pick(); self.joint_counts[name] += 1
                 self.say(f"joint: {name}")
                 gens[1], gens[2] = g1, g2; until[1] = until[2] = 0
-                next_joint = now + self.rng.uniform(60, 160)
+                next_joint = now + (self.rng.uniform(35, 90) if self.args.profile == "stress" else self.rng.uniform(60, 160))
+                if name == "p2_water": next_joint = now + 160   # the walk to the river takes up to 150 s
             for p, pad in pads.items():
                 if now < until[p]: continue
                 step = None
@@ -773,7 +859,8 @@ class Session:
         by = Counter(f["type"] for f in self.failures)
         lines = [f"# Autoplay — {self.args.mode} — {time.strftime('%Y-%m-%d %H:%M', time.localtime(self.t_start))}", "",
                  f"- duração: {dur / 60:.1f} min de sessão, {self.play_s / 60:.1f} min com o mundo rodando",
-                 f"- execuções do jogo: {len(self.launches)} (seed {self.args.seed}, fim: {self.ended_by})",
+                 f"- execuções do jogo: {len(self.launches)} (seed {self.args.seed}, perfil {self.args.profile}, fim: {self.ended_by})",
+                 f"- env extra: {' '.join(self.args.env) or '—'}",
                  f"- binário: `{self.args.bin}` ({time.strftime('%d/%m %H:%M', time.localtime(os.path.getmtime(self.args.bin)))})",
                  f"- trace de entradas: `trace.jsonl`; replay: `tests/autoplay.py --mode {self.args.mode} --replay <arquivo>`", "",
                  "## Falhas", ""]
@@ -808,6 +895,16 @@ class Session:
                              + " ".join(str(m) for _, m in s[:: max(1, len(s) // 25)]))
         else: lines.append("sem amostras")
         lines += ["", "## Eventos do log", "", ", ".join(f"{k} {v}" for k, v in self.events_all.most_common()) or "—"]
+        sel = Counter()
+        try:
+            for l in open(os.path.join(self.out, "trace.jsonl")):
+                r = json.loads(l)
+                if r["pad"].split() == ["SELECT"]: sel[r["p"]] += 1
+        except (OSError, ValueError): pass
+        lines += ["", f"SELECT apertado: P1 {sel[1]}, P2 {sel[2]}; mapas do P2 abertos (`P2's SELECT: map`): "
+                      f"{self.events_all['p2_map_open']}; P2 down {self.events_all['p2_down']}; "
+                      f"destrava do jogo {self.events_all['game_p2_unstick']}; guardas: relax {self.events_all['guard_relax_cut']}, "
+                      f"rumble {self.events_all['guard_rumble_ended']}"]
         acts = Counter()
         for b in getattr(self, "brains", {}).values(): acts.update({f"P{b.player} {k}": v for k, v in b.counts.items()})
         lines += ["", "## O que o bot fez", "", ", ".join(f"{k} {v}" for k, v in sorted(acts.items())) or "—"]
@@ -829,6 +926,7 @@ class Monitor:
         self.shot_prev = None; self.shot_seen = set(); self.static = {"top": 0, "bot": 0}
         self.fps_seen = 0; self.low_fps = 0; self.hitch_seen = 0; self.mem_alarm = 0
         self.passive = bool(sess.args.replay)
+        self.guard_seen = 0; self.ctx_due = []     # (wall due, failure dir, log line number)
         self.brains = getattr(sess, "brains", None) or {p: Brain(random.Random(0), p, len(pads) > 1) for p in pads}
 
     def take_reactions(self):
@@ -887,6 +985,13 @@ class Monitor:
             if old and mb_new - old[-1] >= s.args.mem_growth:
                 self.mem_alarm = now
                 s.fail(L, "mem_growth", f"rss {old[-1]} -> {mb_new} MB in 10 min (first {mem[0][1]} MB)", cooldown=600)
+        # the co-op guards (relax recursion cut, endless rumble pattern ended): every one, with the log around it
+        with st.lock: gs = st.guards[self.guard_seen:]; self.guard_seen = len(st.guards)
+        for t, ln, kind, line in gs:
+            s.fail(L, kind, line.strip()[:400], cooldown=0)
+            self.ctx_due.append((now + 20, os.path.join(s.out, s.failures[-1]["dir"]), ln))
+        for item in [c for c in self.ctx_due if c[0] <= now]:
+            self.ctx_due.remove(item); self.write_context(*item[1:])
         # "Erro ao salvar" loop
         with st.lock: se = [t for t in st.save_err if now - t < 10]
         if len(se) >= 20: s.fail(L, "save_error_loop", f"'Erro ao salvar' {len(se)} times in 10 s", cooldown=300)
@@ -905,6 +1010,15 @@ class Monitor:
                     s.fail(L, "menu_wont_close", f"P{p} menu {','.join(stale)} still open after {self.close_tries[p]} closes "
                                                   f"({now - min(om.values()):.0f} s)", cooldown=300)
             elif not om: self.close_tries[p] = 0
+        # a pausing menu nobody owns (left to the game): both players back out of it
+        if not self.passive:
+            with st.lock: un = {k: t for k, t in st.unowned.items() if now - t > 8}
+            if un:
+                for p in self.pads:
+                    if self.menu_quiet(p, 3): self.react(p, "close_unowned_menu", self.brains[p].r_close_menu(), min_gap=5)
+                if now - min(un.values()) > 60:
+                    s.fail(L, "unowned_menu_stuck", f"menu {','.join(un)} opened with no owner still open after "
+                                                    f"{now - min(un.values()):.0f} s", cooldown=300)
         # pushing the stick, per player
         for p, pad in self.pads.items():
             if pad.pushing() and not self.inmenu[p]:
@@ -914,6 +1028,18 @@ class Monitor:
         else: self.solo_checks(now)
         self.shots(now)
         return None
+
+    def write_context(self, d, ln, before=300, after=300):
+        """The game log from `before` lines ahead of line ln to `after` lines past it (written 20 s later)."""
+        with open(self.L.log, errors="replace") as f:
+            lines = f.read().splitlines()
+        with open(os.path.join(d, "log_context.txt"), "w") as f:
+            for i in range(max(0, ln - before), min(len(lines), ln + after)):
+                f.write(("=> " if i == ln - 1 else "   ") + lines[i] + "\n")
+
+    def flush_context(self):
+        for item in self.ctx_due: self.write_context(*item[1:])
+        self.ctx_due = []
 
     def copy_stalls(self):
         """A hang: the host stacks of the game (our own child) and the runtime's stall dumps, before the kill."""
@@ -1004,6 +1130,8 @@ def main():
     ap.add_argument("--replay", default=None, help="an inputs.jsonl (failure slice) or trace.jsonl to play back")
     ap.add_argument("--env", action="append", default=[], help="extra KEY=VALUE for the game")
     ap.add_argument("--max-launches", type=int, default=8)
+    ap.add_argument("--profile", choices=("default", "stress"), default="default",
+                    help="stress: P2 into the water, both shooting, P1's map open/close often")
     ap.add_argument("--hang-s", type=float, default=30)
     ap.add_argument("--low-fps", type=float, default=20)
     ap.add_argument("--freeze-ms", type=float, default=1000)

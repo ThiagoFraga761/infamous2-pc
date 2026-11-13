@@ -139,3 +139,150 @@ de SELECT (bit 0x0001 que acabou de descer) em vez de "algum botão no pad". **B
 - O replay reproduz o que depende pouco de tempo (achado 4); o que depende de física/IA (1, 3) diverge.
 - O binário foi recompilado por outros agentes durante as sessões (04:23, 05:19, 05:45, 06:00); cada
   `report.md` registra o horário do binário.
+
+---
+
+# Rodada 2 (13/11, 06:54–08:12): build com as correções do commit 83968f2
+
+Pedido: duas sessões co-op de 30 min no build atual (binário de 06:53), forçando morte do P2 na
+água, os dois atirando e o mapa do P1 abrindo/fechando sempre; confirmar sem crash/travamento; listar
+toda linha `[coop] relax ... cut` e `[coop] rumble pattern ... ended` com as entradas de 60 s e o log
+ao redor; conferir os achados 3–5.
+
+## Mudanças no bot para esta rodada
+
+- `--profile stress`: mapa do P1 3× mais frequente; ações conjuntas a cada 35–90 s com peso para
+  `both_fight` (os dois atirando), `map_fight` (P1 abre/fecha o mapa 3–6 vezes enquanto o P2 luta) e
+  `p2_water` (o P2 é guiado até o rio do píer, (−69300, −6700), pela própria câmera: `view2 eye` →
+  `clone` dá a frente da câmera; o sinal do giro é aprendido pela distância; parado = sobe/contorna;
+  dentro d'água continua andando até cair).
+- `--env PS3RECOMP_COOP_LEASH=40000` nas duas sessões: com a coleira de 80 m do jogador o P2 é puxado
+  de volta antes de chegar ao rio (145 m do spawn). Única diferença de configuração para o jogador.
+- Cada linha de guarda vira uma falha com `inputs.jsonl` (60 s antes) e `log_context.txt` (300 linhas
+  antes e 300 depois, escrito 20 s depois; a linha da guarda marcada com `=>`).
+- Parser: o mapa do P1 agora loga `opened outside menu2 by P1`; o mapa do P2, `P2's SELECT: map 703
+  opened for P2`; um fechamento encerra o menu para os dois (antes, um P2 que "entrava" no mapa aberto
+  do P1 ficava aberto no estado do bot, o que gerou um `menu_wont_close` falso na sessão A);
+  menu pausante sem dono (`owner unclear, left to the game`) aberto por mais de 8 s → os dois apertam
+  CIRCLE; mais de 60 s → falha `unowned_menu_stuck`.
+
+## Sessões
+
+| sessão | seed | mundo rodando | crash | travamento | P2 down | linhas de guarda | pasta (`work/runs/`) |
+|---|---|---|---|---|---|---|---|
+| A | 41 | 29,5 min | 0 | 0 | 2 (1 no rio) | rumble 8, relax 0 | `autoplay_coop_20261113_065733` |
+| B (1ª tentativa, parada aos 13 min) | 57 | 12,8 min | 0 | 0 | 0 | rumble 8, relax 0 | `autoplay_coop_20261113_072741` |
+| B | 58 | 29,5 min | 0 | 0 | 4 (2 no rio, 1 no ar) | rumble 8, relax 0 | `autoplay_coop_20261113_074102` |
+
+A 1ª tentativa de B foi parada porque o P2 ficou preso para sempre no pad nulo (achado 7 abaixo);
+o bot ganhou a reação ao menu sem dono e B rodou de novo com outra seed. Mais uma tentativa curta de A
+(`autoplay_coop_20261113_065454`, 3 min) foi parada para melhorar o caminho até o rio.
+
+FPS (B): p50 58,7, p5 46,1, mínimo 43,7; pior quadro 55 ms. Memória: A 821 → 853 MB, B 827 → 853 MB
+em 28 min (mesma subida lenta de antes).
+
+**Nenhum crash e nenhum travamento** em 72 min de mundo rodando, com 6 mortes do P2 (3 claramente na água do
+rio), 140 SELECT do P1 (44 ações de mapa + 9 `map_fight`) e 12 `both_fight`.
+
+## Linhas de guarda
+
+**`relax 0x00254ACC ... cut`: nenhuma** nas três execuções, inclusive nas 3 mortes na água
+(`P2 down (gun death state)` em (−66109, −5681, −119), (−68118, −7882, −435), (−69004, −7860, −842)).
+O cenário do crash de 13/11 (morte na água seguida de teleporte) não voltou a causar recursão.
+
+**`rumble pattern ... would loop forever: ended`: 24 linhas** (8 em cada execução — o jogo só imprime
+as 8 primeiras de cada execução, então o número real é maior). Todas com a mesma forma:
+
+```
+[coop] rumble pattern 0x40125950 (1074944368 steps, cycle 0 ticks) on 0x00A05F34 would loop forever: ended
+[coop] rumble pattern 0x40125970 (1074944400 steps, cycle 0 ticks) on 0x00A05F34 would loop forever: ended
+```
+
+Leitura **[log]**: só duas tabelas (`0x40125950`, `0x40125970`) e só dois objetos (`0x00A05F34`,
+`0x00A065C4`). O "número de passos" é sempre **a própria tabela + 0x20** (`1074944368 = 0x40125970 =
+0x40125950 + 0x20`; `1074944400 = 0x40125990 = 0x40125970 + 0x20`): a primeira palavra da tabela é um
+ponteiro, não uma contagem. **[guess]** a guarda está lendo o layout errado e encerra padrões normais
+de vibração (ela dispara 76 s depois do mundo carregar, a cada poucos minutos, quase sempre com o P1
+atirando com L1+R1 ou aterrissando de um pulo — os eventos normais de vibração). Ou seja, estas linhas
+**não** são evidência do laço de 13/11; efeito colateral provável: a vibração desses padrões é cortada.
+Vale conferir o layout (`[tab+0]` → entradas em `tab+0x20`?) antes de usar a guarda como sinal.
+
+| sessão | t (s) | tabela | objeto | P1 (últimas entradas) | P2 | evidência (`failures/…`, com `inputs.jsonl` e `log_context.txt`) |
+|---|---|---|---|---|---|---|
+| 065733 | 76 | `0x40125970` | `0x00A05F34` | L1 RX=81 → L1 R1 RX=81 | LX=95 LY=4 | `failures/001_guard_rumble_ended` |
+| 065733 | 84 | `0x40125950` | `0x00A05F34` | L1 RX=116 → (solto) | LX=1 LY=136 | `failures/002_guard_rumble_ended` |
+| 065733 | 108 | `0x40125950` | `0x00A05F34` | L1 R1 RX=102 → L1 RX=102 | LX=105 LY=2 | `failures/003_guard_rumble_ended` |
+| 065733 | 210 | `0x40125950` | `0x00A065C4` | L1 RX=101 → L1 R1 RX=101 | LX=129 LY=255 | `failures/004_guard_rumble_ended` |
+| 065733 | 278 | `0x40125950` | `0x00A05F34` | CROSS LX=207 LY=28 → LX=207 LY=28 | LX=48 LY=227 | `failures/005_guard_rumble_ended` |
+| 065733 | 369 | `0x40125950` | `0x00A065C4` | CROSS LX=247 LY=171 → LX=247 LY=171 | LX=8 LY=84 | `failures/006_guard_rumble_ended` |
+| 065733 | 417 | `0x40125950` | `0x00A065C4` | LX=172 → L3 | LX=160 LY=4 | `failures/007_guard_rumble_ended` |
+| 065733 | 442 | `0x40125970` | `0x00A05F34` | L1 RX=111 → (solto) | LX=146 LY=1 | `failures/008_guard_rumble_ended` |
+| 074102 | 218 | `0x40125950` | `0x00A05F34` | LX=4 LY=99 → LX=1 LY=139 | L1 RX=83 | `failures/001_guard_rumble_ended` |
+| 074102 | 312 | `0x40125950` | `0x00A05F34` | SELECT → (solto) | LX=52 LY=139 RX=59 RY=120 | `failures/002_guard_rumble_ended` |
+| 074102 | 377 | `0x40125950` | `0x00A05F34` | LX=138 LY=0 → CROSS LX=138 LY=0 | LX=248 LY=167 | `failures/003_guard_rumble_ended` |
+| 074102 | 394 | `0x40125950` | `0x00A065C4` | CROSS LX=52 LY=138 → LX=52 LY=138 | CROSS LX=239 LY=66 | `failures/004_guard_rumble_ended` |
+| 074102 | 397 | `0x40125950` | `0x00A05F34` | LX=52 LY=138 → L1 RX=85 | LX=254 LY=133 | `failures/005_guard_rumble_ended` |
+| 074102 | 438 | `0x40125950` | `0x00A065C4` | CROSS LX=97 LY=3 → LX=97 LY=3 | LX=149 LY=1 | `failures/006_guard_rumble_ended` |
+| 074102 | 513 | `0x40125950` | `0x00A05F34` | L1 RX=168 → (solto) | CROSS LX=145 LY=254 | `failures/007_guard_rumble_ended` |
+| 074102 | 634 | `0x40125950` | `0x00A05F34` | L1 RX=157 → LX=149 LY=167 | CROSS LX=10 LY=78 | `failures/008_guard_rumble_ended` |
+
+(A 1ª tentativa de B tem mais 8 iguais em `autoplay_coop_20261113_072741/failures/00[1-8]_guard_rumble_ended`.)
+
+## Achados 3–5 de novo
+
+| achado | resultado |
+|---|---|
+| 3. Travamento em `func_002D2150` depois de fechar o mapa / com os dois atirando | **não voltou**: 140 SELECT do P1, 9 `map_fight`, 12 `both_fight`, nenhum log parado, pior quadro 55 ms (B). Como a guarda dispara em padrões normais (acima), não dá para dizer pelo log se ela evitou um laço real |
+| 4. Destrava teleporta quem escala | **corrigido no que importa**: 5 (A) e 8 (B) teleportes em 30 min, todos com 6 s sem mover em 3D (antes: 16 em 25 min com 3 s). Os que restam são o P2 empurrando parede por 6 s no caminho guiado até o rio — artefato do bot |
+| 5. SELECT do P2 não abre o mapa | **corrigido**: 8 `P2's SELECT: map 703 opened for P2` em A (11 SELECT, os outros fecham) e 8 em B (19 SELECT) |
+| 6. Mapa do P1 vira pausa global | o mapa do P1 não teve mais `owner unclear` (o dono agora é quem segura SELECT). O caso que sobrou é outro: achado 7 |
+
+## Achados novos
+
+### 7. Página de poderes aberta de dentro da pausa fica sem dono: pausa global e P2 preso no pad nulo
+
+**[log]** 1ª tentativa de B (`autoplay_coop_20261113_072741/failures/009_p2_null_pad`): P1 e P2 com a
+pausa (688) aberta (`both want the pause`); o P2 aperta BAIXO e START dentro dela; abre o 691 (a tela
+de poderes/XP, tela cheia — `shot_036176.png`):
+
+```
+[coop] menu2: pausing CMenu 691 0x49308CB0 opened outside menu2, pads +1C 0x00000000 / 0x00000000: owner unclear, left to the game
+```
+
+Daí em diante o P2 fica com `clone +2B4 0x00A065F0` (pad nulo), `pad1 focus 0x00A065B4`, até o fim da
+execução (mais de 3 min; nenhum fechamento do 691 no log); o P1 segue jogando. Na sessão A
+(`failures/010_world_paused`) o mesmo caminho (P2 aperta CROSS dentro da sua pausa → 691 sem dono,
+depois `pausing CMenu 688 ... owner unclear`) parou o mundo dos dois (`hero1 vf83 0`) por 16 amostras.
+
+Entradas: `docs/autoplay/repro_powers_page_from_pause_p2_null_pad.jsonl` e
+`docs/autoplay/repro_unowned_pause_menu_world_paused.jsonl`. Repro manual: os dois na pausa, P2 desce
+até "Poderes" e confirma. **Bug real (co-op)**: um menu aberto *de dentro* de um menu com dono deveria
+herdar o dono (o 691 abre com os dois pads soltos, por isso a regra de "quem segura o botão" não acha
+ninguém).
+
+### 8. P2 lançado ao céu depois de dois "put back" seguidos
+
+**[log]** B (`autoplay_coop_20261113_074102`, `p2_sky_context.txt`): o P2 cai de um telhado longe
+do P1; a coleira o põe de volta duas vezes em 1 s, a segunda abaixo do chão sem chão achado:
+
+```
+[coop] stream: clone was 3260 cm away (dz -851), put back beside the hero -> z 1152 ground 0x00000000
+[coop] stream: clone was 1022 cm away (dz -936), put back beside the hero -> z -10 ground 0x00000000
+[coop] view2 eye ... clone (-43051,-9638,3903)
+[coop] view2 eye ... clone (-43353,-9290,17604)
+[coop] view2 eye ... clone (-43701,-9248,29672)
+[coop] view2 eye ... clone (-44052,-9213,40331)
+[coop] P2 down (gun death state ...)
+```
+
+O corpo sobe 400 m em ~6 s e morre. **[guess]** posto dentro da geometria (z −10, sem chão), a
+física o ejeta para cima. Entradas: `docs/autoplay/repro_p2_putback_launched_into_sky.jsonl` (60 s antes
+da morte). **Bug real (co-op)**, uma vez em 72 min.
+
+## Artefatos do bot nesta rodada
+
+| o que | por quê |
+|---|---|
+| `menu_wont_close` (A, `009`) | o P2 "entrou" no mapa já aberto do P1; o fechamento veio como `of P1 closed` e o bot não tirava o mapa do P2; corrigido |
+| teleportes do destrava em B | o P2 guiado até o rio empurra parede por 6 s; o destrava faz o que deve |
+| coleira em 400 m | a sessão usa `PS3RECOMP_COOP_LEASH=40000` para o P2 chegar ao rio; com a coleira do jogador o achado 8 pode ser mais ou menos frequente |
