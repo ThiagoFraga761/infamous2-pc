@@ -839,6 +839,25 @@ static uint32_t dop_attach(ppu_context* c, uint32_t cl)
     if (rd32(d + 0x1CD0) != cl || !nm) { wr32(d + 0x2B4, 0); wr32(d + 0x2B0, d + 0x2C0); call(c, 0x001B1AC8u, d, 0, 0); fprintf(stderr, "[coop ally] dop: not wrapped, unspawned\n"); return 0; }
     hide_body(c, cl);
     hide_kit(c, cl);
+    { const char* dp = getenv("PS3RECOMP_COOP_P2_DICTDUMP");
+      if (dp) {   /* the animation dictionaries of both records ([[rec+0x24]], +0x24 entries {key, cell}, +0x28 count) */
+          const uint32_t rr[2] = { g_ally_rec, rd32(cl + 0x14) };
+          for (int w = 0; w < 2; w++) {
+              char fn[512]; snprintf(fn, sizeof fn, "%s/dict_%s.txt", dp, w ? "cole" : "ally");
+              FILE* f = fopen(fn, "w"); if (!f) continue;
+              const uint32_t dh = rd32(rr[w] + 0x24), dict = ok(dh, 4) ? rd32(dh) : 0;
+              const uint32_t ents = ok(dict, 0x30) ? rd32(dict + 0x24) : 0, n = ok(dict, 0x30) ? rd32(dict + 0x28) : 0;
+              fprintf(f, "dict 0x%08X entries 0x%08X n %u\n", dict, ents, n);
+              for (uint32_t i = 0; i < n && i < 4096 && ok(ents, 8 * n); i++) {
+                  const uint32_t key = rd32(ents + 8 * i), cell = rd32(ents + 8 * i + 4), r = ok(cell, 4) ? rd32(cell) : 0;
+                  fprintf(f, "%u key 0x%X rec 0x%08X type 0x%X", i, key, r, ok(r, 4) ? rd32(r) : 0);
+                  if (ok(r, 0x100)) { fprintf(f, " |"); for (uint32_t k = 0; k < 0x100; k += 4) fprintf(f, " %08X", rd32(r + k)); }
+                  fprintf(f, "\n");
+              }
+              fclose(f);
+              fprintf(stderr, "[coop ally] dictionary dump %s: %u entries\n", fn, n);
+          }
+      } }
     { const char* dp = getenv("PS3RECOMP_COOP_P2_SKELDUMP");
       if (dp) {   /* the skeleton block of both models, raw, for offline reading (ALLIES.md 10.9) */
           const uint32_t mm[2] = { rd32(rd32(d + 0x190) + 0x614), g_cole_model };
@@ -868,6 +887,99 @@ static uint32_t dop_attach(ppu_context* c, uint32_t cl)
           }
       } }
     return d;
+}
+
+
+/* ---- PS3RECOMP_COOP_P2_ANIM=native (ALLIES.md 11.2): the ally's own NPC clips while P2 is on the ground ----
+ * Three animations from the ally's dictionary ([[record+0x24]]: +0x24 sorted {key, cell} pairs, +0x28 count;
+ * func_0029F650 looks one up) are made on the body with func_0030BF40(owner, 0x324, key, dict), the way
+ * CAnimSkill::vf5 does: an idle (CAnimIdle) and two locomotion blends (CAnimBlendStrafe, five directional
+ * clips each; the float at record +0x78 reads as the clip set's speed in cm/s). Each frame their ALPHA
+ * (set_ALPHA 0x6AC0A4) follows the clone's ground speed and the walk/run MASTER_SPEED (0x1FE34) the ratio to
+ * the set's speed. In the air or anywhere the clone leaves the ground (climb, hang, grind, glide) the alphas
+ * drop to 0 and the pose copy runs again. */
+static int g_anim_native = -1;
+static uint32_t g_nat[3], g_nat_key[3] = { 0x898Au, 0x8100u, 0x80CEu };
+static float g_nat_speed[3] = { 0.0f, 150.0f, 600.0f };
+static int g_nat_on;            /* the native clips drive the body this frame */
+static uint32_t g_nat_frame, g_nat_ms, g_nat_logs, g_nat_maps;
+static float g_nat_px, g_nat_py, g_nat_v;
+static uint32_t ally_dict(void)
+{
+    const uint32_t dh = ok(g_ally_rec, 0x30) ? rd32(g_ally_rec + 0x24) : 0;
+    return ok(dh, 4) ? rd32(dh) : 0;
+}
+static uint32_t dict_rec(uint32_t dict, uint32_t key)
+{
+    const uint32_t ents = ok(dict, 0x30) ? rd32(dict + 0x24) : 0, n = ok(dict, 0x30) ? rd32(dict + 0x28) : 0;
+    for (uint32_t i = 0; i < n && i < 8192 && ok(ents, 8 * n); i++)
+        if (rd32(ents + 8 * i) == key) { const uint32_t cell = rd32(ents + 8 * i + 4); return ok(cell, 4) ? rd32(cell) : 0; }
+    return 0;
+}
+static void callf(ppu_context* c, uint32_t fn, uint32_t a, float f)
+{
+    ppu_context saved = *c;
+    c->gpr[3] = a; c->fpr[1] = f;
+    coop_call_addr(c, fn);
+    *c = saved;
+}
+static void nat_attach(ppu_context* c, uint32_t d)
+{
+    if (g_anim_native < 0) {
+        const char* v = getenv("PS3RECOMP_COOP_P2_ANIM");
+        g_anim_native = v && !strcasecmp(v, "native");
+        const char* k = getenv("PS3RECOMP_COOP_P2_NATKEYS");   /* idle,walk,run in hex */
+        if (k) sscanf(k, "%x,%x,%x", &g_nat_key[0], &g_nat_key[1], &g_nat_key[2]);
+    }
+    memset(g_nat, 0, sizeof g_nat); g_nat_on = 0; g_nat_logs = 0;
+    if (!g_anim_native) return;
+    const uint32_t dict = ally_dict();
+    for (int i = 0; i < 3; i++) {
+        const uint32_t r = dict_rec(dict, g_nat_key[i]);
+        if (!ok(r, 0x80)) { fprintf(stderr, "[coop ally] native: key 0x%X not in the dictionary 0x%08X\n", g_nat_key[i], dict); continue; }
+        if (i) { const float sp = rdf(r + 0x78); if (sp > 10.0f && sp < 2000.0f) g_nat_speed[i] = sp; }
+        g_nat[i] = call6(c, 0x0030BF40u, d, 0x324u, g_nat_key[i], dict, 0, 0);
+        if (g_nat[i] == 0xFFFFFFFFu) g_nat[i] = 0;
+        fprintf(stderr, "[coop ally] native: key 0x%X record 0x%08X type 0x%X speed %.0f -> animation 0x%08X vt 0x%08X\n",
+                g_nat_key[i], r, rd32(r), (double)g_nat_speed[i], g_nat[i], ok(g_nat[i], 4) ? rd32(g_nat[i]) : 0);
+    }
+}
+/* once a game frame */
+static void nat_tick(ppu_context* c, uint32_t cl)
+{
+    if (!g_anim_native || !g_dop) return;
+    const uint32_t fr = rd32(0x9BFC74u);
+    if (fr == g_nat_frame) return;
+    g_nat_frame = fr;
+    const uint32_t now = ms_now();
+    const float x = rdf(cl + 0x90), y = rdf(cl + 0x94);
+    if (g_nat_ms && now > g_nat_ms) {
+        const float dt = (float)(now - g_nat_ms) / 1000.0f, dx = x - g_nat_px, dy = y - g_nat_py;
+        const float v = sqrtf(dx * dx + dy * dy) / (dt > 0.001f ? dt : 0.001f);
+        g_nat_v = g_nat_v * 0.7f + (v < 3000.0f ? v : 0.0f) * 0.3f;   /* light smoothing */
+    }
+    g_nat_px = x; g_nat_py = y; g_nat_ms = now;
+    const int grounded = rd32(cl + 0x390) != 0;
+    const int on = grounded && g_nat[0] && g_nat[1] && g_nat[2];
+    float a[3] = { 0, 0, 0 };
+    if (on) {
+        const float v = g_nat_v, vw = g_nat_speed[1], vr = g_nat_speed[2];
+        if (v <= vw) { a[1] = v / vw; a[0] = 1.0f - a[1]; }
+        else if (v < vr) { a[2] = (v - vw) / (vr - vw); a[1] = 1.0f - a[2]; }
+        else a[2] = 1.0f;
+        if (a[1] > 0.0f) callf(c, 0x0001FE34u, g_nat[1], fmaxf(0.5f, fminf(2.0f, v / vw)));
+        if (a[2] > 0.0f) callf(c, 0x0001FE34u, g_nat[2], fmaxf(0.5f, fminf(2.0f, v / vr)));
+    }
+    for (int i = 0; i < 3; i++) if (ok(g_nat[i], 0x190)) callf(c, 0x006AC0A4u, g_nat[i], a[i]);
+    if (on != g_nat_on) {
+        /* the doppelganger's own copy off while the clips drive it (its maps write +0xF8 after the job) */
+        if (on) { g_nat_maps = rd32(g_dop + 0x2B4); wr32(g_dop + 0x2B4, 0); }
+        else wr32(g_dop + 0x2B4, g_nat_maps);
+        if (g_nat_logs++ < 40) fprintf(stderr, "[coop ally] native %s (speed %.0f cm/s, %s)\n", on ? "on" : "off: pose copy", (double)g_nat_v, grounded ? "grounded" : "no ground");
+        g_nat_on = on;
+    }
+    static uint32_t last_log;
+    if (on && now - last_log > 1000u && g_nat_logs < 60) { last_log = now; g_nat_logs++; fprintf(stderr, "[coop ally] native: v %.0f alpha idle %.2f walk %.2f run %.2f\n", (double)g_nat_v, (double)a[0], (double)a[1], (double)a[2]); }
 }
 
 static void dop_log(uint32_t cl)
@@ -929,10 +1041,11 @@ void coop_ally_tick(struct ppu_context* c, uint32_t hero, uint32_t cl)
         if (g_dop_tried || ms_now() - g_cl_seen_ms < 1500u) return;   /* after the clone has been placed and run a few frames */
         g_dop_tried = 1;
         g_dop = dop_attach(c, cl);
-        if (g_dop) { g_dop_cl = cl; g_dop_hero = hero; g_dop_t0 = g_dop_log_ms = ms_now(); g_dop_logs = 0; }
+        if (g_dop) { g_dop_cl = cl; g_dop_hero = hero; g_dop_t0 = g_dop_log_ms = ms_now(); g_dop_logs = 0; nat_attach(c, g_dop); }
         return;
     }
     if (!g_rigid_off) dop_rigid_tick(cl);
+    nat_tick(c, cl);
     if (g_dop_logs < (getenv("PS3RECOMP_COOP_P2_RIGLOG") ? 40 : 4) && ms_now() - g_dop_log_ms > (getenv("PS3RECOMP_COOP_P2_RIGLOG") ? 500u : 2000u)) { g_dop_log_ms = ms_now(); g_dop_logs++; dop_log(cl); }
 }
 
@@ -942,6 +1055,7 @@ void coop_ally_tick(struct ppu_context* c, uint32_t hero, uint32_t cl)
  * current slot (obj+0x11E: +0x238 + slot*0x60), written by each object's job during the update. */
 void coop_ally_frame(void)
 {
+    if (g_nat_on) return;   /* the ally's own clips drive the body */
     if (!g_dop || !g_nhead || !g_dop_cl || !ok(g_dop, 0x1CF0) || rd32(g_dop) != VT_DOP || !ok(g_dop_cl, 0x400)) return;
     const int sd = (int8_t)vm_base[g_dop + 0x11E], sc = (int8_t)vm_base[g_dop_cl + 0x11E];
     if (sd < 0 || sd > 1 || sc < 0 || sc > 1) return;

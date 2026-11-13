@@ -585,3 +585,39 @@ nos nós 0..88; a contagem de nós (174 / 198) também é conferida.
 
 Resultado: `runs/allyanim_zeke_151455_129391/zeke_legs.png` (vista do P1: o Zeke andando com o joelho
 dobrado e a passada aberta, cabeça no lugar).
+
+### 11.2 Clipes do próprio NPC (`PS3RECOMP_COOP_P2_ANIM=native`) [código + medido + testado]
+
+**Dicionário de animação**: `[registro+0x24]` aponta para uma estrutura cujo 1º campo é o dicionário;
+nele `+0x24` = vetor ordenado de pares `{chave, célula}` (8 B) e `+0x28` a contagem; `func_0029F650`
+faz a busca binária (`func_00654128`) e devolve o registro da célula. Zeke: 303 entradas (Cole 831).
+Tipos (tabela `0x91C514`): 233 `CAnimation` (0x324), 38 `CAnimBlendStrafe` (0x328), 1 `CAnimIdle`
+(0x327, chave `0x898A`), 4 `CAnimBlendParkour`, 4 `CAnimBlendFlinch`, `CAnimBlendAim`,
+`CAnimBlendNpcGun` x2... **Não há `CAnimBlendRun`** no NPC: a locomoção dele são os `CAnimBlendStrafe`
+(5 clipes direcionais cada). O float em `registro+0x78` dos strafe parece a velocidade do conjunto
+(cm/s): 60, 68, 94, 114, 137, 149, 164, 350, 404, 432, 474, 529, 600, 617, 667, 675...
+
+**Nomes**: as chaves são símbolos sem string no EBOOT (a tabela `{nome, id}` de 0x8D2868 não tem
+juntas nem animações): **nome dos clipes não achado**. Escolhi pelos tipos e pela velocidade: idle
+`0x898A` (o único `CAnimIdle`), andar `0x8100` (149 cm/s), correr `0x80CE` (667 cm/s); dá para trocar
+com `PS3RECOMP_COOP_P2_NATKEYS=idle,walk,run` (hex).
+
+**Como liga**: `func_0030BF40(corpo, 0x324, chave, dicionário)` (o que `CAnimSkill::vf5` faz) cria as
+três `CAnimation` no corpo. A cada quadro do jogo (`0x9BFC74`): velocidade do clone no chão (delta de
+`+0x90`, suavizada 0,7/0,3), `ALPHA` (`set_ALPHA` 0x6AC0A4) de cada uma pela velocidade (idle -> andar
+entre 0 e 149, andar -> correr entre 149 e 667) e `MASTER_SPEED` (0x1FE34) = v / velocidade do conjunto
+(0,5..2). Sem chão (`clone+0x390 == 0`: pulo, queda, escalada, barra, grind, planar) os alphas vão a 0, os
+mapas do doppelganger voltam e a cópia de pose (10.x/11.1) assume.
+
+**Como o NPC alimenta o próprio grafo** (tática -> `CNpcSkill` -> qual strafe e o parâmetro de
+direção): **não rastreado ainda**. O strafe aqui recebe só o alpha e a velocidade; a direção é a do
+corpo (filho do clone, sempre de frente), então andar de lado/de costas toca o clipe para a frente.
+
+**Medido** (`runs/allyanim_zeke_152242_193034`, log `native:` 1x/s): parado `idle 1,00`; correndo
+800..940 cm/s `run 1,00`; desacelerando 334 cm/s `walk 0,64 run 0,36`; 20..32 cm/s `idle 0,8 walk 0,2`.
+A mistura entre os três é contínua (por quadro). **A troca native <-> cópia é seca** (um quadro):
+`native off: pose copy (no ground)` no pulo e `native on (grounded)` na volta. Screenshot:
+`runs/allyanim_zeke_152242_193034/zeke_native.png` (parado com a pose de espera do NPC; andando
+com os braços do NPC, não os do Cole).
+
+Padrão continua `copy`.
