@@ -167,3 +167,28 @@ fica em 1 e os seguintes não entram (a tática segura o ataque): falta liberar 
 - **Não confirmado em imagem**: nessa rodada a câmera do P2 ficou presa num canteiro e ela saiu do quadro;
   os screenshots não mostram o jato. O jato em si está provado em §7.
 - O P1 nunca é alvo (filtro acima).
+
+## 9. Alvo inimigo, varredura, vida, morte [medido]
+
+- **Posição do alvo no log**: agora por `CXo::get_pos` (0x46B568, volta em `v2`); o `CGunTarget` dela não
+  tem a matriz em `+0xB0` (o log antigo mostrava ponteiros).
+- **Inimigo de teste** (`PS3RECOMP_COOP_P2_TESTENEMY=<cm>`): um `first_thug` spawnado pelo mesmo
+  `func_002A2B78` (arquivo `0x764`, o pacote já está nos slots em mundo aberto), com a roupa ligada
+  (`show_body`). Ele aparece e fica parado (sem tática). Vira o alvo do R1.
+- **Ataque contra ele: a tática ativa, mas nada acerta.** Com o militia a 4,4 m ou 7,3 m da Kuo:
+  `+0x654` = 1 e `IS_ACTIVE` = 1 700 ms depois, ela se vira e gesticula, mas não sai jato visível e a vida
+  dele fica 300/300 (`runs/possess_kuo_172056_574589/aim.png`). O jato visível de §7 foi contra o P1.
+  **Por que contra o NPC não sai: não achado ainda** (palpites: a animação `0x39288` é o gelo de "assist"
+  da Kuo para o herói — a tática tem `ASSIST_SOURCE/TARGET_POINT` — e o golpe de dano é outra entrada;
+  ou o alvo precisa estar com IA/ativo no mundo).
+- **Varredura** (`PS3RECOMP_COOP_P2_ATKSCAN=1`, 16 chaves `0x39288..0x392DF` contra o militia): todas
+  aceitas pela tática, nenhuma tirou vida do alvo. Os screenshots dessa rodada pegaram a vista errada
+  (sem ela no quadro), então **o que cada chave faz na tela: não medido ainda**
+  (`runs/possess_kuo_172159_585423`).
+- **Vida**: `CStep` `MAX_HIT_POINTS` `+0x7BC`, `CURRENT_HIT_POINTS` `+0x7C0` (Kuo 300/300, militia
+  300/300). Leitura só no log a cada 2 s (`[coop possess] hp ...`): o port não tem uma API de overlay de UI
+  para desenhar texto na tela (**não existe** no código do port hoje).
+- **Morte** (`PS3RECOMP_COOP_P2_TESTKILL_MS`): `set_CURRENT_HIT_POINTS(0)` (0x6ABD84) deixa a vida em 0,
+  mas **ela não morre**: `IS_DEAD` continua 0 e o respawn não dispara. A morte de NPC vem do caminho de dano
+  (`CNpc::vf49` 0x1DCCE8 / `ADJUST_HIT_POINTS` 0x4DB490 -> `func_00349584`), não do valor; testar com dano
+  real fica pendente.

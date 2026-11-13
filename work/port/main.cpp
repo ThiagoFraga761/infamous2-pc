@@ -216,6 +216,8 @@ extern "C" int coop_call_addr(struct ppu_context* c, uint32_t addr)
     case 0x004E58A4u: func_004E58A4(c); break;   /* CAngelIceAttackTactic::SET_ATTACK_PARAMS (tactic, args, mask) */
     case 0x0036E42Cu: func_0036E42C(c); break;   /* CTactic::get_IS_ACTIVE (tactic) -> r3 */
     case 0x0006C810u: func_0006C810(c); break;   /* CAngelIceAttackTactic end forced attack (tactic) */
+    case 0x0046B568u: func_0046B568(c); break;   /* CXo::get_pos (obj) -> v2 */
+    case 0x006ABD84u: func_006ABD84(c); break;   /* CStep::set_CURRENT_HIT_POINTS (step, f1) */
     default: return 0;
     }
     COOP_DRAIN(c);

@@ -1206,6 +1206,50 @@ static void set_v2(ppu_context* c, const float p[4])
     uint8_t* v = (uint8_t*)&c->vr[2];
     for (int i = 0; i < 4; i++) { uint32_t u; memcpy(&u, &p[i], 4); v[4*i] = u >> 24; v[4*i+1] = u >> 16; v[4*i+2] = u >> 8; v[4*i+3] = u; }
 }
+/* CXo::get_pos (0x46B568): the world position comes back in v2 */
+static void get_pos(ppu_context* c, uint32_t o, float p[3])
+{
+    ppu_context sv = *c; c->gpr[3] = o; coop_call_addr(c, 0x0046B568u);
+    const uint8_t* v = (const uint8_t*)&c->vr[2];
+    for (int i = 0; i < 3; i++) { const uint32_t u = (uint32_t)v[4*i] << 24 | (uint32_t)v[4*i+1] << 16 | (uint32_t)v[4*i+2] << 8 | v[4*i+3]; memcpy(&p[i], &u, 4); }
+    *c = sv;
+}
+static uint32_t g_poss_enemy, g_poss_enemy_tried, g_poss_spawn_ms, g_poss_killed, g_poss_hp_ms;
+/* test aids: PS3RECOMP_COOP_P2_TESTENEMY=1 spawns a militia (first_thug, file 0x764, its pack is in the
+ * slots in free roam) ahead of P2 once (the value in cm when > 100, else 9 m); PS3RECOMP_COOP_P2_TESTKILL_MS=n sets her hit points to 0 n ms
+ * after she spawns (set_CURRENT_HIT_POINTS 0x6ABD84), once */
+static void poss_tests(ppu_context* c, uint32_t hero, uint32_t cl, uint32_t now)
+{
+    if (!g_poss_enemy_tried && getenv("PS3RECOMP_COOP_P2_TESTENEMY") && now - g_poss_spawn_ms > 3000u) {
+        g_poss_enemy_tried = 1;
+        const uint32_t site = hero_site(hero);
+        wr32(POSS_OUT + 0x40, 0);
+        call6(c, 0x002A2B78u, POSS_OUT + 0x40, site, 0x764u, 0, 0xFFFFFFFFu, 0);
+        const uint32_t C = rd32(POSS_OUT + 0x40), L = ok(C, 0x30) ? rd32(C + 0x24) : 0, N = ok(C, 0x30) ? rd32(C + 0x28) : 0;
+        for (uint32_t i = 0; i < N && i < 200 && ok(L, 4 * N); i++) { const uint32_t o = rd32(L + 4 * i); if (ok(o, 0x2070) && rd32(o) == VT_CNPC) { g_poss_enemy = o; break; } }
+        if (g_poss_enemy) {
+            float fx = rdf(cl + 0xB0), fy = rdf(cl + 0xB4); const float fl = sqrtf(fx * fx + fy * fy); if (fl > 0.01f) { fx /= fl; fy /= fl; }
+            const char* ed = getenv("PS3RECOMP_COOP_P2_TESTENEMY"); const float dist = ed && atoi(ed) > 100 ? (float)atoi(ed) : 900.0f;
+            ppu_context sv = *c; const float p[4] = { rdf(cl + 0x90) + fx * dist, rdf(cl + 0x94) + fy * dist, rdf(cl + 0x98) + 30.0f, 1.0f };
+            c->gpr[3] = g_poss_enemy; set_v2(c, p); coop_call_addr(c, 0x0046C884u); *c = sv;
+            show_body(c, g_poss_enemy);   /* first_thug comes with its outfit hidden (ALLIES.md 12.3) */
+        }
+        fprintf(stderr, "[coop possess] test enemy: militia container 0x%08X, CNpc 0x%08X hp %.0f/%.0f\n", C, g_poss_enemy, ok(g_poss_enemy, 0x800) ? (double)rdf(g_poss_enemy + 0x7C0) : 0.0, ok(g_poss_enemy, 0x800) ? (double)rdf(g_poss_enemy + 0x7BC) : 0.0);
+    }
+    const char* tk = getenv("PS3RECOMP_COOP_P2_TESTKILL_MS");
+    if (tk && !g_poss_killed && g_poss_npc && now - g_poss_spawn_ms > (uint32_t)atoi(tk)) {
+        g_poss_killed = 1;
+        ppu_context sv = *c; c->gpr[3] = g_poss_npc; c->fpr[1] = 0.0; coop_call_addr(c, 0x006ABD84u); *c = sv;
+        fprintf(stderr, "[coop possess] test kill: %s hit points set to 0 (now %.0f)\n", g_def->pack, (double)rdf(g_poss_npc + 0x7C0));
+    }
+    /* health readout (the log for now; no overlay API in the port to draw on): every 2 s, and the enemy's */
+    if (now - g_poss_hp_ms > 2000u && g_poss_npc) {
+        g_poss_hp_ms = now;
+        fprintf(stderr, "[coop possess] hp %s %.0f/%.0f%s", g_def->pack, (double)rdf(g_poss_npc + 0x7C0), (double)rdf(g_poss_npc + 0x7BC), "");
+        if (ok(g_poss_enemy, 0x800) && rd32(g_poss_enemy) == VT_CNPC) fprintf(stderr, " | enemy %.0f/%.0f", (double)rdf(g_poss_enemy + 0x7C0), (double)rdf(g_poss_enemy + 0x7BC));
+        fprintf(stderr, "\n");
+    }
+}
 static void poss_drive(ppu_context* c, uint32_t hero, uint32_t cl, uint32_t now)
 {
     (void)hero;
@@ -1214,12 +1258,13 @@ static void poss_drive(ppu_context* c, uint32_t hero, uint32_t cl, uint32_t now)
     g_poss_frame = fr;
     const uint32_t npc = g_poss_npc;
     if (!ok(npc, 0x2070) || rd32(npc) != VT_CNPC) { fprintf(stderr, "[coop possess] the NPC went away: spawn again\n"); g_poss_npc = 0; g_poss_c = 0; g_poss_ms = now; return; }
-    if (!g_poss_hidden) { g_poss_hidden = 1; hide_body(c, cl); hide_kit(c, cl); }
+    if (!g_poss_hidden) { g_poss_hidden = 1; g_poss_spawn_ms = now; hide_body(c, cl); hide_kit(c, cl); }
+    poss_tests(c, hero, cl, now);
     /* death: respawn beside P1 (a new spawn of the file; the old body is unspawned) */
     if ((call(c, 0x001DC2F4u, npc, 0, 0) & 0xFF) == 1) {
         fprintf(stderr, "[coop possess] %s is dead: unspawn and spawn again\n", g_def->pack);
         call(c, 0x001B1AC8u, npc, 0, 0);
-        g_poss_npc = 0; g_poss_c = 0; g_poss_ms = now; g_poss_tac = 0; g_poss_tac_tried = 0;
+        g_poss_npc = 0; g_poss_c = 0; g_poss_ms = now; g_poss_tac = 0; g_poss_tac_tried = 0; g_poss_mark = 0;
         return;
     }
     const uint32_t mgr = rd32(npc + 0x378), sk = ok(mgr, 0x40) ? call(c, 0x002F6FF8u, mgr, 397, 0) : 0;
@@ -1273,6 +1318,7 @@ static void poss_drive(ppu_context* c, uint32_t hero, uint32_t cl, uint32_t now)
     uint32_t tgt = 0;
     { const uint32_t cm = rd32(cl + 0x378), gun = ok(cm, 0x40) ? rd32(cm + 0x34) : 0, ro = ok(gun, 0xD10) ? rd32(gun + 0xD08) : 0;
       if (ok(ro, 0x100) && ro != hero && ro != npc && ro != cl && rd32(ro) == VT_CNPC) tgt = ro; }
+    if (!tgt && ok(g_poss_enemy, 0x800) && rd32(g_poss_enemy) == VT_CNPC && rdf(g_poss_enemy + 0x7C0) > 0.0f) tgt = g_poss_enemy;   /* the test enemy */
     if (!tgt && ok(g_poss_mark, 0x100)) {
         float fx = rdf(cl + 0xB0), fy = rdf(cl + 0xB4); const float fl = sqrtf(fx * fx + fy * fy);
         if (fl > 0.01f) { fx /= fl; fy /= fl; }
@@ -1291,8 +1337,11 @@ static void poss_drive(ppu_context* c, uint32_t hero, uint32_t cl, uint32_t now)
         call(c, 0x004E58A4u, g_poss_tac, 0x5A00B900u, 7);
         call6(c, 0x0006C87Cu, g_poss_tac, key, tgt, 0, 0, 0);
         g_poss_atk_ms = now; g_poss_atk_key = key; g_poss_atk_last = now;
-        fprintf(stderr, "[coop possess] R1: attack 0x%X at %s 0x%08X (%.0f,%.0f,%.0f): +654 %d +658 %X\n", key, tgt == g_poss_mark ? "the aim marker" : "the NPC under the reticle", tgt,
-                (double)rdf(tgt + 0xB0 + 0x30), (double)rdf(tgt + 0xB0 + 0x34), (double)rdf(tgt + 0xB0 + 0x38), (int)rd32(g_poss_tac + 0x654), rd32(g_poss_tac + 0x658));
+        { float tp[3], kp[3]; get_pos(c, tgt, tp); get_pos(c, npc, kp);
+          fprintf(stderr, "[coop possess] R1: attack 0x%X at %s 0x%08X (%.0f,%.0f,%.0f), Kuo at (%.0f,%.0f,%.0f), %.0f cm: +654 %d +658 %X\n", key,
+                  tgt == g_poss_mark ? "the aim marker" : tgt == g_poss_enemy ? "the test enemy" : "the NPC under the reticle", tgt,
+                  (double)tp[0], (double)tp[1], (double)tp[2], (double)kp[0], (double)kp[1], (double)kp[2],
+                  (double)sqrtf((tp[0]-kp[0])*(tp[0]-kp[0])+(tp[1]-kp[1])*(tp[1]-kp[1])+(tp[2]-kp[2])*(tp[2]-kp[2])), (int)rd32(g_poss_tac + 0x654), rd32(g_poss_tac + 0x658)); }
     }
     if (g_poss_atk_ms && now - g_poss_atk_ms > 700u) {
         fprintf(stderr, "[coop possess] attack 0x%X after 700 ms: +654 %d +5EC %08X active %d npc child vt %08X\n", g_poss_atk_key, (int)rd32(g_poss_tac + 0x654), rd32(g_poss_tac + 0x5EC),
@@ -1306,7 +1355,7 @@ static void poss_tick(ppu_context* c, uint32_t hero, uint32_t cl)
 {
     if (g_poss < 0) { const char* m = getenv("PS3RECOMP_COOP_P2_MODE"); g_poss = m && !strcasecmp(m, "possess"); }
     if (!g_poss || g_state != A_READY || !cl) return;
-    if (g_poss_hero != hero) { g_poss_hero = hero; g_poss_c = g_poss_npc = 0; g_poss_logs = 0; g_poss_ms = 0; g_poss_hidden = 0; g_poss_tac = 0; g_poss_tac_tried = 0; }
+    if (g_poss_hero != hero) { g_poss_hero = hero; g_poss_c = g_poss_npc = 0; g_poss_logs = 0; g_poss_ms = 0; g_poss_hidden = 0; g_poss_tac = 0; g_poss_tac_tried = 0; g_poss_enemy = 0; g_poss_enemy_tried = 0; g_poss_killed = 0; }
     const uint32_t now = ms_now();
     if (!g_poss_c) {
         if (!g_poss_ms) { g_poss_ms = now; return; }
