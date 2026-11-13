@@ -84,6 +84,24 @@ static void ups_view_axes(const char* e)
     for (int i = 0; i < 3; i++) { s_axes_src[i] = src[i]; s_axes_sign[i] = sign[i]; }
 }
 
+/* The camera as the frame is prepared: CView::SetFov runs for each view
+ * about to be drawn (port/ppu_native.cpp g_port_view_prepared), after the
+ * camera has moved for that frame and before its draws are built. The flip
+ * that follows takes this snapshot rather than reading the view then, when
+ * the game may already have moved it for the next frame
+ * (PS3RECOMP_TU_CAM_AT=setfov). Measured: SetFov does not run every frame
+ * for the default view, so the snapshot goes stale; the flip is the default. */
+static struct { float raw[16], pm[16]; uint32_t view; volatile uint32_t seq; } s_prep;
+static int s_cam_at_flip, s_cam_ticks;
+extern void (*volatile g_port_view_prepared)(uint32_t view);
+static void ups_view_prepared(uint32_t v)
+{
+    if (!g_ok(UPS_DEF_VIEW, 4) || v != g_rd32(UPS_DEF_VIEW) || !g_ok(v, 0x300)) return;
+    for (int i = 0; i < 16; i++) { s_prep.raw[i] = g_rdf(v + 0x70 + 4u * i); s_prep.pm[i] = g_rdf(v + 0xF0 + 4u * i); }
+    s_prep.view = v;
+    __atomic_add_fetch(&s_prep.seq, 1u, __ATOMIC_RELEASE);
+}
+
 static uint32_t ups_guest_flip(void)
 {
     const uint32_t seq = ++s_cam_seq;
@@ -93,7 +111,28 @@ static uint32_t ups_guest_flip(void)
     const uint32_t v = g_ok(UPS_DEF_VIEW, 4) ? g_rd32(UPS_DEF_VIEW) : 0;
     if (v && g_ok(v, 0x300) && g_rd32(v) == UPS_VT_CVIEW) {
         float raw[16], rows[16], pm[16];
-        for (int i = 0; i < 16; i++) { raw[i] = g_rdf(v + 0x70 + 4u * i); pm[i] = g_rdf(v + 0xF0 + 4u * i); }
+        if (!s_cam_at_flip && __atomic_load_n(&s_prep.seq, __ATOMIC_ACQUIRE) && s_prep.view == v) {
+            memcpy(raw, s_prep.raw, sizeof raw);
+            memcpy(pm, s_prep.pm, sizeof pm);
+        } else {
+            for (int i = 0; i < 16; i++) { raw[i] = g_rdf(v + 0x70 + 4u * i); pm[i] = g_rdf(v + 0xF0 + 4u * i); }
+        }
+        /* The game moves the camera at its own tick, the flips come faster
+         * (several flips show the same camera), and what a flip shows can be
+         * the tick before the one the view holds by then: keep the distinct
+         * cameras and hand this flip the one PS3RECOMP_TU_CAM_TICKS back. */
+        if (s_cam_ticks) {
+            static float hist[4][32];
+            static uint32_t nh;
+            if (!nh || memcmp(hist[(nh - 1u) & 3u], raw, sizeof raw) || memcmp(hist[(nh - 1u) & 3u] + 16, pm, sizeof pm)) {
+                memcpy(hist[nh & 3u], raw, sizeof raw);
+                memcpy(hist[nh & 3u] + 16, pm, sizeof pm);
+                nh++;
+            }
+            const uint32_t back = (uint32_t)s_cam_ticks < nh ? (uint32_t)s_cam_ticks : nh - 1u;
+            memcpy(raw, hist[(nh - 1u - back) & 3u], sizeof raw);
+            memcpy(pm, hist[(nh - 1u - back) & 3u] + 16, sizeof pm);
+        }
         /* The frame's axis rows in the order (and sign) the projection takes
          * them (PS3RECOMP_TU_VIEW_AXES, ups_view_axes). */
         memcpy(rows, raw, sizeof rows);
@@ -273,6 +312,7 @@ static uint32_t ups_draw(const rsx_ups_draw* d, float xf[8])
     if (hud) return hud;
     if (!D.scene_w || !d->zeta || d->clip_w != D.scene_w || d->clip_h != D.scene_h) return 0;
     if (!d->depth_test && !d->depth_write) return 0;
+    if (ups_is_presented(d->color) || d->display_target) return 0;
     /* Candidates: the first transform seen with each depth buffer. */
     uint32_t i = 0;
     while (i < UPS_CAND && D.cand_n[i] && D.cand[i] != d->zeta) i++;
@@ -281,7 +321,10 @@ static uint32_t ups_draw(const rsx_ups_draw* d, float xf[8])
         D.cand_n[i]++;
     }
     D.scene_draws++;
-    if (d->zeta == D.jit_zeta && (D.jndc_x != 0.0f || D.jndc_y != 0.0f)) {
+    /* Not the HUD's own 3D bits (the minimap, the meters): they test the
+     * scene's depth but draw into the display buffer, where nothing is 3D. */
+    if (d->zeta == D.jit_zeta && (D.jndc_x != 0.0f || D.jndc_y != 0.0f) && !ups_is_presented(d->color) &&
+        !d->display_target) {
         xf[4] += D.jndc_x;
         xf[5] += D.jndc_y;
         D.jittered++;
@@ -327,11 +370,16 @@ static void ups_present(uint32_t surface, uint32_t w, uint32_t h)
             f.far_z = (float)ups_view_depth(z, 1.0, f.xf[2], f.xf[6]);
             f.fov_y = (float)(2.0 * atan(cam.tan_y > 0.0f ? cam.tan_y : 0.7));
             f.has_cam = isfinite(f.near_z) && isfinite(f.far_z) && f.near_z != f.far_z;
-            /* A cut: the eye jumped (more than 8 m in a frame is no run, no
-             * glide) -- the history would only ghost. */
+            /* A cut: the eye jumped -- more than 3 m (the world is in cm) in a
+             * frame is no run, no glide; the history would only ghost. */
             if (D.have_prev) {
                 const double dx = cam.eye[0] - D.prev_eye[0], dy = cam.eye[1] - D.prev_eye[1], dz = cam.eye[2] - D.prev_eye[2];
-                if (dx * dx + dy * dy + dz * dz > 64.0) f.reset = 1;
+                if (dx * dx + dy * dy + dz * dz > 300.0 * 300.0) f.reset = 1;
+            }
+            if (g_ups_cfg.log) {   /* which frames' cameras moved, 100 at a time */
+                static char moved[101]; static uint32_t nm;
+                moved[nm++] = memcmp(&D.prev_world_to_clip, &cam.world_to_clip, sizeof cam.world_to_clip) ? '1' : '.';
+                if (nm == 100u) { moved[100] = 0; fprintf(stderr, "[upscale] camera moved: %s\n", moved); nm = 0; }
             }
             D.prev_world_to_clip = cam.world_to_clip;
             for (int i = 0; i < 3; i++) D.prev_eye[i] = cam.eye[i];
@@ -464,6 +512,12 @@ void upscale_mod_init(void)
     e = getenv("PS3RECOMP_TU_LOG");
     c->log = e && e[0] && e[0] != '0';
     ups_view_axes(getenv("PS3RECOMP_TU_VIEW_AXES"));
+    e = getenv("PS3RECOMP_TU_CAM_AT");
+    s_cam_at_flip = !(e && !strcmp(e, "setfov"));
+    e = getenv("PS3RECOMP_TU_CAM_TICKS");
+    s_cam_ticks = e ? atoi(e) : 0;
+    if (s_cam_ticks < 0 || s_cam_ticks > 3) s_cam_ticks = 0;
+    if (!s_cam_at_flip) g_port_view_prepared = ups_view_prepared;
     const char* q = getenv("PS3RECOMP_TU_QUALITY");
     c->ratio = 1.5f;
     if (q && *q) {

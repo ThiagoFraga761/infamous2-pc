@@ -394,8 +394,14 @@ static void fov_log_locked(uint32_t v, uint32_t vt, uint32_t lr)
             2.0 * atan(ty) * deg, 2.0 * atan(tx) * deg, ty, tx, ty != 0.0f ? tx / ty : 0.0f, a, fv->gen);
 }
 
+/* A view about to be drawn (CView::vf24 calls SetFov every frame): the
+ * temporal upscaler mod snapshots its camera here (mods/upscale). NULL
+ * without it. */
+extern "C" { void (*volatile g_port_view_prepared)(uint32_t view) = nullptr; }
+
 static int nat_setfov(ppu_context* c)
 {
+    if (void (*vp)(uint32_t) = g_port_view_prepared) vp((uint32_t)c->gpr[3]);
     int st = s_fov_state.load(std::memory_order_acquire);
     if (__builtin_expect(st < 0, 0)) st = fov_init();
     const uint32_t v = (uint32_t)c->gpr[3];
