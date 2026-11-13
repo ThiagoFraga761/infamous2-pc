@@ -193,6 +193,18 @@ static void test_buttons(void) {
     CHECK(coop_btn_step(&b, 0x0020, 0, 3000) & 0x0020, "first");
     CHECK(coop_btn_step(&b, 0x0000, 0, 3100) == 0, "released between");
     CHECK(coop_btn_step(&b, 0x0020, 0, 3116) & 0x0020, "second");
+    /* the 32-bit ms clock past 2^31 (24.9 days of uptime) and across its wrap (49.7 days):
+     * nothing pressed reads as nothing pressed, a tap still holds its 50 ms (BUG_HUNT C2) */
+    static const uint32_t starts[] = { 0x80000010u, 0xFFFFFFF0u, 0x7FFFFFF0u };
+    for (unsigned k = 0; k < sizeof starts / sizeof starts[0]; k++) {
+        coop_btn_init(&b);
+        const uint32_t t0 = starts[k];
+        CHECK(coop_btn_step(&b, 0x0000, 0, t0) == 0, "idle at 0x%08X: nothing held", t0);
+        CHECK(coop_btn_step(&b, 0x0008, 0, t0 + 16u) == 0x0008, "tap at 0x%08X", t0 + 16u);
+        CHECK(coop_btn_step(&b, 0x0000, 0, t0 + 32u) == 0x0008, "still held 16 ms later");
+        CHECK(coop_btn_step(&b, 0x0000, 0, t0 + 80u) == 0, "released after the hold (0x%08X)", t0 + 80u);
+        CHECK(coop_btn_step(&b, 0x0000, 0, t0 + 0x80000000u) == 0, "half a wrap later: still released");
+    }
 }
 
 /* A character on the receiving side: runs where its stick points through its camera, top speed

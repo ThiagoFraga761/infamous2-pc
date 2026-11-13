@@ -17,6 +17,7 @@
 #endif
 
 #include "coop_session.h"
+#include "coop_auth.h"
 
 #include <pthread.h>
 #include <stdatomic.h>
@@ -53,6 +54,9 @@ static void net_down(void) {}
 #ifdef COOP_HAVE_VIDEO
 #  include "coop_video.h"
 #endif
+#ifdef COOP_HAVE_AUDIO
+#  include "coop_audio.h"
+#endif
 
 #ifndef PORT_BUILD_ID
 #  define PORT_BUILD_ID "dev"
@@ -75,7 +79,11 @@ static uint64_t now_us(void)
     return (uint64_t)t.tv_sec * 1000000u + (uint64_t)t.tv_nsec / 1000u;
 #endif
 }
-static uint32_t now_ms(void) { return (uint32_t)(now_us() / 1000u); }
+static uint32_t s_clock_off;   /* tests: cs_test_clock_offset_ms */
+void cs_test_clock_offset_ms(uint32_t ms) { s_clock_off = ms; }
+/* the 32-bit millisecond clock every timer here runs on: compare only by differences */
+static uint32_t ms_of(uint64_t us) { return (uint32_t)(us / 1000u) + s_clock_off; }
+static uint32_t now_ms(void) { return ms_of(now_us()); }
 
 /* ---- small pure pieces ----------------------------------------------------------------- */
 static const cs_quality k_quality[CS_QUALITY_N] = {
@@ -92,7 +100,14 @@ const cs_quality* cs_quality_preset(int q)
 
 const char* cs_build_id(void)
 {
-    return "if2-" PORT_BUILD_ID "-p" CS_STR(CS_PROTO_NUM);
+    return "if2-" PORT_BUILD_ID "-p" CS_STR(CS_PROTO_NUM) "." CS_STR(CS_NET_REV);
+}
+
+/* what two builds must share: the wire, not the commit */
+static const char* net_part(const char* b)
+{
+    const char* p = strrchr(b, '-');
+    return p ? p : b;
 }
 
 int cs_parse_addr(const char* in, char* host, size_t hostn, uint16_t* port, uint16_t def_port)
@@ -161,27 +176,69 @@ typedef struct cs_hdr {
     uint16_t echo_delay, len;
 } cs_hdr;
 
+/* REJECT, and anything of another protocol, keep the frozen FNV-1a trailer (no key needed to
+ * read why); the rest is sealed with the pairing key. */
+static int pkt_legacy(uint8_t proto, uint8_t type) { return proto != (uint8_t)CS_PROTO || type == CS_T_REJECT; }
+
 /* Returns the datagram's size. */
-static size_t pkt_build(uint8_t* out, const cs_hdr* h, const uint8_t* payload)
+static size_t pkt_build(uint8_t* out, const cs_hdr* h, const uint8_t* payload, const uint8_t* key)
 {
     put32(out, CS_MAGIC);
     out[4] = h->proto; out[5] = h->type; out[6] = h->flags; out[7] = h->rx_loss;
     put32(out + 8, h->session); put32(out + 12, h->seq); put32(out + 16, h->ts); put32(out + 20, h->echo_ts);
     put16(out + 24, h->echo_delay); put16(out + 26, h->len);
     if (h->len) memcpy(out + CS_HDR, payload, h->len);
-    put32(out + CS_HDR + h->len, fnv1a(out, CS_HDR + h->len));
-    return CS_HDR + h->len + 4u;
+    if (pkt_legacy(h->proto, h->type)) {
+        put32(out + CS_HDR + h->len, fnv1a(out, CS_HDR + h->len));
+        return CS_HDR + h->len + 4u;
+    }
+    cauth_hmac2(key, CAUTH_KEY, out, CS_HDR + h->len, NULL, 0, out + CS_HDR + h->len, CAUTH_MAC);
+    return CS_HDR + h->len + CAUTH_MAC;
 }
-/* 0, or -1: not one of ours, or damaged. */
-static int pkt_parse(const uint8_t* in, size_t n, cs_hdr* h)
+/* 0; -1: not one of ours, or damaged; -2: well formed but not sealed with this key (h is
+ * filled in: a HELLO with the wrong code is answered as such). */
+static int pkt_parse(const uint8_t* in, size_t n, cs_hdr* h, const uint8_t* key)
 {
     if (n < CS_HDR + 4u || n > CS_MAX_PKT || get32(in) != CS_MAGIC) return -1;
     h->len = get16(in + 26);
-    if ((size_t)CS_HDR + h->len + 4u != n) return -1;
-    if (get32(in + CS_HDR + h->len) != fnv1a(in, CS_HDR + h->len)) return -1;
     h->proto = in[4]; h->type = in[5]; h->flags = in[6]; h->rx_loss = in[7];
     h->session = get32(in + 8); h->seq = get32(in + 12); h->ts = get32(in + 16); h->echo_ts = get32(in + 20);
     h->echo_delay = get16(in + 24);
+    if (pkt_legacy(h->proto, h->type)) {
+        if ((size_t)CS_HDR + h->len + 4u != n) return -1;
+        return get32(in + CS_HDR + h->len) == fnv1a(in, CS_HDR + h->len) ? 0 : -1;
+    }
+    if ((size_t)CS_HDR + h->len + CAUTH_MAC != n) return -1;
+    uint8_t mac[CAUTH_MAC];
+    cauth_hmac2(key, CAUTH_KEY, in, CS_HDR + h->len, NULL, 0, mac, sizeof mac);
+    return cauth_equal(mac, in + CS_HDR + h->len, CAUTH_MAC) ? 0 : -2;
+}
+
+/* Copies of datagrams already seen (a replay from the peer's address): a 64-wide window. */
+typedef struct cs_replay { int have; uint32_t hi; uint64_t bits; } cs_replay;
+static int replay_ok(cs_replay* r, uint32_t seq)
+{
+    if (!r->have) { r->have = 1; r->hi = seq; r->bits = 1; return 1; }
+    const int32_t d = (int32_t)(seq - r->hi);
+    if (d > 0) { r->bits = d >= 64 ? 1 : (r->bits << d) | 1; r->hi = seq; return 1; }
+    if (d <= -64) return 0;
+    const uint64_t bit = 1ull << (unsigned)(-d);
+    if (r->bits & bit) return 0;
+    r->bits |= bit;
+    return 1;
+}
+
+/* Strangers (HELLOs that are refused, challenged, or forged): a few replies and one log line
+ * per address and time, so a flood costs a table lookup. */
+#define RL_SLOTS 16
+typedef struct cs_rl { struct sockaddr_storage a; uint32_t t, t_log; int tokens, used; uint32_t held; } cs_rl;
+static int sa_same_ip(const struct sockaddr_storage* a, const struct sockaddr_storage* b)
+{
+    if (a->ss_family != b->ss_family) return 0;
+    if (a->ss_family == AF_INET)
+        return ((const struct sockaddr_in*)a)->sin_addr.s_addr == ((const struct sockaddr_in*)b)->sin_addr.s_addr;
+    if (a->ss_family == AF_INET6)
+        return !memcmp(&((const struct sockaddr_in6*)a)->sin6_addr, &((const struct sockaddr_in6*)b)->sin6_addr, 16);
     return 0;
 }
 
@@ -238,6 +295,12 @@ struct cs {
     int have_peer;
     char peer_str[64], peer_ip[64], peer_name[32];
 
+    uint8_t key[CAUTH_KEY];           /* from the pairing code */
+    cs_replay rw;                     /* the peer's seqs, this session */
+    uint64_t cookie;                  /* join: the host's CHALLENGE, echoed in HELLO */
+    cs_rl rl[RL_SLOTS];               /* host: strangers */
+    uint8_t last_tx[CS_MAX_PKT]; size_t last_tx_n;   /* the last HELLO (tests) */
+
     cr_state state;
     uint32_t session, nonce;
     uint32_t tx_seq;
@@ -248,6 +311,7 @@ struct cs {
     uint32_t last_rx, t_state, t_hello, t_join, t_log;
     uint64_t next_tx_us;
     char err[200];
+    int end_reason;                   /* CR_END_* once it ended by itself */
 
     /* join: the input path */
     cs_sample pad; uint16_t pad_acc; int have_pad;
@@ -256,15 +320,21 @@ struct cs {
 
     /* host: the friend's input */
     uint32_t applied; int have_applied;
-    cs_sample cur; uint16_t last_btn; uint32_t hold_until[16];
-    uint16_t fed_btn; uint8_t fed_axes[4]; uint32_t fed_ms; int fed_dirty;
+    /* a press stays down BTN_MIN_HOLD_MS: `holding` says which deadlines are live, so a zeroed
+     * deadline never reads as "later" on a clock past 2^31 ms (24.9 days of uptime) */
+    cs_sample cur; uint16_t last_btn, holding; uint32_t hold_until[16];
+    uint16_t fed_btn; uint8_t fed_axes[6]; uint32_t fed_ms; int fed_dirty;
+    uint32_t last_input; int input_stale; uint32_t t_stale_log;
     uint16_t peer_video_port;
     int peer_want_q, peer_split;
     uint32_t in_count, in_count_t;   /* samples per second, for the log */
 
-    /* video */
-    int quality, video_on, video_restart;
+    /* video (and the audio that rides with it) */
+    int quality, video_on, video_restart, audio_on;
     uint32_t kbps_local, kbps_peer;
+    uint32_t rate_target, rate_max;  /* host: the encoder's adaptive rate / ceiling; join: the host's */
+    int peer_audio;                  /* join: the host sends audio */
+    uint32_t t_rebind;               /* join: the last socket rebuilt (or the link lost) */
 
     cs_pad_sink sink; void* sink_user;
     cs_sample_fn sample_cb; void* sample_user;
@@ -357,11 +427,59 @@ static void send_locked(cs_t* s, uint8_t type, const uint8_t* payload, uint16_t 
         h.flags |= 1; h.echo_ts = s->peer_ts; h.echo_delay = d > 65535u ? 65535u : (uint16_t)d;
     }
     uint8_t pkt[CS_MAX_PKT];
-    const size_t n = pkt_build(pkt, &h, payload);
+    const size_t n = pkt_build(pkt, &h, payload, s->key);
+    if (type == CS_T_HELLO) { memcpy(s->last_tx, pkt, n); s->last_tx_n = n; }
     if (s->drop && s->drop(s->drop_user, type, h.seq)) { s->ct.tx++; return; }
     if (sendto(s->sock, (const char*)pkt, (int)n, 0, (const struct sockaddr*)&s->peer, s->peer_len) == (int)n)
         s->ct.tx++;
 }
+
+/* host: may a stranger at `from` get a reply now (*log: and a log line)? Under mu. */
+static int rl_allow(cs_t* s, const struct sockaddr_storage* from, uint32_t now, int* log, uint32_t* held)
+{
+    cs_rl* e = NULL;
+    cs_rl* old = &s->rl[0];
+    for (int i = 0; i < RL_SLOTS; i++) {
+        if (s->rl[i].used && sa_same_ip(&s->rl[i].a, from)) { e = &s->rl[i]; break; }
+        if (!s->rl[i].used || (int32_t)(s->rl[i].t - old->t) < 0) old = &s->rl[i];
+    }
+    if (!e) {
+        e = old;
+        memset(e, 0, sizeof *e);
+        e->a = *from; e->used = 1; e->tokens = 5; e->t = now; e->t_log = now - 20000u;
+    }
+    /* 2 replies a second, 5 in a burst */
+    const uint32_t dt = now - e->t;
+    if (dt >= 500u) { e->tokens += (int)(dt / 500u); if (e->tokens > 5) e->tokens = 5; e->t = now; }
+    const int ok = e->tokens > 0;
+    if (ok) e->tokens--; else { e->held++; s->ct.rate_limited++; }
+    *log = now - e->t_log >= 10000u;
+    if (*log) { e->t_log = now; *held = e->held; e->held = 0; } else *held = 0;
+    return ok;
+}
+
+/* host: the cookie a stranger at `from` must echo: an HMAC of its address and the 30 s epoch */
+static uint64_t cookie_for(const cs_t* s, const struct sockaddr_storage* from, uint32_t epoch)
+{
+    uint8_t m[32]; size_t n = 0;
+    memset(m, 0, sizeof m);
+    m[n++] = 'C'; m[n++] = (uint8_t)from->ss_family;
+    if (from->ss_family == AF_INET) {
+        const struct sockaddr_in* a = (const struct sockaddr_in*)from;
+        memcpy(m + n, &a->sin_addr, 4); n += 4; memcpy(m + n, &a->sin_port, 2); n += 2;
+    } else if (from->ss_family == AF_INET6) {
+        const struct sockaddr_in6* a = (const struct sockaddr_in6*)from;
+        memcpy(m + n, &a->sin6_addr, 16); n += 16; memcpy(m + n, &a->sin6_port, 2); n += 2;
+    }
+    put32(m + n, epoch); n += 4;
+    uint8_t out[8];
+    cauth_hmac2(s->key, CAUTH_KEY, m, n, NULL, 0, out, sizeof out);
+    uint64_t c = 0;
+    for (int i = 0; i < 8; i++) c |= (uint64_t)out[i] << (8 * i);
+    return c ? c : 1;
+}
+static uint64_t get64(const uint8_t* p) { return (uint64_t)get32(p) | (uint64_t)get32(p + 4) << 32; }
+static void put64(uint8_t* p, uint64_t v) { put32(p, (uint32_t)v); put32(p + 4, (uint32_t)(v >> 32)); }
 
 /* A REJECT to someone who is not (or not yet) the peer. Under mu. */
 static void send_reject_to(cs_t* s, const struct sockaddr_storage* to, cs_socklen tolen, uint8_t reason, uint32_t nonce)
@@ -372,19 +490,35 @@ static void send_reject_to(cs_t* s, const struct sockaddr_storage* to, cs_sockle
     h.proto = (uint8_t)CS_PROTO; h.type = CS_T_REJECT; h.seq = ++s->tx_seq; h.ts = now_ms(); h.len = sizeof pl;
     h.rx_loss = 255;
     uint8_t pkt[CS_MAX_PKT];
-    const size_t n = pkt_build(pkt, &h, pl);
+    const size_t n = pkt_build(pkt, &h, pl, s->key);
     if (s->drop && s->drop(s->drop_user, CS_T_REJECT, h.seq)) return;
+    sendto(s->sock, (const char*)pkt, (int)n, 0, (const struct sockaddr*)to, tolen);
+}
+
+/* host: "prove you are at that address": the cookie for it, sealed, to a stranger. Under mu. */
+static void send_challenge_to(cs_t* s, const struct sockaddr_storage* to, cs_socklen tolen, uint32_t nonce, uint32_t now)
+{
+    uint8_t pl[CS_CHAL_LEN]; memset(pl, 0, sizeof pl);
+    put32(pl, nonce); put64(pl + 8, cookie_for(s, to, now / 30000u));
+    cs_hdr h; memset(&h, 0, sizeof h);
+    h.proto = (uint8_t)CS_PROTO; h.type = CS_T_CHALLENGE; h.seq = ++s->tx_seq; h.ts = now; h.len = sizeof pl;
+    h.rx_loss = 255;
+    uint8_t pkt[CS_MAX_PKT];
+    const size_t n = pkt_build(pkt, &h, pl, s->key);
+    s->ct.challenges++;
+    if (s->drop && s->drop(s->drop_user, CS_T_CHALLENGE, h.seq)) return;
     sendto(s->sock, (const char*)pkt, (int)n, 0, (const struct sockaddr*)to, tolen);
 }
 
 static void send_hello_locked(cs_t* s)
 {
-    uint8_t pl[88]; memset(pl, 0, sizeof pl);
+    uint8_t pl[CS_HELLO_LEN]; memset(pl, 0, sizeof pl);
     put32(pl, s->nonce); put16(pl + 4, s->video_port); pl[6] = (uint8_t)s->quality;
     put_str(pl + 8, s->build, CS_BUILD_MAX);
     const char* who = getenv("USER");
     if (!who || !*who) who = getenv("USERNAME");
     put_str(pl + 56, who && *who ? who : "amigo", 32);
+    put64(pl + 88, s->cookie);
     const uint32_t keep = s->session;
     s->session = 0;
     send_locked(s, CS_T_HELLO, pl, sizeof pl);
@@ -402,23 +536,37 @@ static void send_welcome_locked(cs_t* s, uint32_t nonce)
     send_locked(s, CS_T_WELCOME, pl, sizeof pl);
 }
 
+static uint16_t clamp16(uint32_t v) { return v > 65535u ? 65535u : (uint16_t)v; }
+
+/* STATE: +0 u32 kbps sent, +4 quality, +5 split, +6 flags (1 = audio), +7 0,
+ *        +8 u16 the encoder's adaptive kbps, +10 u16 the preset's ceiling */
 static void send_state_locked(cs_t* s)
 {
-    uint8_t pl[8]; memset(pl, 0, sizeof pl);
+    uint8_t pl[12]; memset(pl, 0, sizeof pl);
     put32(pl, s->kbps_local); pl[4] = (uint8_t)s->quality; pl[5] = (uint8_t)(s->o.split != 0);
+    pl[6] = (uint8_t)(s->audio_on ? 1 : 0);
+    put16(pl + 8, clamp16(s->rate_target)); put16(pl + 10, clamp16(s->rate_max));
     send_locked(s, CS_T_STATE, pl, sizeof pl);
 }
 
+static void put_sample(uint8_t* p, const cs_sample* x)
+{
+    put16(p, x->buttons); p[2] = x->lx; p[3] = x->ly; p[4] = x->rx; p[5] = x->ry; p[6] = x->l2; p[7] = x->r2;
+}
+static void get_sample(cs_sample* x, const uint8_t* p)
+{
+    x->buttons = get16(p); x->lx = p[2]; x->ly = p[3]; x->rx = p[4]; x->ry = p[5]; x->l2 = p[6]; x->r2 = p[7];
+}
+
+/* INPUT: +0 u32 seq of the newest sample, +4 count, +5 quality wanted, +8 u32 kbps received,
+ *        +12 count x 8-byte samples, newest first */
 static void send_input_locked(cs_t* s)
 {
-    uint8_t pl[12 + 6 * CS_HISTORY]; memset(pl, 0, sizeof pl);
+    uint8_t pl[12 + CS_SAMPLE_BYTES * CS_HISTORY]; memset(pl, 0, sizeof pl);
     put32(pl, s->in_seq); pl[4] = (uint8_t)s->hist_n; pl[5] = (uint8_t)s->quality;
     put32(pl + 8, s->kbps_local);
-    for (int i = 0; i < s->hist_n; i++) {   /* newest first */
-        uint8_t* p = pl + 12 + 6 * i;
-        put16(p, s->hist[i].buttons); p[2] = s->hist[i].lx; p[3] = s->hist[i].ly; p[4] = s->hist[i].rx; p[5] = s->hist[i].ry;
-    }
-    send_locked(s, CS_T_INPUT, pl, sizeof pl);
+    for (int i = 0; i < s->hist_n; i++) put_sample(pl + 12 + CS_SAMPLE_BYTES * i, &s->hist[i]);   /* newest first */
+    send_locked(s, CS_T_INPUT, pl, (uint16_t)(12 + CS_SAMPLE_BYTES * s->hist_n));
 }
 
 static void send_bye_locked(cs_t* s, uint8_t reason)
@@ -448,11 +596,15 @@ static void set_state(cs_t* s, cr_state st)
 static void feed_compute(cs_t* s, uint32_t now)
 {
     uint16_t out = s->cur.buttons;
-    for (int i = 0; i < 16; i++)
-        if ((int32_t)(s->hold_until[i] - now) > 0) out |= (uint16_t)(1u << i);
-    const uint8_t ax[4] = { s->cur.lx, s->cur.ly, s->cur.rx, s->cur.ry };
-    if (out != s->fed_btn || memcmp(ax, s->fed_axes, 4) || now - s->fed_ms >= 100u) {
-        s->fed_btn = out; memcpy(s->fed_axes, ax, 4); s->fed_dirty = 1;
+    for (int i = 0; i < 16; i++) {
+        const uint16_t bit = (uint16_t)(1u << i);
+        if (!(s->holding & bit)) continue;
+        if ((int32_t)(s->hold_until[i] - now) > 0) out |= bit;   /* a 50 ms window: the difference never wraps */
+        else s->holding &= (uint16_t)~bit;
+    }
+    const uint8_t ax[6] = { s->cur.lx, s->cur.ly, s->cur.rx, s->cur.ry, s->cur.l2, s->cur.r2 };
+    if (out != s->fed_btn || memcmp(ax, s->fed_axes, 6) || now - s->fed_ms >= 100u) {
+        s->fed_btn = out; memcpy(s->fed_axes, ax, 6); s->fed_dirty = 1;
     }
 }
 
@@ -474,7 +626,7 @@ static int apply_input_locked(cs_t* s, uint32_t newest, int count, const cs_samp
         const cs_sample* p = &smp[i];
         const uint16_t rise = (uint16_t)(p->buttons & ~s->last_btn);
         for (int b = 0; b < 16; b++)
-            if (rise >> b & 1u) s->hold_until[b] = now + BTN_MIN_HOLD_MS;
+            if (rise >> b & 1u) { s->hold_until[b] = now + BTN_MIN_HOLD_MS; s->holding |= (uint16_t)(1u << b); }
         s->last_btn = p->buttons;
         s->cur = *p;
         s->applied = seq; s->have_applied = 1;
@@ -490,13 +642,25 @@ static void host_new_peer_locked(cs_t* s, const struct sockaddr_storage* from, c
     addr_to_str((const struct sockaddr*)from, s->peer_ip, sizeof s->peer_ip, s->peer_str, sizeof s->peer_str);
     s->session = rand32();
     s->have_peer_ts = 0; s->have_rtt = 0; loss_reset(&s->loss); s->peer_loss = 255;
-    s->have_applied = 0; s->last_btn = 0; memset(s->hold_until, 0, sizeof s->hold_until);
-    memset(&s->cur, 0, sizeof s->cur); s->cur.lx = s->cur.ly = s->cur.rx = s->cur.ry = 128;
+    s->have_applied = 0; s->last_btn = 0; s->holding = 0; memset(s->hold_until, 0, sizeof s->hold_until);
+    memset(&s->rw, 0, sizeof s->rw);
+    s->cur = cs_neutral();
+    s->last_input = now_ms(); s->input_stale = 0;
     s->kbps_peer = 0;
 }
 
+/* host: P2's pad to rest (the friend went quiet or the link is lost). Under mu. */
+static void rest_pad_locked(cs_t* s)
+{
+    s->cur = cs_neutral();
+    s->last_btn = 0;
+    s->holding = 0;
+    memset(s->hold_until, 0, sizeof s->hold_until);
+    s->ct.neutral_feeds++;
+}
+
 typedef struct cs_actions {
-    int video_start, video_stop, pad_clear, pad_feed, keyframe;
+    int video_start, video_stop, pad_clear, pad_feed, keyframe, rebind;
     cs_sample feed;
     char vip[64]; uint16_t vport; int q;
     int nsamples; uint32_t sseq[CS_HISTORY]; cs_sample ssmp[CS_HISTORY];
@@ -505,7 +669,8 @@ typedef struct cs_actions {
 static void rx_one(cs_t* s, const uint8_t* buf, size_t n, const struct sockaddr_storage* from, cs_socklen fl, cs_actions* act)
 {
     cs_hdr h;
-    if (pkt_parse(buf, n, &h) != 0) { s->ct.rejected++; return; }
+    const int pr = pkt_parse(buf, n, &h, s->key);
+    if (pr == -1) { s->ct.rejected++; return; }
     const uint32_t now = now_ms();
     const int from_peer = s->have_peer && addr_eq(from, &s->peer);
 
@@ -517,22 +682,42 @@ static void rx_one(cs_t* s, const uint8_t* buf, size_t n, const struct sockaddr_
             char fb[CS_BUILD_MAX], name[32], who[64];
             get_str(fb, pl + 8, CS_BUILD_MAX); get_str(name, pl + 56, 32);
             addr_to_str((const struct sockaddr*)from, NULL, 0, who, sizeof who);
-            if (h.proto != CS_PROTO || (!s->o.any_build && strcmp(fb, s->build))) {
+            int log = 0; uint32_t held = 0;
+            if (h.proto != CS_PROTO || (!s->o.any_build && strcmp(net_part(fb), net_part(s->build)))) {
                 const uint8_t why = h.proto != CS_PROTO ? CS_REJ_PROTO : CS_REJ_BUILD;
-                send_reject_to(s, from, fl, why, nonce);
+                if (rl_allow(s, from, now, &log, &held)) send_reject_to(s, from, fl, why, nonce);
                 s->ct.refused_peers++;
-                fprintf(stderr, "[coop session] refused %s (%s): build %s, this host runs %s\n", who, name, fb, s->build);
+                if (log) fprintf(stderr, "[coop session] refused %s (%s): build %s, this host runs %s (%u more held back)\n", who, name, fb, s->build, held);
+                return;
+            }
+            if (pr != 0 || h.len < CS_HELLO_LEN) {
+                /* the right build with the wrong code (or none): say so, a few times at most */
+                s->ct.bad_mac++;
+                if (rl_allow(s, from, now, &log, &held)) send_reject_to(s, from, fl, CS_REJ_CODE, nonce);
+                s->ct.refused_peers++;
+                if (log) fprintf(stderr, "[coop session] refused %s (%s): wrong pairing code (%u more held back)\n", who, name, held);
                 return;
             }
             /* busy: another friend is connected and alive */
             if (s->have_peer && !from_peer && s->state == CR_CONNECTED && now - s->last_rx < (s->o.lost_ms ? s->o.lost_ms : CS_LOST_MS)) {
-                send_reject_to(s, from, fl, CS_REJ_BUSY, nonce);
+                if (rl_allow(s, from, now, &log, &held)) send_reject_to(s, from, fl, CS_REJ_BUSY, nonce);
                 s->ct.refused_peers++;
-                fprintf(stderr, "[coop session] refused %s (%s): already playing with %s\n", who, name, s->peer_str);
+                if (log) fprintf(stderr, "[coop session] refused %s (%s): already playing with %s\n", who, name, s->peer_str);
                 return;
             }
+            /* an address that has not answered yet: the HELLO is genuine (sealed) but may be a
+             * copy sent from anywhere; only one that echoes the cookie for its own address
+             * proves the friend is there -- and the video goes nowhere else */
+            if (!from_peer) {
+                const uint64_t c = get64(pl + 88), e = now / 30000u;
+                if (!c || (c != cookie_for(s, from, (uint32_t)e) && c != cookie_for(s, from, (uint32_t)e - 1u))) {
+                    if (rl_allow(s, from, now, &log, &held)) send_challenge_to(s, from, fl, nonce, now);
+                    return;
+                }
+            } else if (!replay_ok(&s->rw, h.seq)) { s->ct.replayed++; return; }
             const int fresh = !from_peer || nonce != s->nonce || s->state != CR_CONNECTED;
             if (!from_peer || nonce != s->nonce) host_new_peer_locked(s, from, fl);
+            if (!from_peer) replay_ok(&s->rw, h.seq);
             s->nonce = nonce;
             snprintf(s->peer_name, sizeof s->peer_name, "%s", name);
             s->peer_video_port = get16(pl + 4);
@@ -553,7 +738,9 @@ static void rx_one(cs_t* s, const uint8_t* buf, size_t n, const struct sockaddr_
             send_welcome_locked(s, nonce);
             return;
         }
+        if (pr != 0) { s->ct.bad_mac++; s->ct.rejected++; return; }
         if (!from_peer || h.session != s->session || h.proto != CS_PROTO) { s->ct.rejected++; return; }
+        if (!replay_ok(&s->rw, h.seq)) { s->ct.replayed++; return; }
         s->ct.rx++;
         s->last_rx = now;
         s->peer_ts = h.ts; s->peer_arr = now; s->have_peer_ts = 1;
@@ -578,7 +765,9 @@ static void rx_one(cs_t* s, const uint8_t* buf, size_t n, const struct sockaddr_
         if (h.type == CS_T_INPUT && h.len >= 12) {
             const uint8_t* pl = buf + CS_HDR;
             int cnt = pl[4];
-            if (cnt < 1 || cnt > CS_HISTORY || h.len < 12 + 6 * cnt) { s->ct.rejected++; return; }
+            if (cnt < 1 || cnt > CS_HISTORY || h.len < 12 + CS_SAMPLE_BYTES * cnt) { s->ct.rejected++; return; }
+            s->last_input = now;
+            if (s->input_stale) { s->input_stale = 0; fprintf(stderr, "[coop session] friend input is back\n"); }
             const int want = pl[5] < CS_QUALITY_N ? pl[5] : CS_QUALITY_N - 1;
             if (want != s->peer_want_q) {
                 s->peer_want_q = want;
@@ -587,10 +776,7 @@ static void rx_one(cs_t* s, const uint8_t* buf, size_t n, const struct sockaddr_
             }
             s->kbps_peer = get32(pl + 8);
             cs_sample smp[CS_HISTORY];
-            for (int i = 0; i < cnt; i++) {
-                const uint8_t* p = pl + 12 + 6 * i;
-                smp[i].buttons = get16(p); smp[i].lx = p[2]; smp[i].ly = p[3]; smp[i].rx = p[4]; smp[i].ry = p[5];
-            }
+            for (int i = 0; i < cnt; i++) get_sample(&smp[i], pl + 12 + CS_SAMPLE_BYTES * i);
             act->nsamples += apply_input_locked(s, get32(pl), cnt, smp, now,
                                                 act->nsamples < CS_HISTORY ? act->sseq + act->nsamples : NULL,
                                                 act->nsamples < CS_HISTORY ? act->ssmp + act->nsamples : NULL);
@@ -606,20 +792,31 @@ static void rx_one(cs_t* s, const uint8_t* buf, size_t n, const struct sockaddr_
         if (get32(pl + 4) != s->nonce) { s->ct.rejected++; return; }
         char hb[CS_BUILD_MAX]; get_str(hb, pl + 8, CS_BUILD_MAX);
         if (pl[0] == CS_REJ_BUSY) set_err(s, "O host já está jogando com outra pessoa.%s%s", NULL, NULL);
+        else if (pl[0] == CS_REJ_CODE) set_err(s, "Código errado: confira o código que aparece no painel Online do host.%s%s", NULL, NULL);
         else if (pl[0] == CS_REJ_PROTO) set_err(s, "Versão diferente: o host roda %s e você %s. Usem o mesmo executável.", hb, s->build);
         else set_err(s, "Versão diferente: o host roda %s e você %s. Usem o mesmo executável.", hb, s->build);
+        s->end_reason = pl[0] == CS_REJ_CODE ? CR_END_CODE : CR_END_REFUSED;
         fprintf(stderr, "[coop session] REFUSED by %s: %s\n", s->peer_str, s->err);
         set_state(s, CR_OFF);
         atomic_store(&s->stop, 2);   /* the thread ends; the handle stays for the status */
         return;
     }
     if (h.proto != CS_PROTO) { s->ct.rejected++; return; }
+    if (pr != 0) { s->ct.bad_mac++; s->ct.rejected++; return; }
+    if (h.type == CS_T_CHALLENGE) {
+        /* the host wants this address proven: the same HELLO again, with its cookie */
+        if (h.len < CS_CHAL_LEN || get32(buf + CS_HDR) != s->nonce) { s->ct.rejected++; return; }
+        s->cookie = get64(buf + CS_HDR + 8);
+        if (s->state == CR_JOINING || s->state == CR_LOST) send_hello_locked(s);
+        return;
+    }
     if (h.type == CS_T_WELCOME) {
         if (h.len < 64) { s->ct.rejected++; return; }
         const uint8_t* pl = buf + CS_HDR;
         if (get32(pl) != s->nonce) { s->ct.rejected++; return; }
         const int was = s->state;
-        if (h.session != s->session) { loss_reset(&s->loss); s->have_rtt = 0; }
+        if (h.session != s->session) { loss_reset(&s->loss); s->have_rtt = 0; memset(&s->rw, 0, sizeof s->rw); }
+        if (!replay_ok(&s->rw, h.seq)) { s->ct.replayed++; return; }
         s->session = h.session;
         s->peer_split = pl[10];
         s->ct.rx++; s->last_rx = now;
@@ -635,6 +832,7 @@ static void rx_one(cs_t* s, const uint8_t* buf, size_t n, const struct sockaddr_
         return;
     }
     if (h.session != s->session || !s->session) { s->ct.rejected++; return; }
+    if (!replay_ok(&s->rw, h.seq)) { s->ct.replayed++; return; }
     s->ct.rx++; s->last_rx = now;
     s->peer_ts = h.ts; s->peer_arr = now; s->have_peer_ts = 1;
     s->peer_loss = h.rx_loss;
@@ -645,6 +843,7 @@ static void rx_one(cs_t* s, const uint8_t* buf, size_t n, const struct sockaddr_
     }
     if (h.type == CS_T_DISCONNECT) {
         set_err(s, "O host encerrou a sessão.%s%s", NULL, NULL);
+        s->end_reason = CR_END_HOST_LEFT;
         fprintf(stderr, "[coop session] the host %s ended the session\n", s->peer_str);
         set_state(s, CR_OFF);
         atomic_store(&s->stop, 2);
@@ -654,24 +853,48 @@ static void rx_one(cs_t* s, const uint8_t* buf, size_t n, const struct sockaddr_
         fprintf(stderr, "[coop session] link to %s is back\n", s->peer_str);
         set_state(s, CR_CONNECTED);
     }
-    if (h.type == CS_T_STATE && h.len >= 8) {
+    if (h.type == CS_T_STATE && h.len >= 12) {
         const uint8_t* pl = buf + CS_HDR;
         s->kbps_peer = get32(pl);
         s->peer_split = pl[5];
+        s->peer_audio = pl[6] & 1;
+        s->rate_target = get16(pl + 8);
+        s->rate_max = get16(pl + 10);
     }
 }
 
 /* Timers. Under mu. */
 static void tick_locked(cs_t* s, uint64_t tus, cs_actions* act)
 {
-    const uint32_t now = (uint32_t)(tus / 1000u);
+    const uint32_t now = ms_of(tus);
     const uint32_t lost_ms = s->o.lost_ms ? s->o.lost_ms : CS_LOST_MS;
     loss_roll(&s->loss, now);
     if (s->is_host) {
         if (s->state == CR_CONNECTED && now - s->last_rx > lost_ms) {
-            fprintf(stderr, "[coop session] friend %s lost (%u ms silent): waiting for them to come back\n", s->peer_str, now - s->last_rx);
+            fprintf(stderr, "[coop session] friend %s lost (%u ms silent): P2 at rest, waiting for them to come back\n", s->peer_str, now - s->last_rx);
             set_state(s, CR_LOST);
             act->video_stop = 1;
+            rest_pad_locked(s);
+            s->input_stale = 1;
+        }
+        if (s->state == CR_CONNECTED && !s->input_stale && now - s->last_input > CS_INPUT_STALE_MS) {
+            /* the link may still be up (STATE goes out, HELLOs come in) but no pad for a while:
+             * P2 stops instead of running on the last stick */
+            s->input_stale = 1;
+            rest_pad_locked(s);
+            if (now - s->t_stale_log >= 5000u) {
+                s->t_stale_log = now;
+                fprintf(stderr, "[coop session] no input from %s for %u ms: P2 at rest until it comes back\n", s->peer_str, now - s->last_input);
+            }
+        }
+        if (s->state == CR_LOST && s->have_peer) {
+            /* keep the port plugged in and at rest (cellPad would also rest a stale report) */
+            feed_compute(s, now);
+            if (s->fed_dirty) {
+                s->fed_dirty = 0; s->fed_ms = now;
+                act->pad_feed = 1;
+                act->feed = cs_neutral();
+            }
         }
         if (s->state == CR_CONNECTED) {
             if (s->video_restart) { s->video_restart = 0; act->video_stop = act->video_start = 1; }
@@ -685,6 +908,7 @@ static void tick_locked(cs_t* s, uint64_t tus, cs_actions* act)
                 act->pad_feed = 1;
                 act->feed.buttons = s->fed_btn;
                 act->feed.lx = s->fed_axes[0]; act->feed.ly = s->fed_axes[1]; act->feed.rx = s->fed_axes[2]; act->feed.ry = s->fed_axes[3];
+                act->feed.l2 = s->fed_axes[4]; act->feed.r2 = s->fed_axes[5];
             }
         }
     } else {
@@ -692,6 +916,7 @@ static void tick_locked(cs_t* s, uint64_t tus, cs_actions* act)
             if (now - s->t_hello >= CS_HELLO_RETRY_MS) send_hello_locked(s);
             if (now - s->t_join >= CS_JOIN_GIVEUP_MS) {
                 set_err(s, "Sem resposta de %s. Confira o endereço, se o host clicou em Hospedar e a porta UDP (Tailscale: ACL).%s", s->target, NULL);
+                s->end_reason = CR_END_NO_ANSWER;
                 fprintf(stderr, "[coop session] no answer from %s in %u s: giving up\n", s->peer_str, CS_JOIN_GIVEUP_MS / 1000u);
                 set_state(s, CR_OFF);
                 atomic_store(&s->stop, 2);
@@ -700,9 +925,10 @@ static void tick_locked(cs_t* s, uint64_t tus, cs_actions* act)
             if (now - s->last_rx > lost_ms) {
                 fprintf(stderr, "[coop session] host %s lost (%u ms silent): reconnecting\n", s->peer_str, now - s->last_rx);
                 set_state(s, CR_LOST);
+                s->t_rebind = now;
             } else if (!s->o.manual_input && (int64_t)(tus - s->next_tx_us) >= 0) {
                 cs_sample p = s->pad;
-                if (!s->have_pad) { memset(&p, 0, sizeof p); p.lx = p.ly = p.rx = p.ry = 128; }
+                if (!s->have_pad) p = cs_neutral();
                 p.buttons |= s->pad_acc; s->pad_acc = 0;
                 push_sample_locked(s, &p);
                 send_input_locked(s);
@@ -710,7 +936,10 @@ static void tick_locked(cs_t* s, uint64_t tus, cs_actions* act)
                 if ((int64_t)(tus - s->next_tx_us) > 50000) s->next_tx_us = tus;   /* fell behind: no burst */
             }
         } else if (s->state == CR_LOST) {
-            if (now - s->t_hello >= CS_RECONNECT_MS) send_hello_locked(s);
+            if (now - s->t_rebind >= (s->o.rebind_ms ? s->o.rebind_ms : CS_REBIND_MS)) {
+                s->t_rebind = now;
+                act->rebind = 1;     /* the session thread rebuilds the socket, out of mu */
+            } else if (now - s->t_hello >= CS_RECONNECT_MS) send_hello_locked(s);
         }
     }
     if (s->state == CR_CONNECTED && now - s->t_log >= 10000u) {
@@ -731,20 +960,35 @@ static void run_actions(cs_t* s, cs_actions* a)
     if (a->nsamples && s->sample_cb)
         for (int i = 0; i < a->nsamples; i++) s->sample_cb(s->sample_user, a->sseq[i], &a->ssmp[i]);
     if (a->pad_feed && s->sink) s->sink(s->sink_user, 1, &a->feed);
-    if (a->pad_clear && s->sink) { cs_sample z; memset(&z, 0, sizeof z); z.lx = z.ly = z.rx = z.ry = 128; s->sink(s->sink_user, 0, &z); }
+    if (a->pad_clear && s->sink) { const cs_sample z = cs_neutral(); s->sink(s->sink_user, 0, &z); }
 #ifdef COOP_HAVE_VIDEO
     if (!s->o.no_video) {
-        if (a->video_stop && s->video_on) { cv_host_stop(); s->video_on = 0; }
+        if (a->video_stop && s->video_on) {
+#ifdef COOP_HAVE_AUDIO
+            ca_host_stop();
+#endif
+            cv_host_stop(); s->video_on = 0;
+        }
         if (a->keyframe && s->is_host && s->video_on && !a->video_start) cv_host_request_keyframe();
         if (a->video_start && s->is_host) {
-            if (s->video_on) { cv_host_stop(); s->video_on = 0; }
+            if (s->video_on) {
+#ifdef COOP_HAVE_AUDIO
+                ca_host_stop();
+#endif
+                cv_host_stop(); s->video_on = 0;
+            }
             /* the friend's receiver greets the host at session port + 1 (coop_remote.h) */
             cv_host_set_local_port((uint16_t)(s->port < 65535 ? s->port + 1 : s->port));
             const cs_quality* q = cs_quality_preset(a->q);
+            cv_set_key(s->key);   /* the friend's NACKs and reports are sealed with the code too */
             const int rc = cv_host_start(a->vip, a->vport, q->width, q->height, q->fps, q->kbps);
             s->video_on = rc == 0;
             fprintf(stderr, "[coop session] video to %s:%u %dx%d@%d %d kbps: %s\n", a->vip, a->vport,
                     q->width, q->height, q->fps, q->kbps, rc == 0 ? "started" : "FAILED");
+#ifdef COOP_HAVE_AUDIO
+            /* the game's sound rides on the video's socket (coop_audio.h) */
+            if (rc == 0) ca_host_start();
+#endif
         }
     }
 #else
@@ -756,6 +1000,27 @@ static void run_actions(cs_t* s, cs_actions* a)
 }
 
 static void* thread_main(void* arg);
+static int join_connect(cs_t* s);
+
+/* join, lost for CS_REBIND_MS: a fresh socket and the name resolved again (Wi-Fi changed, the
+ * VPN came back with another route, a DNS name moved). Out of mu; the thread's own socket. */
+static void join_rebind(cs_t* s)
+{
+    pthread_mutex_lock(&s->mu);
+    if (s->sock != CS_BAD) sock_close(s->sock);
+    s->sock = CS_BAD;
+    s->have_peer = 0;
+    pthread_mutex_unlock(&s->mu);
+    if (join_connect(s) != 0) {
+        fprintf(stderr, "[coop session] still no way to %s: %s (trying again)\n", s->target, s->err);
+        return;
+    }
+    pthread_mutex_lock(&s->mu);
+    s->ct.rebinds++;
+    s->err[0] = 0;
+    send_hello_locked(s);
+    pthread_mutex_unlock(&s->mu);
+}
 
 /* join: resolve and open the socket, on the session thread (DNS may take seconds). */
 static int join_connect(cs_t* s)
@@ -804,7 +1069,7 @@ static void* thread_main(void* arg)
     if (!s->is_host) {
         if (join_connect(s) != 0) {
             fprintf(stderr, "[coop session] %s\n", s->err);
-            pthread_mutex_lock(&s->mu); set_state(s, CR_OFF); pthread_mutex_unlock(&s->mu);
+            pthread_mutex_lock(&s->mu); s->end_reason = CR_END_BAD_ADDR; set_state(s, CR_OFF); pthread_mutex_unlock(&s->mu);
             return NULL;
         }
 #ifdef COOP_HAVE_VIDEO
@@ -816,8 +1081,13 @@ static void* thread_main(void* arg)
                                                            : ((struct sockaddr_in*)&s->peer)->sin_port);
             if (strchr(s->peer_ip, ':')) snprintf(hv, sizeof hv, "[%s]:%u", s->peer_ip, (unsigned)(hp + 1u));
             else snprintf(hv, sizeof hv, "%s:%u", s->peer_ip, (unsigned)(hp + 1u));
+            cv_set_key(s->key);
             s->video_on = cv_client_start_to(s->video_port, hv) == 0;
             if (!s->video_on) fprintf(stderr, "[coop session] video receiver on port %u FAILED: input only\n", s->video_port);
+#ifdef COOP_HAVE_AUDIO
+            /* the host's sound arrives on the video's socket; its clock keeps the two in step */
+            if (s->video_on) { ca_set_video_clock(cv_client_video_transit); ca_client_start(); }
+#endif
         }
 #endif
         pthread_mutex_lock(&s->mu);
@@ -836,9 +1106,20 @@ static void* thread_main(void* arg)
             if (d < wait_us) wait_us = d < 0 ? 0 : (long)d;
         }
         pthread_mutex_unlock(&s->mu);
-        fd_set fs; struct timeval tv = { 0, wait_us };
-        FD_ZERO(&fs); FD_SET(s->sock, &fs);
-        const int sel = select((int)s->sock + 1, &fs, NULL, NULL, &tv);
+        int sel = 0;
+        if (s->sock == CS_BAD) {
+            /* join between a rebind that failed and the next: nothing to read */
+#ifdef _WIN32
+            Sleep((DWORD)(wait_us / 1000 + 1));
+#else
+            struct timespec ts = { 0, wait_us * 1000L };
+            nanosleep(&ts, NULL);
+#endif
+        } else {
+            fd_set fs; struct timeval tv = { 0, wait_us };
+            FD_ZERO(&fs); FD_SET(s->sock, &fs);
+            sel = select((int)s->sock + 1, &fs, NULL, NULL, &tv);
+        }
         cs_actions act; memset(&act, 0, sizeof act);
         pthread_mutex_lock(&s->mu);
         if (sel > 0) {
@@ -854,8 +1135,10 @@ static void* thread_main(void* arg)
         if (act.video_start) { snprintf(act.vip, sizeof act.vip, "%s", s->peer_ip); act.vport = s->peer_video_port; act.q = s->quality; }
         pthread_mutex_unlock(&s->mu);
         run_actions(s, &act);
+        if (act.rebind && !s->is_host) join_rebind(s);
 #ifdef COOP_HAVE_VIDEO
-        /* the video's own measured rate, once a second, into the overlay and the next packets */
+        /* the video's own measured rate, once a second, into the overlay and the next packets
+         * (host: with the adaptive target, which STATE carries to the friend) */
         { static __thread uint32_t t_kbps;
           const uint32_t nm = now_ms();
           if (s->video_on && nm - t_kbps >= 1000u) {
@@ -863,6 +1146,13 @@ static void* thread_main(void* arg)
               cv_stats vs; memset(&vs, 0, sizeof vs);
               cv_get_stats(&vs);
               if (vs.running) cs_report_video_kbps(s, vs.kbps);
+              if (vs.running && s->is_host) {
+                  int au = 0;
+#ifdef COOP_HAVE_AUDIO
+                  ca_stats as; ca_get_stats(&as); au = as.running;
+#endif
+                  cs_report_video_rate(s, vs.target_kbps, vs.max_kbps, au);
+              }
           } }
 #endif
     }
@@ -876,7 +1166,12 @@ static void* thread_main(void* arg)
     pthread_mutex_unlock(&s->mu);
     run_actions(s, &fin);
 #ifdef COOP_HAVE_VIDEO
-    if (!s->is_host && !s->o.no_video && s->video_on) { cv_client_stop(); s->video_on = 0; }
+    if (!s->is_host && !s->o.no_video && s->video_on) {
+#ifdef COOP_HAVE_AUDIO
+        ca_client_stop();
+#endif
+        cv_client_stop(); s->video_on = 0;
+    }
 #endif
     return NULL;
 }
@@ -888,12 +1183,14 @@ static cs_t* alloc_cs(const cs_opts* o)
     if (o) s->o = *o;
     snprintf(s->build, sizeof s->build, "%s", s->o.build && *s->o.build ? s->o.build : cs_build_id());
     s->o.build = NULL;
+    cauth_key_from_code(s->o.code, s->key);   /* PBKDF2: tens of ms, once per code */
+    s->o.code = NULL;
     s->sock = CS_BAD;
     s->rtt = -1.0f;
     s->peer_loss = 255;
     s->quality = s->o.quality < 0 ? 0 : s->o.quality >= CS_QUALITY_N ? CS_QUALITY_N - 1 : s->o.quality;
     s->o.quality = s->quality;
-    s->pad.lx = s->pad.ly = s->pad.rx = s->pad.ry = 128;
+    s->pad = cs_neutral();
     s->cur = s->pad;
     atomic_init(&s->stop, 0);
     if (pthread_mutex_init(&s->mu, NULL) != 0) { free(s); return NULL; }
@@ -913,7 +1210,8 @@ static void free_cs(cs_t* s)
 cs_t* cs_open_host(uint16_t port, const cs_opts* o, char* err, size_t errn)
 {
     if (err && errn) err[0] = 0;
-    if (!port) { if (err) snprintf(err, errn, "Porta inválida."); return NULL; }
+    /* the video goes out on port + 1 */
+    if (!port || port > 65534) { if (err) snprintf(err, errn, "Porta inválida (1024 a 65534)."); return NULL; }
     cs_t* s = alloc_cs(o);
     if (!s) { if (err) snprintf(err, errn, "Sem memória."); return NULL; }
     s->is_host = 1; s->port = port;
@@ -964,9 +1262,9 @@ cs_t* cs_open_join(const char* addr, uint16_t def_port, const cs_opts* o)
     s->is_host = 0;
     snprintf(s->target, sizeof s->target, "%s", addr ? addr : "");
     snprintf(s->peer_str, sizeof s->peer_str, "%.63s", s->target);
-    s->def_port = def_port ? def_port : CR_DEFAULT_PORT;
+    s->def_port = def_port && def_port < 65535 ? def_port : CR_DEFAULT_PORT;
     s->video_port = s->o.video_port ? s->o.video_port : (uint16_t)(s->def_port + 1);
-    s->nonce = rand32();
+    if (cauth_random(&s->nonce, sizeof s->nonce) || !s->nonce) s->nonce = rand32();
     s->state = CR_JOINING; s->t_state = now_ms();
     if (pthread_create(&s->th, NULL, thread_main, s) != 0) { free_cs(s); return NULL; }
     s->th_run = 1;
@@ -995,6 +1293,11 @@ void cs_status(cs_t* s, cr_status* out)
     const float there = s->peer_loss == 255 ? 0.0f : (float)s->peer_loss;
     out->loss_pct = here > there ? here : there;
     out->video_kbps = s->kbps_local ? s->kbps_local : s->kbps_peer;
+    out->video_target_kbps = s->rate_target;
+    out->video_max_kbps = s->rate_max;
+    out->audio_on = s->is_host ? s->audio_on : s->peer_audio;
+    { const uint32_t nm = now_ms();
+      out->silent_ms = s->last_rx && (s->state == CR_CONNECTED || s->state == CR_LOST) ? (int)(nm - s->last_rx) : -1; }
     if (s->is_host && !s->have_peer) out->peer[0] = 0;
     else snprintf(out->peer, sizeof out->peer, "%s", s->peer_str);
     pthread_mutex_unlock(&s->mu);
@@ -1064,6 +1367,23 @@ void cs_report_video_kbps(cs_t* s, uint32_t kbps)
 {
     if (!s) return;
     pthread_mutex_lock(&s->mu); s->kbps_local = kbps; pthread_mutex_unlock(&s->mu);
+}
+size_t cs_test_last_hello(cs_t* s, uint8_t* out, size_t cap)
+{
+    if (!s || !out) return 0;
+    pthread_mutex_lock(&s->mu);
+    const size_t n = s->last_tx_n <= cap ? s->last_tx_n : 0;
+    if (n) memcpy(out, s->last_tx, n);
+    pthread_mutex_unlock(&s->mu);
+    return n;
+}
+
+void cs_report_video_rate(cs_t* s, uint32_t target_kbps, uint32_t max_kbps, int audio_on)
+{
+    if (!s) return;
+    pthread_mutex_lock(&s->mu);
+    s->rate_target = target_kbps; s->rate_max = max_kbps; s->audio_on = audio_on != 0;
+    pthread_mutex_unlock(&s->mu);
 }
 void cs_get_counters(cs_t* s, cs_counters* out)
 {
@@ -1148,13 +1468,22 @@ static char g_err[200];
 static cs_pad_sink g_sink; static void* g_sink_user;
 static int g_quality = 1, g_split, g_overlay_video;
 static uint16_t g_video_port;
+static char g_code[32];
+static int g_end;
 
 /* Under g_mu: the old session ends (and its error is kept). */
+static int end_of(cs_t* s)
+{
+    pthread_mutex_lock(&s->mu); const int e = s->end_reason; pthread_mutex_unlock(&s->mu);
+    return e;
+}
+
 static void close_locked(void)
 {
     if (!g_cs) return;
     char e[200]; cs_error(g_cs, e, sizeof e);
     if (e[0]) snprintf(g_err, sizeof g_err, "%s", e);
+    g_end = end_of(g_cs);
     cs_close(g_cs);
     g_cs = NULL;
 }
@@ -1163,6 +1492,7 @@ static cs_opts make_opts(void)
 {
     cs_opts o; memset(&o, 0, sizeof o);
     o.quality = g_quality; o.split = g_split; o.video_port = g_video_port;
+    o.code = g_code;
     const char* a = getenv("PS3RECOMP_COOP_ANY_BUILD");
     o.any_build = a && a[0] == '1';
     const char* v = getenv("PS3RECOMP_COOP_VIDEO_PORT");
@@ -1175,6 +1505,7 @@ void cr_host(uint16_t port)
     pthread_mutex_lock(&g_mu);
     close_locked();
     g_err[0] = 0;
+    g_end = CR_END_NONE;
     cs_opts o = make_opts();
     char err[200];
     g_cs = cs_open_host(port ? port : CR_DEFAULT_PORT, &o, err, sizeof err);
@@ -1183,11 +1514,25 @@ void cr_host(uint16_t port)
     pthread_mutex_unlock(&g_mu);
 }
 
-void cr_join(const char* host_addr)
+void cr_set_code(const char* code)
 {
+    pthread_mutex_lock(&g_mu);
+    snprintf(g_code, sizeof g_code, "%s", code ? code : "");
+    pthread_mutex_unlock(&g_mu);
+}
+
+void cr_join(const char* host_addr_in)
+{
+    /* "addr#CODE": what the host's Copiar puts on the clipboard */
+    char addr_buf[256];
+    snprintf(addr_buf, sizeof addr_buf, "%s", host_addr_in ? host_addr_in : "");
+    char* hash = strchr(addr_buf, '#');
+    if (hash) { *hash = 0; cr_set_code(hash + 1); }
+    const char* host_addr = addr_buf;
     pthread_mutex_lock(&g_mu);
     close_locked();
     g_err[0] = 0;
+    g_end = CR_END_NONE;
     cs_opts o = make_opts();
     char h[256]; uint16_t p = CR_DEFAULT_PORT;
     if (!o.video_port && host_addr && cs_parse_addr(host_addr, h, sizeof h, &p, CR_DEFAULT_PORT) == 0)
@@ -1202,6 +1547,7 @@ void cr_disconnect(void)
     pthread_mutex_lock(&g_mu);
     close_locked();
     g_err[0] = 0;
+    g_end = CR_END_USER;
     pthread_mutex_unlock(&g_mu);
 }
 
@@ -1213,10 +1559,19 @@ void cr_get_status(cr_status* out)
     if (g_cs && out->state == CR_OFF) {
         char e[200]; cs_error(g_cs, e, sizeof e);
         if (e[0]) snprintf(g_err, sizeof g_err, "%s", e);
+        g_end = end_of(g_cs);
         cs_close(g_cs);
         g_cs = NULL;
     }
     pthread_mutex_unlock(&g_mu);
+}
+
+int cr_last_end(void)
+{
+    pthread_mutex_lock(&g_mu);
+    const int e = g_cs ? CR_END_NONE : g_end;
+    pthread_mutex_unlock(&g_mu);
+    return e;
 }
 
 void cr_last_error(char* out, size_t n)

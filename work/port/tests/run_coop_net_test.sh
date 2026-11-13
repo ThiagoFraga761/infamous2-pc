@@ -11,5 +11,5 @@ cc -std=gnu11 -O2 -Wall -Wextra -Werror -pthread -DCOOP_NET_TEST \
 "$out/coop_net_test"
 # The remote session (coop_session.c) on localhost: handshake, refusals, ping, reconnect, input.
 cc -std=gnu11 -O2 -Wall -Wextra -Werror -pthread \
-   "$here/coop_session_test.c" "$here/../coop_session.c" -o "$out/coop_session_test" $extra
+   "$here/coop_session_test.c" "$here/../coop_session.c" "$here/../coop_auth.c" -o "$out/coop_session_test" $extra
 "$out/coop_session_test" 2>/dev/null

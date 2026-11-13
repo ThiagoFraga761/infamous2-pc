@@ -17,6 +17,9 @@ extern uint8_t* vm_base;
 static int ok(uint32_t ea, uint32_t n) { return vm_base && ea >= 0x10000u && ea + n > ea && ea + n <= 0xC0000000u; }
 static uint32_t rd32(uint32_t ea) { uint32_t v; memcpy(&v, vm_base + ea, 4); return __builtin_bswap32(v); }
 static float rdf(uint32_t ea) { uint32_t u = rd32(ea); float f; memcpy(&f, &u, 4); return f; }
+static void wrf(uint32_t ea, float f) { uint32_t u; memcpy(&u, &f, 4); u = __builtin_bswap32(u); memcpy(vm_base + ea, &u, 4); }
+static void wr32(uint32_t ea, uint32_t v) { v = __builtin_bswap32(v); memcpy(vm_base + ea, &v, 4); }
+#define GLOBAL_HERO 0xA011A4u     /* the game's "the hero" weak slot */
 
 static void dump_vecs(const char* tag, uint32_t base, uint32_t from, uint32_t to)
 {
@@ -81,21 +84,34 @@ static volatile uint32_t g_puppet_ref;
 static int on_power_sync(ppu_context* x)
 {
     uint32_t cl = g_puppet_ref;
-    if (!cl) return 0;
+    if (!cl || !ok(cl, 0x380) || rd32(cl) != 0x8DD9F8u) return 0;   /* BUG_HUNT.md M4: a freed clone is not read through */
     uint32_t m = rd32(cl + 0x378);
-    if (m && (uint32_t)x->gpr[3] == rd32(m + 0x34)) return 1;     /* the clone's own skill: skip */
+    if (ok(m, 0x38) && (uint32_t)x->gpr[3] == rd32(m + 0x34)) return 1;     /* the clone's own skill: skip */
     return 0;
 }
 
 
 /* observers of the skill setup of the hero: who starts the hero's script, with what */
 static volatile uint32_t g_tk[4];      /* hero1 vf83, clone vf83, hero1 mgr, clone mgr */
-static int on_tick_hero(ppu_context* x) { uint32_t o = (uint32_t)x->gpr[3]; if (o == g_hero) g_tk[0]++; else if (o && o == g_puppet_ref) g_tk[1]++; return 0; }
+static int g_m2_on;                    /* PS3RECOMP_COOP_MENU2 (the per-player menus, further down) */
+/* CHero::vf83 (0x14D968) opens the pause menu (record 688) when IS_PAUSE_ENABLED (+0x1F06) is on and
+ * START is down on the hero's own pad [code, 0x14D9A0..0x14DA38]. The clone's copy of the flag is
+ * the one its spawn left (scripts drive hero 1's): P2 may pause when P1 may. */
+static int on_tick_hero(ppu_context* x)
+{
+    uint32_t o = (uint32_t)x->gpr[3];
+    if (o == g_hero) g_tk[0]++;
+    else if (o && o == g_puppet_ref) {
+        g_tk[1]++;
+        if (g_m2_on && g_hero && ok(o, 0x1F08) && ok(g_hero, 0x1F08)) vm_base[o + 0x1F06] = vm_base[g_hero + 0x1F06];
+    }
+    return 0;
+}
 static int on_tick_mgr(ppu_context* x)
 {
     uint32_t o = (uint32_t)x->gpr[3];
-    if (g_hero && o == rd32(g_hero + 0x378)) g_tk[2]++;
-    else if (g_puppet_ref && o == rd32(g_puppet_ref + 0x378)) g_tk[3]++;
+    if (g_hero && ok(g_hero, 0x380) && o == rd32(g_hero + 0x378)) g_tk[2]++;
+    else if (g_puppet_ref && ok(g_puppet_ref, 0x380) && o == rd32(g_puppet_ref + 0x378)) g_tk[3]++;
     return 0;
 }
 static int skill_obs(ppu_context* x, const char* tag)
@@ -254,7 +270,9 @@ static uint32_t make_clone(ppu_context* c, uint32_t h1)
  * the root skill, none of which func_001B2494 gives. PS3RECOMP_COOP_SITE=0 keeps make_clone. */
 #define SITE_OUT 0x5A001000u
 static int g_site_mode = 1;
-static uint32_t g_site_c2;      /* the clone's container: kept referenced, never released here */
+static uint32_t g_site_c2;      /* the clone's container: our ref (SITE_OUT) is released by coop_teardown */
+static uint32_t g_site_c2_vt;   /* its vtable at spawn: the teardown checks it is still the same object */
+#define VT_CRADIO 0x8E0290u     /* CRadio (TV_AUDIO): positional radio/TV audio, VOLUME +0xB0 */
 static uint32_t make_site_clone(ppu_context* c, uint32_t h1)
 {
     uint32_t C1 = rd32(rd32(h1 + 0x18) + 0x1C);
@@ -276,18 +294,21 @@ static uint32_t make_site_clone(ppu_context* c, uint32_t h1)
     saved = *c; c->gpr[3] = h2 + 8; c->gpr[4] = 0xA011A4u; coop_call_weak_remove(c); *c = saved;
     { uint32_t be = __builtin_bswap32(h1); memcpy(vm_base + 0xA011A4u, &be, 4); }
     saved = *c; c->gpr[3] = h1 + 8; c->gpr[4] = 0xA011A4u; coop_call_weak_add(c); *c = saved;
-    g_site_c2 = C2;
+    g_site_c2 = C2; g_site_c2_vt = rd32(C2);
     /* which classes came along: the camera driver and HUD ones are candidates to unspawn */
-    uint32_t vts[24] = {0}, cnt[24] = {0}; int nv = 0;
+    uint32_t vts[24] = {0}, cnt[24] = {0}; int nv = 0, radios = 0;
     for (uint32_t i = 0; i < n && i < 4096 && ok(list + 4 * i, 4); i++) {
         uint32_t o = rd32(list + 4 * i); if (!ok(o, 4)) continue;
         uint32_t vt = rd32(o); int k = 0;
+        /* SPLIT_UI.md: the container's own copy of the hero's radio played every line a second time */
+        if (vt == VT_CRADIO && ok(o, 0xE0)) { wrf(o + 0xB0, 0.0f); radios++; }
         for (; k < nv; k++) if (vts[k] == vt) break;
         if (k == nv && nv < 24) { vts[nv] = vt; nv++; }
         if (k < 24) cnt[k]++;
     }
     fprintf(stderr, "[coop] site: hero 2 = 0x%08X, container 0x%08X with %u objects (hero 1's: %u), global back to 0x%08X, pair list count %u (must stay 4), dropped %u\n", h2, C2, n, rd32(C1 + 0x28), rd32(0xA011A4u), rd32(0x9D66B4u), g_pairs_dropped);
     for (int k = 0; k < nv; k++) fprintf(stderr, "[coop] site:   vt 0x%08X x%u\n", vts[k], cnt[k]);
+    if (radios) fprintf(stderr, "[coop] site: %d CRadio of the clone's container muted (VOLUME 0): the radio is heard once, from hero 1's\n", radios);
     return h2;
 }
 
@@ -368,28 +389,50 @@ static int obs_fx(ppu_context* x)
     fprintf(stderr, "[bleed] fx 0x%08X vt 0x%08X (%s) by self 0x%08X(%s)\n", o, rd32(o), W[w], s, W[world_of(s)]);
     return 0;
 }
-static int obs_damage(ppu_context* x)
-{
-    uint32_t h = (uint32_t)x->gpr[3];
-    if (g_puppet_ref && (h == g_hero || h == g_puppet_ref))
-        fprintf(stderr, "[bleed] damage to %s lr=0x%08X\n", h == g_hero ? "P1" : "P2", (uint32_t)x->lr);
-    return 0;
-}
 
-/* docs/coop/SPLIT_MENU.md: the power menu of one player (state shared with the menu2 block
- * further down, next to the split screen) */
-static int g_m2_on;               /* PS3RECOMP_COOP_MENU2 */
-/* one entry per power menu record: [0] = 690 (the quick power list), [1] = 691 (the power screen) */
-typedef struct { volatile uint32_t menu; volatile int owner; uint8_t pause_saved; int pause_cleared;
+/* docs/coop/SPLIT_MENU.md + SPLIT_UI.md: the menus one player opened (state shared with the menu2
+ * block further down, next to the split screen). One entry per owned CMenu: the power menus 690/691,
+ * the pause menu 688 and whatever those push or switch to. */
+#define M2_MAX 8
+typedef struct { volatile uint32_t menu; volatile int owner; int rec; int power; int pausey; int joined; int adopted;
+                 uint8_t pause_saved; int pause_cleared;
                  uint32_t open_ms, clamped, refused, hidden[2], hero_asks, gate_said;
                  uint32_t joy_menu[6]; int32_t joy_was[6]; int njoy; } m2_entry;
-static m2_entry g_m2[2];
+static m2_entry g_m2[M2_MAX];
 /* o is the menu, or a widget hanging under it (parent chain +0x1C) */
 static int under_obj(uint32_t o, uint32_t top)
 {
     for (int i = 0; i < 12 && o && ok(o, 0x20); i++) { if (o == top) return 1; o = rd32(o + 0x1C); }
     return 0;
 }
+/* the open owned menu entry that o hangs under, or -1 */
+static int m2_entry_of(uint32_t o)
+{
+    for (int i = 0; i < M2_MAX; i++) if (g_m2[i].menu && g_m2[i].owner && under_obj(o, g_m2[i].menu)) return i;
+    return -1;
+}
+
+/* BUG_HUNT.md H4: the global hero swapped for one call. Every PPU thread reads the global, so the swap
+ * only happens on the game thread (-1 = not done, the caller declines), and it is put back only when
+ * the call left what was written; a call that changed it keeps its change, unless that is the clone. */
+static uint32_t g_swap_odd;
+static int hero_swap_call(ppu_context* x, uint32_t addr, uint32_t as_hero)
+{
+    if (coop_tid() != g_game_tid || !as_hero) return -1;
+    const uint32_t was = rd32(GLOBAL_HERO);
+    wr32(GLOBAL_HERO, as_hero);
+    const int ran = coop_call_addr(x, addr);
+    const uint32_t now = rd32(GLOBAL_HERO);
+    if (now == as_hero || (g_puppet_ref && now == g_puppet_ref)) wr32(GLOBAL_HERO, was);
+    else if (g_swap_odd++ < 8)
+        fprintf(stderr, "[coop] hero swap: 0x%08X set the global hero itself (0x%08X, swapped in 0x%08X, was 0x%08X): kept\n", addr, now, as_hero, was);
+    return ran;
+}
+
+/* SPLIT_UI.md: the HUD of the clone's container (world 2) on P2's frames; set by the frame tracking
+ * further down. 1 = the widgets hold P2's state for the coming frame. */
+static volatile int g_hud_next;
+static int g_hud2_on;
 
 /* CLONE_INPUT_BLEED.md F1: script native 0x9AF (func_004C223C) returns "the hero". A script of
  * P2's container asking it got hero 1 and acted on him; give it the caller's own hero. */
@@ -397,21 +440,20 @@ static __thread int t_hero_native;
 static uint32_t g_hero_redirects;
 static int on_get_hero(ppu_context* x)
 {
-    uint32_t cl = g_puppet_ref, h1 = rd32(0xA011A4u);
+    uint32_t cl = g_puppet_ref, h1 = rd32(GLOBAL_HERO);
     if (t_hero_native || !cl || h1 != g_hero) return 0;
     const uint32_t self = script_self();
-    /* SPLIT_MENU.md M4: the power menu's script equips "the hero"; P2's menu equips P2 */
+    /* SPLIT_MENU.md M4: the power menu's script equips "the hero"; P2's menus get P2 */
     int menu_p2 = 0;
-    for (int i = 0; g_m2_on && i < 2 && !menu_p2; i++)
-        if (g_m2[i].owner == 2 && g_m2[i].menu && under_obj(self, g_m2[i].menu)) {
-            menu_p2 = 1;
-            if (g_m2[i].hero_asks++ < 4) fprintf(stderr, "[coop] menu2: menu %d's script asked for the hero (self 0x%08X): gave P2\n", 690 + i, self);
-        }
+    const int me = g_m2_on ? m2_entry_of(self) : -1;
+    if (me >= 0 && g_m2[me].owner == 2) {
+        menu_p2 = 1;
+        if (g_m2[me].hero_asks++ < 4) fprintf(stderr, "[coop] menu2: menu %d's script asked for the hero (self 0x%08X): gave P2\n", g_m2[me].rec, self);
+    }
     if (!menu_p2 && world_of(self) != 2) return 0;
     uint64_t lr = x->lr;
-    { uint32_t be = __builtin_bswap32(cl); memcpy(vm_base + 0xA011A4u, &be, 4); }
-    t_hero_native = 1; coop_call_addr(x, 0x004C223Cu); t_hero_native = 0;
-    { uint32_t be = __builtin_bswap32(h1); memcpy(vm_base + 0xA011A4u, &be, 4); }
+    t_hero_native = 1; const int ran = hero_swap_call(x, 0x004C223Cu, cl); t_hero_native = 0;
+    if (ran <= 0) return 0;                               /* not the game thread (or not callable): as the game does it */
     x->lr = lr;
     if (g_hero_redirects++ < 20) fprintf(stderr, "[coop] script of P2 asked for the hero: gave P2 (%u)\n", g_hero_redirects);
     return 1;
@@ -440,10 +482,9 @@ static int swap_owner_call(ppu_context* x, uint32_t addr)
 {
     uint32_t cl = g_puppet_ref, sk = (uint32_t)x->gpr[3];
     if (t_swap || !cl || !ok(sk, 0x20) || rd32(sk + 0x1C) != cl) return 0;
-    uint32_t h1 = rd32(0xA011A4u); uint64_t lr = x->lr;
-    { uint32_t be = __builtin_bswap32(cl); memcpy(vm_base + 0xA011A4u, &be, 4); }
-    t_swap = 1; coop_call_addr(x, addr); t_swap = 0;
-    { uint32_t be = __builtin_bswap32(h1); memcpy(vm_base + 0xA011A4u, &be, 4); }
+    uint64_t lr = x->lr;
+    t_swap = 1; const int ran = hero_swap_call(x, addr, cl); t_swap = 0;
+    if (ran <= 0) return 0;
     x->lr = lr;
     return 1;
 }
@@ -467,8 +508,6 @@ static int g_mirror;   /* PS3RECOMP_COOP_MIRROR=1: the clone runs on a copy of t
 static uint32_t g_skills_log_ms;
 static float g_cam_off; static int g_cam_have;
 static float g_stick_flip = 1.0f;       /* PS3RECOMP_COOP_STICK_FLIP=-1 mirrors the turn */
-static void wrf(uint32_t ea, float f) { uint32_t u; memcpy(&u, &f, 4); u = __builtin_bswap32(u); memcpy(vm_base + ea, &u, 4); }
-static void wr32(uint32_t ea, uint32_t v) { v = __builtin_bswap32(v); memcpy(vm_base + ea, &v, 4); }
 
 static void make_shadow_pad(uint32_t clone)
 {
@@ -550,11 +589,12 @@ static void place_clone(ppu_context* c, uint32_t hero, uint32_t cl, float side)
     c->gpr[3] = cl;
     uint8_t* v = (uint8_t*)&c->vr[2];
     for (int i = 0; i < 4; i++) { uint32_t u; memcpy(&u, &p[i], 4); v[4*i] = u >> 24; v[4*i+1] = u >> 16; v[4*i+2] = u >> 8; v[4*i+3] = u; }
+    const int was_in = t_in_puppet;                   /* BUG_HUNT.md M3: callers inside puppet_tick stay guarded after this */
     t_in_puppet = 1;
     coop_call_set_pos(c); *c = saved;
     c->gpr[3] = cl; coop_call_step_reset(c); *c = saved;
     c->gpr[3] = cl; coop_call_snap_ground(c); *c = saved;
-    t_in_puppet = 0;
+    t_in_puppet = was_in;
 }
 
 static void give_clone_skills(ppu_context* c, uint32_t h1, uint32_t cl)
@@ -871,41 +911,84 @@ static const char* split_check(uint32_t v1, uint32_t v2)
     return NULL;
 }
 
-/* ---- the power menu per player (docs/coop/SPLIT_MENU.md), PS3RECOMP_COOP_MENU2 ----
- * CHeroGunSkill::vf8 opens the menu with func_001BADB8(record, -1): it finds the one CMenu of that
- * record (690 or 691) and activates it (CUno::vf75 -> CMenu::vf77). The opening button is read on
- * the gun owner's pad, so P2 can open it too; but the CRadialMenu inside takes the focus of pad
- * [+0x49C], which its ctor sets to 0 and nothing changes, a CMenu with IS_PAUSE_MENU (+0x350) sets
- * the world clock's pause factor (slot 3 = 0.0 through func_00084A90) and pauses the sound, a script
- * native (0x948, func_0004D1A0) sets slot 11, and the menu draws in every frame, so in both halves.
- * M1 owner: the gun vf8 wrap knows whose gun asks; the other player's open is refused while one has
- *    a power menu open. M2 pad: CMenu::vf77 gives the power menu and its sub-menus the owner's joyid
- *    before they register their input focus (and a CRadialMenu, if any, the owner's pad). M3 clock:
- *    while open, slots 3/11/14 (mask) stay 1.0 and IS_PAUSE_MENU is cleared. M4 loadout: S+0x1C0
- *    (15 slots) holds P2's own copy around P2's gun and while P2's menu is open. M5 render: CUno::vf43
- *    (one widget's draw, for the view in r4) is skipped for the menu's widgets on the other view. */
+/* ---- the menus per player (docs/coop/SPLIT_MENU.md, SPLIT_UI.md), PS3RECOMP_COOP_MENU2 ----
+ * CHeroGunSkill::vf8 opens the power menu with func_001BADB8(record, -1), CHero::vf83 the pause menu
+ * (688, on START of the hero's own pad, IS_PAUSE_ENABLED +0x1F06), vt_008DED60::vf1 688 on START of
+ * the pad at its +4. func_001BADB8 finds the one CMenu of that record and activates it (CUno::vf75 ->
+ * CMenu::vf77). A CMenu with IS_PAUSE_MENU (+0x350) sets the world clock's pause factor there (slot 3
+ * = 0.0 through func_00084A90, func_001B8C94), pauses the sound, hides the HUD and lights the pause
+ * background; its focus goes to pad [+0x348]; it draws in every frame, so in both halves.
+ * M1 owner: whose gun / hero / pad asked is the owner; the other player's ask for a menu one player has
+ *    open is refused (for the pause menu it means "both want the pause": the world stops until it
+ *    closes). Menus that an owned menu pushes or switches to (its script runs the activation) and
+ *    sub-menus that would pause belong to the same owner (their own entry).
+ * M2 pad: CMenu::vf77 gives an owned menu and its sub-menus the owner's joyid before the focus is taken.
+ * M3 clock: IS_PAUSE_MENU is cleared before the activation (no pause, no sound pause, no hidden HUD);
+ *    the clock factors an owned menu's own script writes (native 0x948) get what the rest of the game
+ *    last asked for that slot instead, and that is written back when the last owned menu closes
+ *    (BUG_HUNT.md H6: a pause or slow motion from elsewhere is no longer eaten). Both players in a menu
+ *    that would pause: the world clock (slot 3) and the sound pause, as the game's own pause.
+ *    PS3RECOMP_COOP_PAUSE=global leaves every non-power menu to the game (the classic global pause).
+ * M4 loadout: S+0x1C0 (15 slots) holds P2's own copy around P2's gun and while P2's power menu is open.
+ * M5 render: CUno::vf43 (one widget's draw, for the view in r4) is skipped for an owned menu's widgets
+ *    on the other player's view. */
 #define SAVE_S        0x9F7620u
 #define LOADOUT_OFF   0x1C0u
 #define LOADOUT_N     15u
 #define VT_CMENU      0x8DF658u
 #define VT_CRADIAL    0x8E3590u
 #define CLOCK         0x9BFC70u
+#define SOUND_MGR     0xA251E0u   /* func_00316C78 / func_00316A9C (mgr, 7): the pause menu's sound pause / resume */
 static uint32_t g_m2_slot_mask = (1u << 3) | (1u << 11) | (1u << 14);
 static int g_m2_loadout_on = 1, g_m2_hide_on = 1;
+static int g_pause2_on = 1;       /* PS3RECOMP_COOP_PAUSE=split (default) / global */
 static uint8_t g_lo_p2[LOADOUT_N * 4]; static int g_lo_p2_have;
 static int g_lo_in = 1;           /* whose loadout S holds now */
 static __thread uint32_t t_gun_owner;
 static __thread int t_in_gun;
 static volatile uint32_t g_m2_v1; static volatile int g_m2_cur_k;   /* set by on_render_driver */
+static int g_remote_on, g_remote_alt, g_alt_broken;                /* the online stream (further down) */
+static float g_clk_other[19];     /* per clock slot, the last factor asked from outside the owned menus */
+static uint32_t g_clk_reapply;    /* slots an owned menu's writes were replaced in: written back at the end */
+static int g_m2_frozen;           /* both players in a pausing menu: the world clock and the sound paused by us */
+static __thread int t_clock_own;  /* our own clock writes pass the hook untouched */
 
 static int menu_record(uint32_t m) { uint32_t r = ok(m, 0x18) ? rd32(m + 0x14) : 0; return ok(r, 0x14) ? (int)rd32(r + 0x10) : -1; }
-static int is_power_menu(uint32_t m) { int id; return ok(m, 0x370) && rd32(m) == VT_CMENU && ((id = menu_record(m)) == 690 || id == 691); }
+static int is_cmenu(uint32_t m) { return ok(m, 0x370) && rd32(m) == VT_CMENU; }
+static int is_power_menu(uint32_t m) { int id; return is_cmenu(m) && ((id = menu_record(m)) == 690 || id == 691); }
 /* CUno +0x30E: CUno::vf75 sets it on activation [code]; +0x2C4 (the other half of IS_TRIGGERED) reads
  * 1 on both menus while closed [measured 12/11], so it is not an open test */
 static int menu_is_open(uint32_t m) { return ok(m, 0x370) && vm_base[m + 0x30E] != 0; }
 static int player_of(uint32_t h) { return h && h == g_hero ? 1 : h && h == g_puppet_ref ? 2 : 0; }
+static int pad_player(uint32_t pad)
+{
+    if (!pad) return 0;
+    if (g_hero && ok(g_hero, 0x2B8) && rd32(g_hero + 0x2B4) == pad) return 1;
+    if (g_puppet_ref && ok(g_puppet_ref, 0x2B8) && rd32(g_puppet_ref + 0x2B4) == pad) return 2;
+    return pad == PAD0 ? 1 : pad == PAD1 || pad == SHADOW_PAD ? 2 : 0;
+}
 /* the player who has a power menu open, 0 = none (one player at a time: clock and loadout are one) */
-static int m2_owner_any(void) { for (int i = 0; i < 2; i++) if (g_m2[i].menu && g_m2[i].owner) return g_m2[i].owner; return 0; }
+static int m2_power_owner(void) { for (int i = 0; i < M2_MAX; i++) if (g_m2[i].menu && g_m2[i].owner && g_m2[i].power) return g_m2[i].owner; return 0; }
+static int m2_find(uint32_t m) { for (int i = 0; i < M2_MAX; i++) if (m && g_m2[i].menu == m) return i; return -1; }
+static int m2_any_open(void) { for (int i = 0; i < M2_MAX; i++) if (g_m2[i].menu && g_m2[i].owner) return 1; return 0; }
+static int m2_new(uint32_t m, int owner, int rec)
+{
+    for (int i = 0; i < M2_MAX; i++) {
+        if (g_m2[i].menu) continue;
+        memset(&g_m2[i], 0, sizeof g_m2[i]);
+        g_m2[i].menu = m; g_m2[i].owner = owner; g_m2[i].rec = rec; g_m2[i].open_ms = ms_now_c();
+        return i;
+    }
+    fprintf(stderr, "[coop] menu2: %d menus owned already: menu %d 0x%08X left to the game\n", M2_MAX, rec, m);
+    return -1;
+}
+/* IS_PAUSE_MENU off before CMenu::vf77 tests it, kept to put back */
+static void m2_unpause(m2_entry* e)
+{
+    const uint32_t m = e->menu;
+    if (e->pause_cleared || !vm_base[m + 0x350]) return;
+    e->pause_saved = vm_base[m + 0x350]; vm_base[m + 0x350] = 0; e->pause_cleared = 1; e->pausey = 1;
+}
 
 static void lo_dump(char* b, size_t n, const uint8_t* p)
 {
@@ -926,7 +1009,7 @@ static void lo_use(int p)
     g_lo_in = p;
 }
 /* S back to its resting holder: P2's while P2 has a power menu open, else P1's */
-static void lo_rest(void) { lo_use(m2_owner_any() == 2 ? 2 : 1); }
+static void lo_rest(void) { lo_use(m2_power_owner() == 2 ? 2 : 1); }
 
 /* M1 + M4: CHeroGunSkill::vf8 (0x1768B8), r3 = gun, [gun+0x1C] = its hero */
 static int on_gun_tick(ppu_context* x)
@@ -952,20 +1035,76 @@ static void m2_close(int i, const char* why)
 {
     m2_entry* e = &g_m2[i];
     const uint32_t m = e->menu; const int p = e->owner;
-    if (e->pause_cleared && ok(m, 0x370)) vm_base[m + 0x350] = e->pause_saved;
-    /* the joyids back as the game had them, so a later open by the game's own path reads its pad 0;
+    if (e->pause_cleared && is_cmenu(m)) vm_base[m + 0x350] = e->pause_saved;
+    /* the joyids back as the game had them, so a later open by the game's own path reads its pad;
      * a CMenu still active keeps its pad (its focus was registered there) */
     for (int k = 0; k < e->njoy; k++) {
         const uint32_t jm = e->joy_menu[k];
-        if (ok(jm, 0x370) && rd32(jm) == VT_CMENU && !vm_base[jm + 0x30E]) wr32(jm + 0x348, (uint32_t)e->joy_was[k]);
+        if (is_cmenu(jm) && !vm_base[jm + 0x30E]) wr32(jm + 0x348, (uint32_t)e->joy_was[k]);
         else fprintf(stderr, "[coop] menu2: CMenu 0x%08X still active at close: joyid left at %d\n", jm, ok(jm, 0x350) ? (int)rd32(jm + 0x348) : -9);
     }
-    e->njoy = 0;
-    e->menu = 0; e->owner = 0; e->pause_cleared = 0;
+    const int power = e->power, rec = e->rec, joined = e->joined;
+    const uint32_t open_ms = e->open_ms, clamped = e->clamped, refused = e->refused, h0 = e->hidden[0], h1 = e->hidden[1];
+    memset(e, 0, sizeof *e);
     if (!t_in_gun) lo_rest();                         /* inside a gun call its wrap puts S back after the body */
-    char b[160] = ""; if (g_lo_p2_have) lo_dump(b, sizeof b, g_lo_in == 2 ? vm_base + SAVE_S + LOADOUT_OFF : g_lo_p2);
-    fprintf(stderr, "[coop] menu2: menu %d 0x%08X of P%d closed (%s) after %u ms | clock writes held at 1.0: %u | draws skipped on P1's view %u, P2's %u | refused %u | P2 loadout: %s\n",
-            690 + i, m, p, why, ms_now_c() - e->open_ms, e->clamped, e->hidden[0], e->hidden[1], e->refused, b);
+    char b[160] = ""; if (power && g_lo_p2_have) lo_dump(b, sizeof b, g_lo_in == 2 ? vm_base + SAVE_S + LOADOUT_OFF : g_lo_p2);
+    fprintf(stderr, "[coop] menu2: menu %d 0x%08X of P%d closed (%s) after %u ms | clock writes replaced: %u | draws skipped on P1's view %u, P2's %u | refused %u%s%s%s\n",
+            rec, m, p, why, ms_now_c() - open_ms, clamped, h0, h1, refused, joined ? " | both had asked for the pause" : "",
+            power ? " | P2 loadout: " : "", b);
+}
+static void m2_reset_all(void)
+{
+    for (int i = 0; i < M2_MAX; i++) {
+        if (g_m2[i].pause_cleared && is_cmenu(g_m2[i].menu)) vm_base[g_m2[i].menu + 0x350] = g_m2[i].pause_saved;
+        memset(&g_m2[i], 0, sizeof g_m2[i]);
+    }
+    g_lo_in = 1;                                      /* clone_forget put P1's back first */
+    /* g_m2_frozen stays: the next menu2_tick sees no menu and lets the clock and the sound go */
+}
+
+/* a lifted call with r3/r4/f1 on the thread's context, put back after */
+static void m2_call(ppu_context* c, uint32_t addr, uint32_t a, uint32_t b, double f)
+{
+    ppu_context s = *c;
+    c->gpr[2] = GAME_TOC; c->gpr[3] = a; c->gpr[4] = b; c->fpr[1] = f;
+    t_clock_own = 1;
+    if (!coop_call_addr(c, addr)) fprintf(stderr, "[coop] menu2: 0x%08X is not in coop_call_addr\n", addr);
+    t_clock_own = 0;
+    *c = s;
+}
+/* M3: the world stops only when both players are in a menu that would have paused it (or one asked
+ * for the other's open pause menu) */
+static void m2_pause_eval(ppu_context* c)
+{
+    int has[3] = { 0, 0, 0 }, joined = 0;
+    for (int i = 0; i < M2_MAX; i++) {
+        const m2_entry* e = &g_m2[i];
+        if (!e->menu || !e->owner || !menu_is_open(e->menu)) continue;
+        if (e->pausey) has[e->owner] = 1;
+        if (e->joined) joined = 1;
+    }
+    const int want = joined || (has[1] && has[2]);
+    if (want == g_m2_frozen) return;
+    g_m2_frozen = want;
+    m2_call(c, 0x00084A90u, CLOCK, 3, want ? 0.0 : (double)g_clk_other[3]);
+    m2_call(c, want ? 0x00316C78u : 0x00316A9Cu, SOUND_MGR, 7, 0.0);
+    fprintf(stderr, "[coop] menu2: %s | clock slot 3 %.3f, scale %.3f\n",
+            want ? (joined ? "both players asked for the pause: world and sound paused" : "both players are in a pausing menu: world and sound paused")
+                 : "a player left the menus: world and sound run again", rdf(CLOCK + 0x34 + 4 * 3), rdf(CLOCK + 0x10));
+}
+
+/* the player who asked for a menu: from the gun wrap, CHero::vf83 (r31 = the hero at 0x14DA38),
+ * vt_008DED60::vf1 (its pad, seen by on_pad_start), or a script of an owned menu */
+static __thread uint32_t t_pad_open;
+static int on_pad_start(ppu_context* x) { const uint32_t o = (uint32_t)x->gpr[3]; t_pad_open = ok(o, 8) ? rd32(o + 4) : 0; return 0; }
+static int m2_opener(ppu_context* x)
+{
+    if (t_gun_owner) return player_of(t_gun_owner);
+    const uint32_t lr = (uint32_t)x->lr;
+    if (lr == 0x0014DA3Cu) return player_of((uint32_t)x->gpr[31]);
+    if (lr == 0x00189FACu) { const uint32_t p = t_pad_open; t_pad_open = 0; return pad_player(p); }
+    if (g_pause2_on) { const int j = m2_entry_of(script_self()); if (j >= 0) return g_m2[j].owner; }
+    return 0;
 }
 
 /* M1 + M3: func_001BADB8(record r3, joyid r4) finds the CMenu of the record and activates it */
@@ -974,92 +1113,118 @@ static int on_menu_open(ppu_context* x)
 {
     if (!g_m2_on || t_in_open || !g_puppet_ref) return 0;
     const int id = (int)(int32_t)x->gpr[3];
-    if (id != 690 && id != 691) return 0;
-    const int p = player_of(t_gun_owner);
-    if (!p) return 0;                                 /* not from a hero's gun: as the game does it */
-    const int i = id - 690;
-    m2_entry* e = &g_m2[i];
-    for (int j = 0; j < 2; j++) if (g_m2[j].menu && !menu_is_open(g_m2[j].menu)) m2_close(j, "closed before a new open");
-    const int other = m2_owner_any();
-    if (other && other != p) {
-        g_m2[g_m2[0].owner == other ? 0 : 1].refused++;
-        fprintf(stderr, "[coop] menu2: P%d asked for menu %d while P%d has a power menu open: refused\n", p, id, other);
-        x->gpr[3] = 0;
-        return 1;
-    }
+    const int power = id == 690 || id == 691;
+    if (!power && !g_pause2_on) return 0;
+    const int p = m2_opener(x);
+    if (!p) return 0;                                 /* nobody's: as the game does it */
+    for (int j = 0; j < M2_MAX; j++) if (g_m2[j].menu && !menu_is_open(g_m2[j].menu)) m2_close(j, "closed before a new open");
     const uint64_t lr = x->lr;
     /* the menu the body will activate: func_001B873C(record), the find it starts with */
     ppu_context s0 = *x;
     x->gpr[2] = GAME_TOC; x->gpr[3] = (uint32_t)id;
     const uint32_t m = coop_call_addr(x, 0x001B873Cu) ? (uint32_t)x->gpr[3] : 0;
     *x = s0;
-    if (!is_power_menu(m)) return 0;                  /* none of that record: the game's own path */
-    const int fresh = e->menu != m;
-    if (fresh) { memset(e, 0, sizeof *e); e->menu = m; e->open_ms = ms_now_c(); }
-    /* M3: IS_PAUSE_MENU off before the activation (CMenu::vf77 tests it there): no world pause, no
-     * sound pause, no pause background, no HUD hidden for the pause; put back at close */
-    if (!e->pause_cleared && vm_base[m + 0x350]) { e->pause_saved = vm_base[m + 0x350]; vm_base[m + 0x350] = 0; e->pause_cleared = 1; }
+    if (!is_cmenu(m) || (power && !is_power_menu(m))) return 0;   /* none of that record: the game's own path */
+    int i = m2_find(m);
+    if (i >= 0 && g_m2[i].owner && g_m2[i].owner != p) {
+        m2_entry* o = &g_m2[i];
+        if (!o->power && o->pausey && !o->joined) {
+            o->joined = p;
+            fprintf(stderr, "[coop] menu2: P%d asked for menu %d that P%d has open: both want the pause, the world stops until it closes\n", p, id, o->owner);
+        } else if (o->refused++ < 8) fprintf(stderr, "[coop] menu2: P%d asked for menu %d while P%d has it open: refused\n", p, id, o->owner);
+        x->gpr[3] = 0;
+        return 1;
+    }
+    if (power) {
+        const int other = m2_power_owner();
+        if (other && other != p) {
+            for (int j = 0; j < M2_MAX; j++) if (g_m2[j].power && g_m2[j].owner == other) { if (g_m2[j].refused++ < 8) fprintf(stderr, "[coop] menu2: P%d asked for menu %d while P%d has a power menu open: refused\n", p, id, other); break; }
+            x->gpr[3] = 0;
+            return 1;
+        }
+    }
+    const int fresh = i < 0;
+    if (fresh && (i = m2_new(m, p, id)) < 0) return 0;
+    m2_entry* e = &g_m2[i];
+    e->power = power;
+    m2_unpause(e);                                    /* M3 */
     e->owner = p;                                     /* before the body: its clock writes, joyid and draws are this menu's */
     const uint32_t b0 = rd32(PAD0 + 0x1C), b1 = rd32(PAD1 + 0x1C), j0 = rd32(m + 0x348);
     t_in_open = 1; const int ran = coop_call_addr(x, 0x001BADB8u); t_in_open = 0;
     if (!ran) { m2_close(i, "not in coop_call_addr"); fprintf(stderr, "[coop] menu2: 0x001BADB8 is not in coop_call_addr: menu2 off\n"); g_m2_on = 0; return 0; }
     x->lr = lr;
     if (fresh)
-        fprintf(stderr, "[coop] menu2: P%d opened menu %d 0x%08X (gun of 0x%08X, its pad 0x%08X) | pad0 +1C 0x%08X pad1 +1C 0x%08X | IS_PAUSE_MENU %u%s USE_PAUSE_BACKGROUND %u | joyid %d -> %d | open %d | clock scale %.3f (slot3 %.3f slot11 %.3f slot14 %.3f)\n",
-                p, id, m, t_gun_owner, ok(t_gun_owner, 0x2B8) ? rd32(t_gun_owner + 0x2B4) : 0, b0, b1,
-                e->pause_cleared ? e->pause_saved : vm_base[m + 0x350], e->pause_cleared ? " (cleared)" : "",
+        fprintf(stderr, "[coop] menu2: P%d opened menu %d 0x%08X (%s, lr 0x%08X) | pad0 +1C 0x%08X pad1 +1C 0x%08X | IS_PAUSE_MENU %u%s USE_PAUSE_BACKGROUND %u | joyid %d -> %d | open %d | clock scale %.3f (slot3 %.3f slot11 %.3f slot14 %.3f)\n",
+                p, id, m, t_gun_owner ? "gun" : (uint32_t)lr == 0x0014DA3Cu ? "hero START" : (uint32_t)lr == 0x00189FACu ? "pad START" : "script of an owned menu",
+                (uint32_t)lr, b0, b1, e->pause_cleared ? e->pause_saved : vm_base[m + 0x350], e->pause_cleared ? " (cleared)" : "",
                 vm_base[m + 0x351], (int)j0, (int)rd32(m + 0x348), menu_is_open(m), rdf(CLOCK + 0x10),
                 rdf(CLOCK + 0x34 + 4 * 3), rdf(CLOCK + 0x34 + 4 * 11), rdf(CLOCK + 0x34 + 4 * 14));
     if (!menu_is_open(m)) m2_close(i, "the activation left it closed");
     return 1;
 }
 
-/* the open power menu entry that o hangs under, or -1 */
-static int m2_entry_of(uint32_t o)
-{
-    for (int i = 0; i < 2; i++) if (g_m2[i].menu && g_m2[i].owner && under_obj(o, g_m2[i].menu)) return i;
-    return -1;
-}
-
 /* M2: CMenu::vf77 (0x1BA9D8) runs on every CMenu activation, before func_001BA658 registers the menu's
- * input focus on pad [+0x348] (func_001B88D8) [code]. Both power menus sit at joyid 0 [measured], so
- * they listened to pad 0 whoever opened them. The power menu and every CMenu under it (691 has a
- * sub-menu) get the owner's pad here; the deactivation releases the same pad, as the joyid does not
- * change while it is active. */
+ * input focus on pad [+0x348] (func_001B88D8) [code]. The power menus sit at joyid 0 [measured], so
+ * they listened to pad 0 whoever opened them. An owned menu and every CMenu under it get the owner's
+ * pad here; the deactivation releases the same pad, as the joyid does not change while it is active.
+ * A CMenu that is not under an owned menu but is activated by an owned menu's script (PUSH_MENU,
+ * SWITCH_TO_MENU, the map or options out of the pause menu), or a sub-menu that would pause, becomes
+ * an entry of the same owner. */
 static int on_cmenu_activate(ppu_context* x)
 {
     if (!g_m2_on) return 0;
     const uint32_t m = (uint32_t)x->gpr[3];
-    if (!ok(m, 0x370) || rd32(m) != VT_CMENU) return 0;
-    const int i = m2_entry_of(m);
-    if (i < 0) return 0;
-    const int32_t want = g_m2[i].owner - 1, was = (int32_t)rd32(m + 0x348);
-    if (was == want || was < 0) return 0;              /* -1: it follows its parent's focus (func_001B8698) */
+    if (!is_cmenu(m)) return 0;
+    int i = m2_find(m);
+    if (i < 0) {
+        int j = m2_entry_of(m), owner = 0;
+        if (j >= 0) { if (vm_base[m + 0x350]) owner = g_m2[j].owner; }
+        else if (g_pause2_on && (j = m2_entry_of(script_self())) >= 0) owner = g_m2[j].owner;
+        if (owner) {
+            const int from = g_m2[j].rec;
+            if ((i = m2_new(m, owner, menu_record(m))) < 0) return 0;
+            g_m2[i].adopted = 1;
+            m2_unpause(&g_m2[i]);
+            fprintf(stderr, "[coop] menu2: CMenu %d 0x%08X opened from menu %d of P%d: P%d's too (IS_PAUSE_MENU %u%s)\n",
+                    g_m2[i].rec, m, from, owner, owner, g_m2[i].pause_cleared ? g_m2[i].pause_saved : vm_base[m + 0x350], g_m2[i].pause_cleared ? ", cleared" : "");
+        } else if (j < 0) return 0;
+        else i = j;                                   /* a plain sub-menu: the pad of the menu it hangs under */
+    }
+    m2_entry* e = &g_m2[i];
+    const int32_t want = e->owner - 1, was = (int32_t)rd32(m + 0x348);
+    if (was == want) return 0;
+    if (was < 0 && m != e->menu) return 0;            /* -1 under a menu: it follows its parent's focus (func_001B8698) */
     wr32(m + 0x348, (uint32_t)want);
-    { m2_entry* e = &g_m2[i]; int k = 0; for (; k < e->njoy; k++) if (e->joy_menu[k] == m) break;
+    { int k = 0; for (; k < e->njoy; k++) if (e->joy_menu[k] == m) break;
       if (k == e->njoy && k < 6) { e->joy_menu[k] = m; e->joy_was[k] = was; e->njoy++; } }
-    fprintf(stderr, "[coop] menu2: CMenu 0x%08X (record %d) under menu %d -> joyid %d (was %d)\n", m, menu_record(m), 690 + i, want, was);
+    fprintf(stderr, "[coop] menu2: CMenu 0x%08X (record %d) of menu %d -> joyid %d (was %d)\n", m, menu_record(m), e->rec, want, was);
     return 0;
 }
 
-/* M3: func_00084A90(clock, slot, f1): one factor of the world clock (game dt = real dt x the
- * product of slots 0..18). While a power menu is open in split co-op, the masked slots stay 1.0.
- * The menu's script calls native 0x948 (slot 11) every frame while it is open [measured]: a few
- * compares per call, a log line only for the first 4 of an open. */
+/* M3: func_00084A90(clock, slot, f1): one factor of the world clock (game dt = real dt x the product of
+ * slots 0..18). A write by an owned menu's script (native 0x948 at lr 0x4D1C0, every frame while the
+ * power menus are open [measured]) or by the gun of a player in their power menu (slot 14 ramp) gets
+ * the factor the rest of the game last asked for that slot; every other write passes and is kept as
+ * that factor (BUG_HUNT.md H6). A few compares per call; 4 log lines per menu. */
 static int on_clock_slot(ppu_context* x)
 {
-    if (!g_m2_on || (uint32_t)x->gpr[3] != CLOCK) return 0;
+    if (!g_m2_on || t_clock_own || (uint32_t)x->gpr[3] != CLOCK) return 0;
     const uint32_t slot = (uint32_t)x->gpr[4];
-    if (slot > 18 || !(g_m2_slot_mask >> slot & 1u) || !(x->fpr[1] < 1.0)) return 0;
-    for (int i = 0; i < 2; i++) {
-        m2_entry* e = &g_m2[i];
-        if (!e->menu || !e->owner) continue;
-        if (e->clamped++ < 4)
-            fprintf(stderr, "[coop] menu2: clock slot %u %.3f -> 1.0 (menu %d of P%d open) lr=0x%08X\n", slot, x->fpr[1], 690 + i, e->owner, (uint32_t)x->lr);
-        x->fpr[1] = 1.0;
-        return 0;                                     /* the body runs with 1.0 */
+    if (slot > 18) return 0;
+    int i = -1;
+    if ((g_m2_slot_mask >> slot & 1u) && m2_any_open()) {
+        if ((uint32_t)x->lr == 0x0004D1C0u) i = m2_entry_of(script_self());
+        else if (t_in_gun) { const int p = player_of(t_gun_owner); for (int k = 0; k < M2_MAX; k++) if (g_m2[k].menu && g_m2[k].power && g_m2[k].owner == p) { i = k; break; } }
     }
-    return 0;
+    if (i < 0) { g_clk_other[slot] = (float)x->fpr[1]; return 0; }
+    m2_entry* e = &g_m2[i];
+    const double use = g_m2_frozen && slot == 3 ? 0.0 : (double)g_clk_other[slot];
+    if (x->fpr[1] == use) return 0;
+    g_clk_reapply |= 1u << slot;
+    if (e->clamped++ < 4)
+        fprintf(stderr, "[coop] menu2: clock slot %u %.3f -> %.3f (menu %d of P%d asked; the rest of the game's value) lr=0x%08X\n", slot, x->fpr[1], use, e->rec, e->owner, (uint32_t)x->lr);
+    x->fpr[1] = use;
+    return 0;                                         /* the body runs with the replaced factor */
 }
 
 /* M2 (radial): CRadialMenu::vf75 (activate) registers the focus of pad [+0x49C] */
@@ -1071,56 +1236,219 @@ static int on_radial_open(ppu_context* x)
     const int i = m2_entry_of(r);
     if (i < 0) return 0;
     const uint32_t pad = (uint32_t)(g_m2[i].owner - 1);
-    if (rd32(r + 0x49C) != pad) { wr32(r + 0x49C, pad); fprintf(stderr, "[coop] menu2: radial 0x%08X of menu %d -> pad %u\n", r, 690 + i, pad); }
+    if (rd32(r + 0x49C) != pad) { wr32(r + 0x49C, pad); fprintf(stderr, "[coop] menu2: radial 0x%08X of menu %d -> pad %u\n", r, g_m2[i].rec, pad); }
     return 0;
 }
 
-/* M5: CUno::vf43 (0x426A70, reached through the UI draw interface at +0x100, slot 2) draws one widget
- * for the view in r4: it tests visibility (vf79), draws its joints (func_00178F44) and the text boxes
- * on its +0x110 list (func_00380894) [code]. Every CUno of a power menu (the CMenu, its
- * CTextListWidget/CColumnLayout children, a sub-CMenu, and through them the text) is skipped when the
- * view is not the owner's. The opacity trick of the first version left the children drawn: each
- * widget tests its own +0x2D8 [measured: the menu in both halves]. */
+/* once a frame: the open menus still open (closing is the game's: the owner's pad, the script); the
+ * world pause when both are in; the clock slots back to the game's own values after the last menu */
+static void menu2_tick(ppu_context* c)
+{
+    for (int i = 0; i < M2_MAX; i++) {
+        const uint32_t m = g_m2[i].menu;
+        if (!m) continue;
+        if (!is_cmenu(m)) m2_close(i, "menu object gone");
+        else if (!menu_is_open(m)) m2_close(i, "game closed it");
+    }
+    if (!c || coop_tid() != g_game_tid) return;
+    m2_pause_eval(c);
+    if (g_clk_reapply && !m2_any_open()) {
+        for (uint32_t s = 0; s < 19; s++)
+            if ((g_clk_reapply >> s & 1u) && rdf(CLOCK + 0x34 + 4 * s) != g_clk_other[s]) {
+                fprintf(stderr, "[coop] menu2: clock slot %u back to the game's %.3f (was %.3f)\n", s, g_clk_other[s], rdf(CLOCK + 0x34 + 4 * s));
+                m2_call(c, 0x00084A90u, CLOCK, s, (double)g_clk_other[s]);
+            }
+        g_clk_reapply = 0;
+    }
+}
+
+/* ---- the HUD per player (docs/coop/SPLIT_UI.md), PS3RECOMP_COOP_HUD2 ----
+ * The clone came out of hero 1's own CHeroSite, so its container C2 brought a copy of everything hero 1's
+ * container C1 holds: 79 CUno (the HUD: meters, prompts, map, counters), 23 CTextBox, 23 CFill, a
+ * CRadio, cameras [measured: the site spawn's class count, play-20261112-195919.log]. Both HUDs were drawn
+ * in every frame, one over the other, so both halves showed the same (P1's, drawn last) HUD and every
+ * prompt or popup twice. C2's scripts ask "the hero" and get P2 (on_get_hero), so its widgets follow P2.
+ * The draw (CUno::vf43, per widget and view) is the gate: a widget of C2 is drawn only in P2's view;
+ * a widget of C1 is kept out of P2's view once a C2 widget of the same class has been drawn (so a HUD
+ * piece C2 lacks still shows in both). Level and story widgets (neither container) stay in both, and
+ * menus are left to the menu2 entries. With one view (no split, no stream) C2's copy is not drawn.
+ * The meters: a C2 meter whose hero (+0x320) is hero 1 or none gets the clone. A C1 meter with no C2
+ * copy shows P2 on P2's frames instead: its hero swapped for the update (vf80) and the CAnimationMeter
+ * state (+0x1A0..+0x1CF: smoothing, range, current, goal) kept per player and swapped at each frame. */
+#define VT_DMGMETER   0x8EFFF8u
+#define VT_MAGMETER   0x8EFC98u
+#define VT_COMBOMETER 0x8EFAE8u
+#define VT_ANIMMETER  0x8F04F0u
+#define HUDW_N 2048
+static uint32_t g_hw_obj[HUDW_N], g_hw_vt[HUDW_N]; static uint8_t g_hw_w[HUDW_N];
+static uint32_t g_hw_c1, g_hw_c2;
+/* 0 level, 1 C1 (hero 1), 2 C2 (the clone); | 4 when it is or hangs under a CMenu */
+static int hud_world(uint32_t o)
+{
+    const uint32_t hx = g_hero && ok(g_hero, 0x20) ? rd32(g_hero + 0x18) : 0;
+    const uint32_t c1 = ok(hx, 0x20) ? rd32(hx + 0x1C) : 0;
+    if (c1 != g_hw_c1 || g_site_c2 != g_hw_c2) { memset(g_hw_obj, 0, sizeof g_hw_obj); g_hw_c1 = c1; g_hw_c2 = g_site_c2; }
+    const uint32_t h = (o * 2654435761u) >> 21;
+    if (g_hw_obj[h] == o && g_hw_vt[h] == rd32(o)) return g_hw_w[h];
+    int w = 0, menu = 0; uint32_t p = o;
+    for (int i = 0; i < 12 && ok(p, 0x60); i++) {
+        if (rd32(p) == VT_CMENU) menu = 1;
+        if (!w) {
+            const uint32_t xx = rd32(p + 0x18);
+            if (ok(xx, 0x20)) { const uint32_t cc = rd32(xx + 0x1C); if (g_site_c2 && cc == g_site_c2) w = 2; else if (c1 && cc == c1) w = 1; }
+        }
+        p = rd32(p + 0x1C);
+    }
+    g_hw_obj[h] = o; g_hw_vt[h] = rd32(o); g_hw_w[h] = (uint8_t)(w | menu << 2);
+    return w | menu << 2;
+}
+#define SEEN2_MAX 48
+static uint32_t g_seen2[SEEN2_MAX]; static int g_nseen2;
+static uint32_t g_hud_hidden[2], g_hud_ms;
+static int seen2(uint32_t vt) { for (int i = 0; i < g_nseen2; i++) if (g_seen2[i] == vt) return 1; return 0; }
+static void seen2_add(uint32_t vt, uint32_t o)
+{
+    if (seen2(vt) || g_nseen2 >= SEEN2_MAX) return;
+    g_seen2[g_nseen2++] = vt;
+    if (g_nseen2 <= 24) fprintf(stderr, "[coop] hud2: P2's HUD draws a vt 0x%08X widget (0x%08X): hero 1's copies of it now only in P1's view\n", vt, o);
+}
+
+typedef struct { uint32_t meter, anim, vt; uint8_t st[2][0x30]; uint8_t have[2]; } hud_meter;
+#define HM_MAX 8
+static hud_meter g_hm[HM_MAX]; static int g_nhm;
+static uint32_t g_meter_fixed, g_meter_swaps;
+static __thread int t_in_meter;
+static void hud_track(uint32_t m)
+{
+    for (int i = 0; i < g_nhm; i++) if (g_hm[i].meter == m) return;
+    const uint32_t a = rd32(m + 0x31C);
+    if (g_nhm >= HM_MAX || !ok(a, 0x1D0) || rd32(a) != VT_ANIMMETER) return;
+    memset(&g_hm[g_nhm], 0, sizeof g_hm[g_nhm]);
+    g_hm[g_nhm].meter = m; g_hm[g_nhm].anim = a; g_hm[g_nhm].vt = rd32(m);
+    g_nhm++;
+    fprintf(stderr, "[coop] hud2: meter 0x%08X (vt 0x%08X) has no P2 copy drawn: it shows P2 on P2's frames (bar 0x%08X)\n", m, rd32(m), a);
+}
+/* after a frame: the tracked meters get the state of the player whose frame comes next */
+static void hud_flip(int next)
+{
+    if (next == g_hud_next) return;
+    const int cur = g_hud_next;
+    for (int i = 0; i < g_nhm; i++) {
+        hud_meter* t = &g_hm[i];
+        const int alive = ok(t->meter, 0x330) && rd32(t->meter) == t->vt && rd32(t->meter + 0x31C) == t->anim && ok(t->anim, 0x1D0) && rd32(t->anim) == VT_ANIMMETER;
+        if (alive) {
+            uint8_t* s = vm_base + t->anim + 0x1A0;
+            memcpy(t->st[cur], s, 0x30); t->have[cur] = 1;
+            if (t->have[next]) memcpy(s, t->st[next], 0x30);
+        }
+        if (!alive || (next == 0 && seen2(t->vt))) { g_hm[i] = g_hm[--g_nhm]; i--; }   /* P1's state is in: dropped */
+    }
+    g_hud_next = next;
+}
+static void hud_reset(void)
+{
+    g_nhm = 0; g_hud_next = 0; g_nseen2 = 0;
+    memset(g_hw_obj, 0, sizeof g_hw_obj);
+}
+/* CDamageMeter (0x42A090, r4 = snap), CMagicMeter::vf80 (0x4299EC): hero at +0x320;
+ * CMeleeComboMeter's update (0x429CDC) reads the global hero */
+static int on_meter(ppu_context* x, uint32_t addr, int global)
+{
+    const uint32_t cl = g_puppet_ref, m = (uint32_t)x->gpr[3];
+    if (!g_hud2_on || t_in_meter || !cl || !ok(m, 0x330) || coop_tid() != g_game_tid) return 0;
+    const int w = hud_world(m) & 3;
+    if (w == 0) return 0;
+    if (w == 1) {
+        if (seen2(rd32(m))) return 0;                 /* P2 has its own: this one is P1's, in P1's view */
+        hud_track(m);
+        if (g_hud_next != 1) return 0;
+    }
+    const uint64_t lr = x->lr;
+    int ran;
+    if (global) {
+        t_in_meter = 1; ran = hero_swap_call(x, addr, cl); t_in_meter = 0;
+        if (ran <= 0) return 0;
+    } else {
+        const uint32_t h = rd32(m + 0x320);
+        if (h == cl || (h && h != g_hero)) return 0;
+        if (w == 2) {
+            wr32(m + 0x320, cl);
+            if (g_meter_fixed++ < 4) fprintf(stderr, "[coop] hud2: P2's meter 0x%08X (vt 0x%08X) read %s: now reads P2\n", m, rd32(m), h ? "hero 1" : "no hero");
+            return 0;                                 /* the body runs on P2 */
+        }
+        wr32(m + 0x320, cl);
+        t_in_meter = 1; ran = coop_call_addr(x, addr); t_in_meter = 0;
+        if (rd32(m + 0x320) == cl) wr32(m + 0x320, h);
+        if (!ran) return 0;
+    }
+    x->lr = lr;
+    g_meter_swaps++;
+    return 1;
+}
+static int on_meter_damage(ppu_context* x) { return on_meter(x, 0x0042A090u, 0); }
+static int on_meter_magic(ppu_context* x)  { return on_meter(x, 0x004299ECu, 0); }
+static int on_meter_combo(ppu_context* x)  { return on_meter(x, 0x00429CDCu, 1); }
+
+/* the view a vf43 draws for: 0 P1's, 1 P2's, -1 not known (outside the render driver) */
+static int draw_view_k(uint32_t v)
+{
+    if (v && v == g_v2) return 1;
+    if (v && v == g_m2_v1) return 0;
+    if (t_in_rdrv) return g_m2_cur_k;                 /* some other view object inside the driver: the frame's */
+    return -1;
+}
+
+/* M5 + HUD2: CUno::vf43 (0x426A70, reached through the UI draw interface at +0x100, slot 2) draws one
+ * widget for the view in r4: it tests visibility (vf79), draws its joints (func_00178F44) and the text
+ * boxes on its +0x110 list (func_00380894) [code]. Skipping it draws nothing of that widget. */
 static uint32_t g_m2_gate_other;
 static int on_uno_draw(ppu_context* x)
 {
-    if (!g_m2_on || !g_m2_hide_on || !m2_owner_any()) return 0;
     const uint32_t o = (uint32_t)x->gpr[3], v = (uint32_t)x->gpr[4];
-    const int i = m2_entry_of(o);
-    if (i < 0) return 0;
-    m2_entry* e = &g_m2[i];
-    int k;                                            /* the view being drawn: 0 = P1's, 1 = P2's */
-    if (v && v == g_v2) k = 1;
-    else if (v && v == g_m2_v1) k = 0;
-    else if (t_in_rdrv) k = g_m2_cur_k;              /* some other view object inside the driver: the frame's */
-    else {
-        if (g_m2_gate_other++ < 4) fprintf(stderr, "[coop] menu2: widget 0x%08X of menu %d drawn outside the render driver for view 0x%08X (vt 0x%08X): left drawn\n",
-                                            o, 690 + i, v, ok(v, 4) ? rd32(v) : 0);
+    const int two_views = g_split_on || g_remote_alt;
+    if (g_m2_on && g_m2_hide_on && two_views && m2_any_open()) {
+        const int i = m2_entry_of(o);
+        if (i >= 0) {
+            m2_entry* e = &g_m2[i];
+            const int k = draw_view_k(v);
+            if (k < 0) {
+                if (g_m2_gate_other++ < 4) fprintf(stderr, "[coop] menu2: widget 0x%08X of menu %d drawn outside the render driver for view 0x%08X (vt 0x%08X): left drawn\n",
+                                                    o, e->rec, v, ok(v, 4) ? rd32(v) : 0);
+                return 0;
+            }
+            const int draw = e->owner == k + 1 || e->joined;
+            if (e->gate_said++ < 2)
+                fprintf(stderr, "[coop] menu2: menu %d widget 0x%08X drawn for view 0x%08X (%s, in driver %d) -> %s\n", e->rec, o, v,
+                        v == g_v2 ? "v2" : v == g_m2_v1 ? "v1" : "other", t_in_rdrv, draw ? "drawn" : "skipped");
+            if (draw) return 0;
+            e->hidden[k]++;
+            return 1;                                 /* vf43 returns nothing: skipping it draws nothing */
+        }
+    }
+    if (!g_hud2_on || !g_site_c2) return 0;
+    const int w = hud_world(o);
+    if (w & 4) return 0;                              /* menus: the menu2 entries decide */
+    const int k = two_views ? draw_view_k(v) : 0;
+    if (k < 0) return 0;
+    if (ms_now_c() - g_hud_ms >= 10000u) {
+        g_hud_ms = ms_now_c();
+        if (g_hud_hidden[0] || g_hud_hidden[1])
+            fprintf(stderr, "[coop] hud2: draws/10s kept out of P1's view %u (P2's HUD), out of P2's view %u (P1's HUD) | P2 widget classes %d | meters on frame swap %d, swapped updates %u\n",
+                    g_hud_hidden[0], g_hud_hidden[1], g_nseen2, g_nhm, g_meter_swaps);
+        g_hud_hidden[0] = g_hud_hidden[1] = 0; g_meter_swaps = 0;
+    }
+    if ((w & 3) == 2) {
+        seen2_add(rd32(o), o);
+        if (k == 0) { g_hud_hidden[0]++; return 1; }
         return 0;
     }
-    if (e->gate_said++ < 2)
-        fprintf(stderr, "[coop] menu2: menu %d widget 0x%08X drawn for view 0x%08X (%s, in driver %d) -> %s\n", 690 + i, o, v,
-                v == g_v2 ? "v2" : v == g_m2_v1 ? "v1" : "other", t_in_rdrv, e->owner == k + 1 ? "drawn" : "skipped");
-    if (e->owner == k + 1) return 0;
-    e->hidden[k]++;
-    return 1;                                         /* vf43 returns nothing: skipping it draws nothing */
-}
-
-/* once a frame: the open menus still open? (closing is the game's: the owner's pad, the script) */
-static void menu2_tick(void)
-{
-    for (int i = 0; i < 2; i++) {
-        const uint32_t m = g_m2[i].menu;
-        if (!m) continue;
-        if (!ok(m, 0x370) || rd32(m) != VT_CMENU) m2_close(i, "menu object gone");
-        else if (!menu_is_open(m)) m2_close(i, "game closed it");
-    }
+    if ((w & 3) == 1 && k == 1 && seen2(rd32(o))) { g_hud_hidden[1]++; return 1; }
+    return 0;
 }
 
 /* docs/coop/REMOTE_VIDEO.md: PS3RECOMP_COOP_REMOTE=host. While a friend receives P2's view
  * (cv_host_alternate) and the local split is off, the frames alternate the same way; the backend
  * sends the odd ones to the encoder and keeps them off this window (rsx_capture.h HIDDEN). */
-static int g_remote_on, g_remote_alt, g_alt_broken;
 static int on_render_driver(ppu_context* c)
 {
     if (t_in_rdrv || coop_tid() != g_game_tid || (uint32_t)c->gpr[3] != RMGR) return 0;
@@ -1128,11 +1456,11 @@ static int on_render_driver(ppu_context* c)
     if (remote != g_remote_alt) {
         g_remote_alt = remote;
         if (!remote && !g_split_on) g_rsx_split_view = -1;   /* the whole window again, nothing hidden */
-        g_split_k = 0;
+        g_split_k = 0; hud_flip(0);
         fprintf(stderr, "[coop] remote: %s\n", remote ? "stream up: odd frames render through v2 for the friend"
                                                        : "stream down: P1's view every frame");
     }
-    if (!g_split_on && !remote) return 0;
+    if (!g_split_on && !remote) { hud_flip(0); return 0; }
     const uint32_t v1 = rd32(DEF_VIEW), v2 = g_v2;
     const char* why = split_check(v1, v2);
     if (why != g_split_why) {
@@ -1148,7 +1476,7 @@ static int on_render_driver(ppu_context* c)
         wr32(RLIST, v2); wr32(RLIST_TAIL, v2);
         wr32(DEF_VIEW, v2);
     }
-    menu2_tick();
+    menu2_tick(c);
     g_m2_v1 = v1; g_m2_cur_k = k;                     /* M5: the view this driver call draws */
     t_in_rdrv = 1;
     const int ran = coop_call_addr(c, 0x002D07CCu);
@@ -1162,12 +1490,12 @@ static int on_render_driver(ppu_context* c)
     }
     if (!ran) {     /* nothing ran: the lifted body runs after this returns 0, with the lists as they were */
         fprintf(stderr, "[coop] split: 0x002D07CC is not in coop_call_addr: split off\n");
-        g_split_on = 0; g_alt_broken = 1; g_rsx_split_view = -1;
+        g_split_on = 0; g_alt_broken = 1; g_rsx_split_view = -1; hud_flip(0);
         return 0;
     }
     if (!clean) {   /* the frame changed the list or the default view under us: ours are back, and split stops */
         fprintf(stderr, "[coop] split: the render driver changed the list during a v2 frame: split off\n");
-        g_split_on = 0; g_alt_broken = 1; g_rsx_split_view = -1;
+        g_split_on = 0; g_alt_broken = 1; g_rsx_split_view = -1; hud_flip(0);
         return 1;
     }
     if (!why) {
@@ -1186,6 +1514,7 @@ static int on_render_driver(ppu_context* c)
         if (w && ok(w, 0x180)) { g_split_org[v][0] = rdf(w + 0x170); g_split_org[v][1] = rdf(w + 0x174); g_split_org[v][2] = rdf(w + 0x178); }
     }
     if (why) g_split_held++; else { g_split_n[k]++; g_split_k ^= 1; }
+    hud_flip(why ? 0 : g_split_k);                    /* SPLIT_UI.md: the next frame's player's meter state */
     /* no second view at all: the whole window as before; a frame held back for a moment: P1's half */
     g_split_hist[g_split_seq & 3u] = (int8_t)(why && !(g_view2_ready && v2) ? -1 : k);
     g_rsx_split_view = g_split_hist[(g_split_seq - (uint32_t)g_split_lag) & 3u];
@@ -1249,30 +1578,155 @@ static void stream_leash(ppu_context* c, uint32_t hero, uint32_t cl)
  * born still sits at 0 and the run skill never wakes it. CSo::vf37(obj, 1) does. */
 static uint32_t g_wakes;
 /* G1 (CLONE_SPAWN_INIT.md): the hero's init script claims a pad for its owner. On the clone that
- * would take pad 0 from hero 1; only our own claim (r4 = 1, port 1) goes through. */
+ * would take pad 0 from hero 1: that claim (r4 = 0) is refused. Our own claim (r4 = 1) and the
+ * release (r4 = -1, on death or unspawn: BUG_HUNT.md H2, it left PAD1+0x600 on a dead clone) go through. */
 static int on_claim_pad(ppu_context* x)
 {
     uint32_t o = (uint32_t)x->gpr[3];
-    if (!o || (uint32_t)x->gpr[4] == 1u) return 0;
+    if (!o || (uint32_t)x->gpr[4] != 0u) return 0;
     if (o != g_puppet_ref && !(t_in_spawn && o != g_hero)) return 0;   /* during the site spawn the new hero has no address yet */
     g_vf79_blocked++;
     fprintf(stderr, "[coop] clone: blocked a pad claim r4=%u lr=0x%08X\n", (uint32_t)x->gpr[4], (uint32_t)x->lr);
     x->gpr[3] = 0;
     return 1;
 }
+/* ---- the end of a clone: world reset, lost clone (BUG_HUNT.md H3, H5, M2) ----
+ * view2 holds an extra ref on v2 and cam2 and sits on pad 1's view list; the site spawn's container C2
+ * holds the ref the spawn handed to SITE_OUT. All three outlived the world: pad 1 kept the old v2, so
+ * view2_setup of the next world stopped at "pad 1 already has a view" and split/online never came back,
+ * and cam2's subject was the dead clone. At the reset itself (inside CHero::CHero) only cam2's subject is
+ * cleared; the rest is torn down on the next frame tick, on the game thread, outside the constructor. */
+static uint32_t g_td_v2, g_td_cam2, g_td_c2, g_td_c2_vt; static const char* g_td_why;
+static void v2_unhold(uint32_t o) { uint32_t r = rd32(o + 4); if (r > 1u && r < 0x10000u) wr32(o + 4, r - 1); }
+static void coop_teardown(ppu_context* c)
+{
+    const uint32_t v2 = g_td_v2, cam2 = g_td_cam2, c2 = g_td_c2;
+    g_td_v2 = g_td_cam2 = g_td_c2 = 0;
+    char b[256]; int n = 0;
+    if (v2) {
+        const int vok = ok(v2, 0x8A00) && rd32(v2) == VT_CVIEW;
+        if (vok && (int)rd32(v2 + 0x30C) == 1) {
+            v2_call(c, 0x0043E250u, v2, 0xFFFFFFFFu, 0);          /* off pad 1's view list, as CView::set_joyid(-1) */
+            n += snprintf(b + n, sizeof b - (size_t)n, "v2 0x%08X off pad 1 (pad1 views now 0x%08X)", v2, rd32(PAD1 + 0x67C));
+        } else if (rd32(PAD1 + 0x67C) == v2 && rd32(PAD1 + 0x680) == v2) {
+            wr32(PAD1 + 0x67C, 0); wr32(PAD1 + 0x680, 0);          /* v2 gone but still the only entry: the list emptied by hand */
+            n += snprintf(b + n, sizeof b - (size_t)n, "v2 0x%08X gone (vt 0x%08X), pad 1's list emptied", v2, ok(v2, 4) ? rd32(v2) : 0);
+        } else n += snprintf(b + n, sizeof b - (size_t)n, "v2 0x%08X vt 0x%08X joyid %d, pad1 views 0x%08X: left", v2, ok(v2, 4) ? rd32(v2) : 0, vok ? (int)rd32(v2 + 0x30C) : -9, rd32(PAD1 + 0x67C));
+        if (cam2 && ok(cam2, 0x350) && rd32(cam2) == VT_CCMSTD) { v2_unhold(cam2); v2_call(c, 0x001B1AC8u, cam2, 0, 0); n += snprintf(b + n, sizeof b - (size_t)n, ", cam2 unspawned"); }
+        if (vok) { v2_unhold(v2); v2_call(c, 0x001B1AC8u, v2, 0, 0); n += snprintf(b + n, sizeof b - (size_t)n, ", v2 unspawned"); }
+    }
+    if (c2) {
+        /* the container is a spawn block (ref at +0xC, func_001B2614/func_001B2624, as v2_spawn's blocks) */
+        const uint32_t r0 = ok(c2, 0x30) ? rd32(c2 + 0xC) : 0;
+        if (ok(c2, 0x30) && rd32(c2) == g_td_c2_vt && r0 >= 1u && r0 < 0x1000u) {
+            v2_call(c, 0x001B2624u, c2, 0, 0);
+            n += snprintf(b + n, sizeof b - (size_t)n, "%sC2 0x%08X released (ref %u -> %u)", n ? ", " : "", c2, r0, ok(c2, 0x10) ? rd32(c2 + 0xC) : 0);
+        } else n += snprintf(b + n, sizeof b - (size_t)n, "%sC2 0x%08X not released (vt 0x%08X, was 0x%08X, ref %u)", n ? ", " : "", c2, ok(c2, 4) ? rd32(c2) : 0, g_td_c2_vt, r0);
+    }
+    if (n) fprintf(stderr, "[coop] teardown (%s): %s\n", g_td_why ? g_td_why : "?", b);
+}
 static int g_puppet_cfg, g_skills_cfg;   /* what the environment asked for, to start over in a new world */
+static uint32_t g_down_ms;               /* H1: P2 is down, respawn pending since */
+static void hud_reset(void);
+static void m2_reset_all(void);
+/* the clone's state dropped; its objects go on the next tick (coop_teardown) */
+static void clone_forget(const char* why)
+{
+    if (g_lo_in == 2) lo_use(1);                       /* BUG_HUNT.md M1: S back to P1's before anything else reads or saves it */
+    if (g_v2 || g_site_c2) {
+        g_td_v2 = g_v2; g_td_cam2 = g_cam2; g_td_c2 = g_site_c2; g_td_c2_vt = g_site_c2_vt; g_td_why = why;
+        if (g_cam2 && ok(g_cam2, 0x350) && rd32(g_cam2) == VT_CCMSTD && rd32(g_cam2 + 0x11C) == g_puppet_ref) wr32(g_cam2 + 0x11C, 0);   /* no dead subject */
+    }
+    if (g_site_c2) wr32(SITE_OUT, 0);
+    g_puppet = 0; g_puppet_ref = 0; g_shadow_ok = 0; g_site_c2 = 0; g_site_c2_vt = 0;
+    g_v2 = 0; g_cam2 = 0; g_view2_done = 0; g_view2_ms = 0; g_view2_ready = 0;
+    g_skills_log_ms = 0; g_cam_have = 0; g_yaw_have = 0; g_down_ms = 0;
+    m2_reset_all();
+    hud_reset();
+}
 static void coop_world_reset(void)
 {
-    g_puppet = 0; g_puppet_ref = 0; g_shadow_ok = 0; g_site_c2 = 0;
-    g_v2 = 0; g_cam2 = 0; g_view2_done = 0; g_view2_ms = 0; g_view2_ready = 0;
-    g_skills_log_ms = 0; g_cam_have = 0; g_yaw_have = 0;
+    clone_forget("new world");
     g_puppet_on = g_puppet_cfg; g_skills_mode = g_skills_cfg;
-    /* the power menu: a new world has new objects and a loaded S (P1's loadout); P2's copy stays */
-    for (int i = 0; i < 2; i++) {
-        if (g_m2[i].pause_cleared && is_power_menu(g_m2[i].menu)) vm_base[g_m2[i].menu + 0x350] = g_m2[i].pause_saved;
-        memset(&g_m2[i], 0, sizeof g_m2[i]);
+    g_pairs_dropped = 0;
+}
+
+/* ---- BUG_HUNT.md H1: P2 does not die the game's way ----
+ * The clone came out of hero 1's own CHeroSite, so its death went down the hero's death road and the
+ * level was rebuilt for both (play-20261112-191707.log: 9 "new world" in 8 min, each after the clone's
+ * pad release from CPo::vf19). The roads into it [code]: CHero::DIE (script) -> func_0014E62C ->
+ * func_00170270 -> gun state 28 then 17 (func_0016D36C, the CHeroGunSkill state machine; 17 is the
+ * death state that func_00170270 ends in, and CHeroGunSkill::vf25 sets on an event); CStep::DIE_IMMEDIATE
+ * -> func_003454E8; damage -> CHero::vf49 (0x14BB94) lowers HIT_POINTS (+0x7C0), dead at or under the
+ * threshold +0x7D0 (CStep::get_SHOULD_BE_DEAD). For the clone: state 17 and DIE_IMMEDIATE are refused,
+ * damage that leaves it at the threshold puts it "down" with its hit points back to MAX_HIT_POINTS
+ * (+0x7BC), and PS3RECOMP_COOP_RESPAWN_MS later (default 2000, held invulnerable meanwhile) it is put
+ * back beside P1. What a level script does on its own death check is not covered (SPLIT_UI.md). */
+static int g_respawn_ms = 2000;
+static uint32_t g_down_n, g_down_refused; static const char* g_down_why;
+static void clone_refill(uint32_t cl)
+{
+    if (!ok(cl, 0x7E0)) return;
+    const float mx = rdf(cl + 0x7BC);
+    if (mx > 0.0f && rdf(cl + 0x7C0) < mx) wrf(cl + 0x7C0, mx);
+}
+static int clone_hp_dead(uint32_t cl) { return ok(cl, 0x7E0) && rdf(cl + 0x7C0) <= rdf(cl + 0x7D0); }
+static void clone_down(uint32_t cl, const char* why, uint32_t lr)
+{
+    if (!g_down_ms) {
+        g_down_ms = ms_now_c() | 1u; g_down_why = why; g_down_n++;
+        fprintf(stderr, "[coop] P2 down (%s, lr=0x%08X): hit points %.1f / %.1f (dead at %.1f) -> refilled, respawn beside P1 in %d ms (downs %u)\n",
+                why, lr, rdf(cl + 0x7C0), rdf(cl + 0x7BC), rdf(cl + 0x7D0), g_respawn_ms, g_down_n);
     }
-    g_lo_in = 1;
+    clone_refill(cl);
+}
+/* func_0016D36C(gun r3, state r4) */
+static int on_gun_state(ppu_context* x)
+{
+    const uint32_t cl = g_puppet_ref, gun = (uint32_t)x->gpr[3];
+    if (!cl || (uint32_t)x->gpr[4] != 17u || !ok(gun, 0x20) || rd32(gun + 0x1C) != cl) return 0;
+    if (g_down_refused++ < 8) fprintf(stderr, "[coop] P2's gun asked for state 17 (death) lr=0x%08X, hit points %.1f: refused\n", (uint32_t)x->lr, rdf(cl + 0x7C0));
+    clone_down(cl, "gun death state", (uint32_t)x->lr);
+    return 1;                                            /* the state machine is not run: the gun stays as it was */
+}
+/* func_003454E8(step r3, kind r4): CStep::DIE_IMMEDIATE's body */
+static int on_die_immediate(ppu_context* x)
+{
+    const uint32_t cl = g_puppet_ref;
+    if (!cl || (uint32_t)x->gpr[3] != cl) return 0;
+    clone_down(cl, "DIE_IMMEDIATE", (uint32_t)x->lr);
+    return 1;
+}
+/* CHero::vf49 (0x14BB94), damage taken; also the BLEED observer's spot */
+static int g_bleed_on;
+static __thread int t_in_damage;
+static int on_hero_damage(ppu_context* x)
+{
+    const uint32_t h = (uint32_t)x->gpr[3], cl = g_puppet_ref;
+    if (g_bleed_on && cl && (h == g_hero || h == cl))
+        fprintf(stderr, "[bleed] damage to %s lr=0x%08X\n", h == g_hero ? "P1" : "P2", (uint32_t)x->lr);
+    if (!cl || h != cl || t_in_damage) return 0;
+    if (g_down_ms) { clone_refill(cl); return 1; }     /* down: no damage until the respawn */
+    const uint64_t lr = x->lr;
+    t_in_damage = 1; const int ran = coop_call_addr(x, 0x0014BB94u); t_in_damage = 0;
+    if (!ran) return 0;
+    x->lr = lr;
+    if (clone_hp_dead(cl)) clone_down(cl, "hit points", (uint32_t)lr);
+    return 1;
+}
+/* once a frame (puppet_tick): the hit point floor, and the respawn when due */
+static void clone_down_tick(ppu_context* c, uint32_t hero, uint32_t cl)
+{
+    if (!cl || !ok(cl, 0x7E0)) return;
+    if (!g_down_ms && clone_hp_dead(cl)) clone_down(cl, "hit points at the frame", 0);
+    if (!g_down_ms) return;
+    clone_refill(cl);
+    if (ms_now_c() - g_down_ms < (uint32_t)g_respawn_ms) return;
+    place_clone(c, hero, cl, 250.0f);
+    clone_refill(cl);
+    fprintf(stderr, "[coop] P2 respawned beside P1 (%s) at (%.0f,%.0f,%.0f), hit points %.1f\n",
+            g_down_why ? g_down_why : "?", rdpos(cl, 0), rdpos(cl, 1), rdpos(cl, 2), rdf(cl + 0x7C0));
+    g_down_ms = 0;
 }
 static void clone_wake_if_moving(ppu_context* c, uint32_t cl)
 {
@@ -1309,10 +1763,12 @@ static void publish_local(uint32_t hero)
 
 static int puppet_tick(ppu_context* c)
 {
-    if (!g_puppet_on || t_in_puppet) return 0;
+    if (t_in_puppet) return 0;
     uint32_t hero = g_hero;
     if (!hero || coop_tid() != g_game_tid) return 0;   /* one thread only: set_pos races the world update otherwise */
-    menu2_tick();
+    if (g_td_v2 || g_td_c2) { t_in_puppet = 1; coop_teardown(c); t_in_puppet = 0; }
+    menu2_tick(c);
+    if (!g_puppet_on) return 0;
     /* the hero is built while the save still loads; set_pos on an NPC the world has not
      * taken yet hangs the game. Wait until the world has been running a while. */
     if (ms_now_c() - g_hero_ms < 30000u) return 0;
@@ -1321,6 +1777,7 @@ static int puppet_tick(ppu_context* c)
     if (g_skills_log_ms && ms_now_c() - g_skills_log_ms > 5000u) { g_skills_log_ms = 0; if (g_skills_mode) { give_clone_skills(c, hero, g_puppet); if (g_mode == 1 || coop_netplay_on()) claim_pad1(c, g_puppet); if (g_view2_on && !g_view2_done) { if (g_mode == 1) { t_in_puppet = 1; view2_setup(c, hero, g_puppet); t_in_puppet = 0; } else { g_view2_done = 1; fprintf(stderr, "[coop] view2: needs PS3RECOMP_COOP_MODE=stream: skip\n"); } } g_skills_log_ms = ms_now_c() - 3000u; g_skills_mode = 0; } log_skills(hero, g_puppet); }
     if (g_puppet && g_puppet_ref && (g_skills_log_ms == 0)) clone_wake_if_moving(c, g_puppet);
     if (g_v2) view2_log(g_puppet_ref);
+    if (g_puppet_ref && g_clone_mode) clone_down_tick(c, hero, g_puppet_ref);
     uint64_t t0_ = now_ns();
     coop_state rs; memset(&rs, 0, sizeof rs);
     int have = g_net_on && coop_net_remote(&rs, coop_net_now_ms());
@@ -1360,7 +1817,16 @@ static int puppet_tick(ppu_context* c)
         if (g_puppet) fprintf(stderr, "[coop] puppet = NPC 0x%08X vt=0x%08X\n", g_puppet, rd32(g_puppet));
         return 0;
     }
-    if (rd32(g_puppet) < 0x800000 || rd32(g_puppet) > 0x940000) { g_puppet = 0; return 0; }
+    if (rd32(g_puppet) < 0x800000 || rd32(g_puppet) > 0x940000) {
+        if (g_clone_mode && g_puppet_ref) {
+            /* BUG_HUNT.md H5: the clone object is gone in a world that goes on. Spawning another here gave
+             * a second clone with no thaw, no pad and no view; end co-op for this world instead. */
+            fprintf(stderr, "[coop] clone 0x%08X lost its vtable (0x%08X) in a running world: co-op off until the next world\n", g_puppet, rd32(g_puppet));
+            clone_forget("clone lost");
+            g_puppet_on = 0;
+        } else g_puppet = 0;
+        return 0;
+    }
     if (g_mode == 1) { stream_leash(c, hero, g_puppet); return 0; }
     if (coop_netplay_on()) {   /* net M1: coop_netplay_tick follows and snaps, every tick */
         /* until the link drives it, and whenever it falls under the map, keep it beside the hero */
@@ -1449,7 +1915,12 @@ __attribute__((constructor)) static void coop_register(void)
     { const char* bl = getenv("PS3RECOMP_COOP_BLEED"); if (bl && bl[0] == '1') {
         ppu_native_register(0x004DCB90u, obs_gun_call); ppu_native_register(0x004DCB4Cu, obs_gun_call);
         ppu_native_register(0x004DCB28u, obs_gun_call); ppu_native_register(0x004E3B8Cu, obs_fx);
-        ppu_native_register(0x004566C0u, obs_fx);       ppu_native_register(0x0014BB94u, obs_damage); } }
+        ppu_native_register(0x004566C0u, obs_fx);       g_bleed_on = 1; } }   /* the damage line: on_hero_damage */
+    /* BUG_HUNT.md H1: P2 goes down and comes back beside P1 instead of dying the hero's death */
+    { const char* rs = getenv("PS3RECOMP_COOP_RESPAWN_MS"); if (rs && atoi(rs) >= 0) g_respawn_ms = atoi(rs); }
+    ppu_native_register(0x0014BB94u, on_hero_damage);
+    ppu_native_register(0x0016D36Cu, on_gun_state);
+    ppu_native_register(0x003454E8u, on_die_immediate);
     ppu_native_register(0x00101A88u, on_pair_push);
     ppu_native_register(0x0022A174u, on_bar5);
     ppu_native_register(0x00228A68u, on_bar8);
@@ -1485,9 +1956,10 @@ __attribute__((constructor)) static void coop_register(void)
         ppu_native_register(0x002D07CCu, on_render_driver);
         fprintf(stderr, "[coop] remote: P2's view alternates with P1's while a friend receives the stream (leash %.0f cm)\n", g_leash);
     }
-    /* docs/coop/SPLIT_MENU.md: the power menu per player; on by default whenever P2 has its own
+    /* docs/coop/SPLIT_MENU.md + SPLIT_UI.md: the menus per player; on by default whenever P2 has its own
      * view (split screen or the online stream). Online without it, the friend's power menu slowed
      * the whole world and listened to pad 0 only, so the friend could neither steer nor close it. */
+    for (int s = 0; s < 19; s++) g_clk_other[s] = 1.0f;
     { const char* m2 = getenv("PS3RECOMP_COOP_MENU2");
       g_m2_on = m2 ? m2[0] == '1' : (g_split_on || g_remote_on);
       if (g_m2_on && !g_split_on && !g_remote_on) fprintf(stderr, "[coop] menu2: without PS3RECOMP_COOP_SPLIT=1 the menu has no half to keep to; owner, pad, clock and loadout still apply\n");
@@ -1495,15 +1967,31 @@ __attribute__((constructor)) static void coop_register(void)
           const char* lo = getenv("PS3RECOMP_COOP_MENU2_LOADOUT"); g_m2_loadout_on = !(lo && lo[0] == '0');
           const char* hd = getenv("PS3RECOMP_COOP_MENU2_HIDE");    g_m2_hide_on = !(hd && hd[0] == '0');
           const char* sm = getenv("PS3RECOMP_COOP_MENU2_SLOTS");   if (sm) g_m2_slot_mask = (uint32_t)strtoul(sm, NULL, 0) & 0x7FFFFu;
+          const char* pz = getenv("PS3RECOMP_COOP_PAUSE");         g_pause2_on = !(pz && !strcmp(pz, "global"));
           ppu_native_register(0x001768B8u, on_gun_tick);
           ppu_native_register(0x001BADB8u, on_menu_open);
           ppu_native_register(0x00084A90u, on_clock_slot);
           ppu_native_register(0x002C4A20u, on_radial_open);
           ppu_native_register(0x001BA9D8u, on_cmenu_activate);
-          ppu_native_register(0x00426A70u, on_uno_draw);
-          fprintf(stderr, "[coop] menu2: on (power menu 690/691 per player: owner's pad, clock slots 0x%05X held at 1.0 while open, own loadout %s, skipped in the other view %s)\n",
-                  g_m2_slot_mask, g_m2_loadout_on ? "on" : "off", g_m2_hide_on ? "on" : "off");
+          if (g_pause2_on) ppu_native_register(0x00189F74u, on_pad_start);
+          fprintf(stderr, "[coop] menu2: on (power menus 690/691%s per player: owner's pad, the owner's menu clock writes get the game's value (slots 0x%05X), own loadout %s, skipped in the other view %s)\n",
+                  g_pause2_on ? ", pause 688 and what they open" : "", g_m2_slot_mask, g_m2_loadout_on ? "on" : "off", g_m2_hide_on ? "on" : "off");
+          fprintf(stderr, "[coop] menu2: pause %s\n", g_pause2_on
+                  ? "split: START opens the pause menu in the presser's view only and the world goes on; both players in a pausing menu pause the world (PS3RECOMP_COOP_PAUSE=global for the classic pause)"
+                  : "global (PS3RECOMP_COOP_PAUSE=global): the pause menu pauses the world for both and shows in both views");
       } }
+    /* SPLIT_UI.md: each player's HUD in their own view (the clone's container brought a second HUD) */
+    { const char* h2 = getenv("PS3RECOMP_COOP_HUD2");
+      const char* pp = getenv("PS3RECOMP_COOP_PUPPET"); const char* cl = getenv("PS3RECOMP_COOP_CLONE");
+      g_hud2_on = h2 ? h2[0] == '1' : (pp && pp[0] == '1' && cl && cl[0] == '1');
+      if (g_hud2_on) {
+          ppu_native_register(0x0042A090u, on_meter_damage);
+          ppu_native_register(0x004299ECu, on_meter_magic);
+          ppu_native_register(0x00429CDCu, on_meter_combo);
+          fprintf(stderr, "[coop] hud2: on (P2's HUD only in P2's view, hero 1's out of it where P2 has its own; %s)\n",
+                  g_split_on || g_remote_on ? "two views" : "one view: P2's copy not drawn");
+      } }
+    if (g_m2_on || g_hud2_on) ppu_native_register(0x00426A70u, on_uno_draw);
     ppu_native_register(0x001E0900u, on_npc_ctor);
     ppu_native_register(0x006BCEE4u, on_hero_create);
     ppu_native_register(0x000AA718u, on_create_by_id);

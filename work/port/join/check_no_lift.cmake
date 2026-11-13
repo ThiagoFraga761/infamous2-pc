@@ -1,0 +1,26 @@
+# The JOIN-only client must hold nothing of the game. Run on the linked binary:
+#   cmake -DBIN=<infamous_join> [-DNM=<nm>] -P check_no_lift.cmake
+# Fails when a lifted function (func_ + 8 hex digits, the lifter's names), the lift's PPU
+# context, a lifted SPU image or the lift's function table is in its symbols or its strings.
+if(NOT BIN OR NOT EXISTS "${BIN}")
+    message(FATAL_ERROR "check_no_lift: no binary at '${BIN}'")
+endif()
+set(_bad "func_[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]|ppu_context|g_ppu_func_table|spu_recomp|ppu_recomp")
+file(STRINGS "${BIN}" _hits REGEX "${_bad}" LIMIT_COUNT 5)
+if(_hits)
+    message(FATAL_ERROR "check_no_lift: ${BIN} carries strings of the lift: ${_hits}")
+endif()
+set(_nsyms "?")
+if(NM)
+    execute_process(COMMAND "${NM}" "${BIN}" OUTPUT_VARIABLE _syms ERROR_QUIET RESULT_VARIABLE _rc)
+    if(_rc EQUAL 0)
+        string(REGEX MATCHALL "[^\n]*(${_bad})[^\n]*" _symhits "${_syms}")
+        if(_symhits)
+            list(SUBLIST _symhits 0 5 _first)
+            message(FATAL_ERROR "check_no_lift: ${BIN} has symbols of the lift: ${_first}")
+        endif()
+        string(REGEX MATCHALL "\n" _lines "${_syms}")
+        list(LENGTH _lines _nsyms)
+    endif()
+endif()
+message(STATUS "check_no_lift: ${BIN}: no lifted code (${_nsyms} symbols looked at)")

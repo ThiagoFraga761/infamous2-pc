@@ -26,6 +26,10 @@ typedef struct {
     int      rtt_ms;            /* smoothed round trip, -1 unknown */
     float    loss_pct;          /* last 5 s */
     uint32_t video_kbps;        /* measured, either direction */
+    uint32_t video_target_kbps; /* the host's adaptive encoder rate (0 unknown) */
+    uint32_t video_max_kbps;    /* the preset's ceiling it climbs back to */
+    int      audio_on;          /* host: sending the game's sound; friend: the host says it does */
+    int      silent_ms;         /* time since the peer was last heard */
     char     peer[64];          /* "100.87.111.54:47100" */
 } cr_status;
 
@@ -91,6 +95,12 @@ typedef struct {
                                  * back (~ RTT/2), from the client's reports; -1 unknown */
     float    encode_ms, decode_ms;   /* mean per frame, last 1 s */
     uint32_t frames, frames_lost, keyframes, nacks_sent, resent, fec_recovered, stale_dropped;
+    /* host: the adaptive rate (coop_video.h cv_abr): what the encoder aims at now, the preset's
+     * ceiling it climbs back to, how often it moved, keyframe requests held back by the pacing,
+     * encoders reopened for a new rate (those without a live rate change); queue_ms: the one-way
+     * delay over its minimum the client measured (host: as reported), -1 unknown */
+    uint32_t target_kbps, max_kbps, rate_changes, idr_deferred, encoder_reopens;
+    int      queue_ms;
     int      width, height;
     char     codec[32];         /* "h264_vaapi", "libx264", ... or "none (no FFmpeg)" */
 } cv_stats;

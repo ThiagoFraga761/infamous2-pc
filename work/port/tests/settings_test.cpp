@@ -354,6 +354,19 @@ int main()
         CHECK(port_settings_load(&b, p8.c_str()) == 1);
         CHECK(b.coop_port == 47100 && b.coop_quality == 1 && b.coop_split == 0 && b.coop_icon == 1);
         CHECK(b.coop_peer[0] == 0 && b.coop_overlay_video == 1);
+        /* the pairing codes, the friend's sound and mouse; the port's ceiling (the video is +1) */
+        port_settings_defaults(&a);
+        CHECK(a.coop_code[0] == 0 && a.coop_volume == 100 && a.coop_mute == 0 && a.coop_mouse == 1 && a.coop_mouse_sens == 100);
+        snprintf(a.coop_code, sizeof a.coop_code, "K7QX-M2PD");
+        snprintf(a.coop_peer_code, sizeof a.coop_peer_code, "ab2c-de3f");
+        a.coop_volume = 35; a.coop_mute = 1; a.coop_mouse = 0; a.coop_mouse_sens = 250;
+        CHECK(port_settings_save(&a, p8.c_str()) == 0);
+        CHECK(port_settings_load(&b, p8.c_str()) == 1 && !memcmp(&a, &b, sizeof a));
+        g = fopen(p8.c_str(), "w");
+        fputs("[coop]\nport = 65535\ncode = K7QX M2PD\npeer_code = a b\nvolume = 400\nmouse_sensitivity = 9\n", g);
+        fclose(g);
+        CHECK(port_settings_load(&b, p8.c_str()) == 1);
+        CHECK(b.coop_port == 47100 && b.coop_code[0] == 0 && b.coop_peer_code[0] == 0 && b.coop_volume == 100 && b.coop_mouse_sens == 100);
         remove(p8.c_str());
     }
 

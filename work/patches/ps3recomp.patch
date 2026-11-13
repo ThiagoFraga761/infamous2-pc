@@ -351,11 +351,52 @@ index 00000000..670ae7e1
 +**Fixing it.** One id allocator shared by the lv2 object tables that hands out
 +`type_base | index << step` and maps an id back to its slot, with the type checked on
 +lookup (a wrong-type id is ESRCH, as on lv2).
+diff --git a/libs/audio/audio_tap.h b/libs/audio/audio_tap.h
+new file mode 100644
+index 00000000..06a8fa1d
+--- /dev/null
++++ b/libs/audio/audio_tap.h
+@@ -0,0 +1,27 @@
++/* audio_tap.h - the host program's view of the final audio mix (cellAudio.c).
++ *
++ * One callback receives every block cellAudio hands to the host device: interleaved stereo
++ * float32 at 48 kHz, CELL_AUDIO_BLOCK_SAMPLES (256) frames at a time, before PS3_AUDIO_MUTE
++ * silences the device (a muted host still feeds the tap). It runs on the mixer thread at the
++ * device's pace (~187.5 blocks a second): copy and return, never block. Plain C types only, so
++ * a program can include it without the toolkit's headers (the online co-op's audio stream). */
++#ifndef PS3RECOMP_AUDIO_TAP_H
++#define PS3RECOMP_AUDIO_TAP_H
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define AUDIO_TAP_RATE     48000
++#define AUDIO_TAP_CHANNELS 2
++
++typedef void (*audio_tap_fn)(void* user, const float* stereo, unsigned frames);
++
++/* NULL removes it. The previous callback may still be running once when this returns with
++ * NULL; its `user` must outlive that (a static is enough). */
++void cellAudio_set_tap(audio_tap_fn fn, void* user);
++
++#ifdef __cplusplus
++}
++#endif
++#endif
 diff --git a/libs/audio/cellAudio.c b/libs/audio/cellAudio.c
-index b51fb7c4..d2f8c671 100644
+index b51fb7c4..33bbfb47 100644
 --- a/libs/audio/cellAudio.c
 +++ b/libs/audio/cellAudio.c
-@@ -373,7 +373,7 @@ static int audio_backend_room(void)
+@@ -14,6 +14,7 @@
+ 
+ #include "../../runtime/memory/vm.h"   /* vm_commit */
+ #include "cellAudio.h"
++#include "audio_tap.h"
+ #include "../../runtime/ppu/ppu_memory.h"   /* vm_base, vm_read64, vm_write32 */
+ #include <stdio.h>
+ #include <string.h>
+@@ -373,7 +374,7 @@ static int audio_backend_room(void)
      if (FAILED(hr)) {
          /* Device gone (AUDCLNT_E_DEVICE_INVALIDATED on a default-device
           * change, sleep, ...): pace on the clock rather than spin. */
@@ -364,7 +405,7 @@ index b51fb7c4..d2f8c671 100644
              fprintf(stderr, "[cellAudio] GetCurrentPadding failed 0x%08lX -- clock pacing%c", (unsigned long)hr, 10);
          return -1;
      }
-@@ -409,6 +409,24 @@ static inline float ld_be_f32(const float* p)
+@@ -409,6 +410,37 @@ static inline float ld_be_f32(const float* p)
  }
  
  /* Mix one block from all active ports into s_mix_buffer (stereo float) */
@@ -376,8 +417,21 @@ index b51fb7c4..d2f8c671 100644
 + *                     working device and every mix/pacing path runs as normal
 + *                     (unlike PS3_NO_AUDIO, which changes what the guest does).
 + *                     AUDIO_WAV still records the real mix. */
++/* The host program's tap (audio_tap.h): fn and user are published separately; a reader that
++ * sees a new fn with the old user is harmless for the one caller (a static user). */
++static audio_tap_fn s_tap_fn;
++static void*        s_tap_user;
++
++void cellAudio_set_tap(audio_tap_fn fn, void* user)
++{
++    __atomic_store_n(&s_tap_user, user, __ATOMIC_RELEASE);
++    __atomic_store_n(&s_tap_fn, fn, __ATOMIC_RELEASE);
++}
++
 +static void audio_submit_mix(void)
 +{
++    { const audio_tap_fn fn = __atomic_load_n(&s_tap_fn, __ATOMIC_ACQUIRE);
++      if (fn) fn(__atomic_load_n(&s_tap_user, __ATOMIC_ACQUIRE), s_mix_buffer, CELL_AUDIO_BLOCK_SAMPLES); }
 +    { static FILE* _wf = (FILE*)-1;
 +      if (_wf == (FILE*)-1) { const char* e = getenv("AUDIO_WAV"); _wf = e ? fopen(e, "wb") : NULL; }
 +      if (_wf) { fwrite(s_mix_buffer, sizeof(float), CELL_AUDIO_BLOCK_SAMPLES * 2, _wf); fflush(_wf); } }
@@ -389,7 +443,7 @@ index b51fb7c4..d2f8c671 100644
  static void audio_mix_one_block(void)
  {
      memset(s_mix_buffer, 0, sizeof(s_mix_buffer));
-@@ -573,12 +591,7 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
+@@ -573,12 +605,7 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
                  float a = s_mix_buffer[i]; if (a < 0) a = -a; if (a > pk) pk = a; }
              if ((++_n % 200) == 0 || (pk > 0.001f && _n < 40))
                  fprintf(stderr, "[audio-peak] block#%u peak=%.4f\n", _n, pk); } }
@@ -403,7 +457,7 @@ index b51fb7c4..d2f8c671 100644
          /* AUDIO_RATE=1: blocks mixed vs real time, and frames dropped. */
          { static int on = -1; if (on < 0) on = getenv("AUDIO_RATE") ? 1 : 0;
            if (on) { static ULONGLONG t0; static unsigned n, z; static unsigned long long d0;
-@@ -608,17 +621,31 @@ static void* audio_mix_thread_func(void* arg)
+@@ -608,17 +635,31 @@ static void* audio_mix_thread_func(void* arg)
      (void)arg;
      printf("[cellAudio] Mixing thread started\n");
  
@@ -443,7 +497,7 @@ index b51fb7c4..d2f8c671 100644
      }
  
      printf("[cellAudio] Mixing thread stopped\n");
-@@ -1074,7 +1101,7 @@ s32 cellAudioGetPortConfig(u32 portNum, CellAudioPortConfig* config)
+@@ -1074,7 +1115,7 @@ s32 cellAudioGetPortConfig(u32 portNum, CellAudioPortConfig* config)
      vm_write32(cfg + 24, port->buf_size);                                   /* portSize */
      vm_write32(cfg + 28, (u32)port->port_addr);                             /* portAddr */
  
@@ -793,7 +847,7 @@ index 3f745045..512e50e6 100644
  
      if (bytesRead) vm_write64((u32)(uintptr_t)bytesRead, (u64)n);
 diff --git a/libs/input/cellPad.c b/libs/input/cellPad.c
-index f2b4c119..f149c693 100644
+index f2b4c119..82fba65a 100644
 --- a/libs/input/cellPad.c
 +++ b/libs/input/cellPad.c
 @@ -287,24 +287,57 @@ static u8 pad_sdl_trigger_to_u8(int raw)
@@ -903,7 +957,7 @@ index f2b4c119..f149c693 100644
  }
  
  #endif /* PAD_BACKEND_SDL2 */
-@@ -421,6 +459,240 @@ static unsigned long long pad_now_ms(void)
+@@ -421,6 +459,260 @@ static unsigned long long pad_now_ms(void)
  #endif
  }
  
@@ -1075,6 +1129,9 @@ index f2b4c119..f149c693 100644
 +#define PAD_REMOTE_FRESH_MS 500ull
 +static volatile unsigned long long s_remote_word[PAD_MAX_HOST_PORTS];
 +static volatile unsigned long long s_remote_ms[PAD_MAX_HOST_PORTS];
++/* The analog triggers of the same report: bits 0-7 L2, 8-15 R2. Written before the word; a
++ * reader may pair a word with the next report's triggers, never with garbage. */
++static volatile unsigned s_remote_trig[PAD_MAX_HOST_PORTS];
 +#if defined(__GNUC__) || defined(__clang__)
 +#  define PAD_LD(p)    __atomic_load_n(&(p), __ATOMIC_ACQUIRE)
 +#  define PAD_ST(p, v) __atomic_store_n(&(p), (v), __ATOMIC_RELEASE)
@@ -1086,7 +1143,14 @@ index f2b4c119..f149c693 100644
 +void cellPad_remote_set(int port, u16 buttons, u8 lx, u8 ly, u8 rx, u8 ry, u32 now_ms)
 +{
 +    (void)now_ms;
++    cellPad_remote_set2(port, buttons, lx, ly, rx, ry, (buttons & CELL_PAD_CTRL_L2) ? 255 : 0,
++                        (buttons & CELL_PAD_CTRL_R2) ? 255 : 0);
++}
++
++void cellPad_remote_set2(int port, u16 buttons, u8 lx, u8 ly, u8 rx, u8 ry, u8 l2, u8 r2)
++{
 +    if (port < 0 || port >= PAD_MAX_HOST_PORTS) return;
++    PAD_ST(s_remote_trig[port], (unsigned)l2 | (unsigned)r2 << 8);
 +    const unsigned long long w = (unsigned long long)buttons | (unsigned long long)lx << 16 |
 +                                 (unsigned long long)ly << 24 | (unsigned long long)rx << 32 |
 +                                 (unsigned long long)ry << 40 | 1ull << 48;
@@ -1096,11 +1160,15 @@ index f2b4c119..f149c693 100644
 +      if (!said[port]) { said[port] = 1; printf("[cellPad] port %d is fed by the host program from now on\n", port); fflush(stdout); } }
 +}
 +
++/* The host gave a port back: the next sweep (the poll's thread, the one that owns s_host_state)
++ * unplugs it, and the backends take it from there. Not written from the caller's thread. */
++static volatile unsigned s_remote_cleared[PAD_MAX_HOST_PORTS];
++
 +void cellPad_remote_clear(int port)
 +{
 +    if (port < 0 || port >= PAD_MAX_HOST_PORTS) return;
 +    PAD_ST(s_remote_word[port], 0ull);
-+    s_host_state[port].connected = 0;   /* the backends take it back on the next sweep */
++    PAD_ST(s_remote_cleared[port], 1u);
 +}
 +
 +/* After the device backends: a fed port reads the report, or neutral once it is stale. */
@@ -1109,11 +1177,17 @@ index f2b4c119..f149c693 100644
 +    const unsigned long long now = pad_now_ms();
 +    for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) {
 +        const unsigned long long w = PAD_LD(s_remote_word[i]);
-+        if (!(w >> 48 & 1ull)) continue;
++        if (!(w >> 48 & 1ull)) {
++            if (PAD_LD(s_remote_cleared[i])) { PAD_ST(s_remote_cleared[i], 0u); s_host_state[i].connected = 0; }
++            continue;
++        }
 +        const unsigned long long t = PAD_LD(s_remote_ms[i]);
 +        if (now - t > PAD_REMOTE_FRESH_MS) { pad_apply(&s_host_state[i], 0, 128, 128, 128, 128); continue; }
 +        pad_apply(&s_host_state[i], (u16)w, (int)(w >> 16 & 0xFF), (int)(w >> 24 & 0xFF),
 +                  (int)(w >> 32 & 0xFF), (int)(w >> 40 & 0xFF));
++        const unsigned tg = PAD_LD(s_remote_trig[i]);
++        s_host_state[i].trigger_l2 = (u8)(tg & 0xFF);
++        s_host_state[i].trigger_r2 = (u8)(tg >> 8 & 0xFF);
 +    }
 +}
 +
@@ -1144,7 +1218,7 @@ index f2b4c119..f149c693 100644
  static void pad_poll_backend(void)
  {
      /* Benign race: two threads may poll in the same tick. That costs one extra
-@@ -440,8 +712,13 @@ static void pad_poll_backend(void)
+@@ -440,8 +732,13 @@ static void pad_poll_backend(void)
      pad_poll_sdl2();
  #endif
  #ifdef _WIN32
@@ -1159,7 +1233,7 @@ index f2b4c119..f149c693 100644
  }
  
  /* ---------------------------------------------------------------------------
-@@ -502,6 +779,11 @@ void cellPad_poll(void)
+@@ -502,6 +799,11 @@ void cellPad_poll(void)
   * were fixed.) These used to be redeclared here with a 64-bit address
   * parameter, which conflicts with the header now that it is included. */
  
@@ -1171,7 +1245,7 @@ index f2b4c119..f149c693 100644
  s32 cellPadGetData(u32 port_no, CellPadData* data_guest)
  {
      { static int _once = 0;
-@@ -571,6 +853,13 @@ skip_inject: ;
+@@ -571,6 +873,13 @@ skip_inject: ;
  
      {
      PadHostState* hs = &s_host_state[port_no];
@@ -1185,7 +1259,7 @@ index f2b4c119..f149c693 100644
      u32 setting = s_port_setting[port_no];
  
      /* Determine data length based on port settings */
-@@ -672,6 +961,7 @@ skip_inject: ;
+@@ -672,6 +981,7 @@ skip_inject: ;
       */
      { static int s_pf = -1; static char pf_path[512];
        static unsigned held_mask = 0; static int held_n = 0;
@@ -1193,7 +1267,7 @@ index f2b4c119..f149c693 100644
        if (s_pf < 0) { const char* e = getenv("PAD_FILE");
                        s_pf = (e && *e) ? 1 : 0;
                        if (s_pf) { strncpy(pf_path, e, sizeof pf_path - 1); pf_path[sizeof pf_path - 1] = 0; } }
-@@ -680,20 +970,35 @@ skip_inject: ;
+@@ -680,20 +990,35 @@ skip_inject: ;
                FILE* f = fopen(pf_path, "rb");
                if (f) {
                    char buf[64]; buf[0] = 0;
@@ -1235,7 +1309,7 @@ index f2b4c119..f149c693 100644
        } }
  
      /* Analog sticks */
-@@ -829,6 +1134,14 @@ emit:
+@@ -829,6 +1154,14 @@ emit:
              else                        s_data_fresh[port_no] = 0;
          }
      }
@@ -1250,7 +1324,7 @@ index f2b4c119..f149c693 100644
      {
          unsigned int ea = (unsigned int)(uintptr_t)data_guest;
          vm_write32((unsigned long long)ea + 0, (unsigned int)data->len);   /* len (s32) */
-@@ -985,7 +1298,7 @@ s32 cellPadPeriphGetInfo(CellPadPeriphInfo* info_guest)
+@@ -985,7 +1318,7 @@ s32 cellPadPeriphGetInfo(CellPadPeriphInfo* info_guest)
            vm_write32((unsigned long long)ea + _o, *(u32*)((char*)info + _o)); }
  
      { static int _n = 0;
@@ -1259,7 +1333,7 @@ index f2b4c119..f149c693 100644
            printf("[cellPad] PeriphGetInfo(max=%u now=%u) -> STANDARD class\n",
                   info->max_connect, connected); }
      return CELL_OK;
-@@ -1076,19 +1389,23 @@ s32 cellPadSetActDirect(u32 port_no, CellPadActParam* param)
+@@ -1076,19 +1409,23 @@ s32 cellPadSetActDirect(u32 port_no, CellPadActParam* param)
      if (port_no < PAD_MAX_HOST_PORTS && s_host_state[port_no].connected) {
          XINPUT_VIBRATION vib;
          vib.wLeftMotorSpeed  = (WORD)(param->motor[CELL_PAD_ACTUATOR_PARAM_LARGE] * 257);
@@ -1286,10 +1360,10 @@ index f2b4c119..f149c693 100644
  #endif
  
 diff --git a/libs/input/cellPad.h b/libs/input/cellPad.h
-index 89c58ab6..e6db0639 100644
+index 89c58ab6..998f909e 100644
 --- a/libs/input/cellPad.h
 +++ b/libs/input/cellPad.h
-@@ -200,6 +200,38 @@ s32 cellPadClearBuf(u32 port_no);
+@@ -200,6 +200,42 @@ s32 cellPadClearBuf(u32 port_no);
  /* Internal: call once per frame to update pad state from host input */
  void cellPad_poll(void);
  
@@ -1304,6 +1378,10 @@ index 89c58ab6..e6db0639 100644
 + * want to pass their frame time. cellPad_remote_clear(port) gives the port
 + * back to the device backends. */
 +void cellPad_remote_set(int port, u16 buttons, u8 lx, u8 ly, u8 rx, u8 ry, u32 now_ms);
++/* As cellPad_remote_set, with the analog L2/R2 (0-255) the pressure-sensitive
++ * read reports (CELL_PAD_BTN_OFFSET_PRESS_L2/R2). The digital L2/R2 bits stay
++ * what `buttons` says. cellPad_remote_set is this with 255/0 from the bits. */
++void cellPad_remote_set2(int port, u16 buttons, u8 lx, u8 ly, u8 rx, u8 ry, u8 l2, u8 r2);
 +void cellPad_remote_clear(int port);
 +/* The port's merged state after the last sweep (pad + keyboard + mouse on
 + * port 0), as the game will read it: the raw report, before the guest's own

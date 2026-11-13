@@ -81,6 +81,7 @@ void coop_follow_step(coop_follow_t* f, const coop_follow_in* in, coop_follow_ou
 typedef struct coop_btn {
     uint16_t last;                 /* buttons of the newest sample */
     uint32_t hold_until[16];
+    uint16_t holding;         /* the buttons whose hold_until is live */
     int      have;
 } coop_btn_t;
 

@@ -123,8 +123,13 @@ uint16_t coop_btn_step(coop_btn_t* b, uint16_t pkt_btns, uint32_t age_ms, uint32
     const uint16_t rise = (uint16_t)(cur & ~b->last);
     uint16_t out = cur;
     for (int i = 0; i < 16; i++) {
-        if (rise >> i & 1u) b->hold_until[i] = now_ms + COOP_BTN_MIN_HOLD_MS;
-        if ((int32_t)(b->hold_until[i] - now_ms) > 0) out |= (uint16_t)(1u << i);
+        const uint16_t bit = (uint16_t)(1u << i);
+        if (rise & bit) { b->hold_until[i] = now_ms + COOP_BTN_MIN_HOLD_MS; b->holding |= bit; }
+        /* only a live deadline counts: a zeroed one would read as "later" on a clock past 2^31
+         * ms (24.9 days of uptime); the window is short, so the difference never wraps */
+        if (!(b->holding & bit)) continue;
+        if ((int32_t)(b->hold_until[i] - now_ms) > 0) out |= bit;
+        else b->holding &= (uint16_t)~bit;
     }
     b->last = cur;
     b->have = 1;

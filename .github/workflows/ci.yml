@@ -16,7 +16,8 @@
 # the archives and tests go up as artifacts. The `kit` job then packs the
 # builder kit per platform -- sources and launchers a player runs against
 # their own disc, never anything built from the game -- and a tag v* attaches
-# those kits to a GitHub release.
+# those kits to a GitHub release. The `join` job builds the friend's client for online co-op
+# (infamous_join, no game code in it) per platform; a tag attaches it too.
 name: CI
 
 on:
@@ -274,12 +275,108 @@ jobs:
             ${{ runner.temp }}/kit/*.tar.gz
             ${{ runner.temp }}/kit/*.zip
 
-  # A tag v* (git tag v0.3.0 && git push --tags) publishes the kits as a
-  # release. Only the kits: no runtime build, nothing from the game.
+  # The friend's client for online co-op, infamous_join: work/port/join builds it from the
+  # co-op's own sources (session, video, audio, the JOIN window) and Dear ImGui -- no lift, no
+  # PS3 runtime -- and its post-link check (join/check_no_lift.cmake) fails the job if a lifted
+  # symbol is ever in it. FFmpeg is built here, LGPL and decoder-only (H.264), as shared
+  # libraries the package carries; Opus (BSD) and SDL2 (zlib) come from the platform.
+  # scripts/kit/make_join.sh checks again and refuses a GPL libavcodec.
+  join:
+    name: JOIN client (${{ matrix.platform }})
+    needs: [ hygiene ]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: linux,   os: ubuntu-22.04 }
+          - { platform: macos,   os: macos-latest }
+          - { platform: windows, os: windows-latest }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: ${{ matrix.platform == 'windows' && 'msys2 {0}' || 'bash' }}
+    env:
+      FFMPEG_VERSION: 7.1.1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0          # git describe names the package, the commit the build id
+      - uses: msys2/setup-msys2@v2
+        if: matrix.platform == 'windows'
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            git
+            make
+            diffutils
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-nasm
+            mingw-w64-ucrt-x86_64-SDL2
+            mingw-w64-ucrt-x86_64-opus
+            mingw-w64-ucrt-x86_64-python
+      - name: Dependencies (Linux)
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build pkg-config nasm patchelf libsdl2-dev libopus-dev
+      - name: Dependencies (macOS)
+        if: matrix.platform == 'macos'
+        run: brew install ninja pkg-config sdl2 opus
+      - name: Dear ImGui
+        run: git clone --quiet --depth 1 --branch "$IMGUI_TAG" https://github.com/ocornut/imgui.git imgui
+      - name: FFmpeg (LGPL, H.264 decoder only, shared)
+        run: |
+          curl -fsSL "https://ffmpeg.org/releases/ffmpeg-$FFMPEG_VERSION.tar.xz" -o ffmpeg.tar.xz
+          tar -xf ffmpeg.tar.xz
+          prefix="$PWD/ffprefix"
+          cd "ffmpeg-$FFMPEG_VERSION"
+          ./configure --prefix="$prefix" --enable-shared --disable-static --disable-programs --disable-doc \
+            --disable-avdevice --disable-avformat --disable-avfilter --disable-swscale --disable-swresample \
+            --disable-network --disable-autodetect --disable-everything \
+            --enable-decoder=h264 --enable-parser=h264 --enable-parser=hevc
+          # (the hevc parser only for its SEI code: 7.1's h264 decoder links against it)
+          make -j4
+          make install
+          ! grep -q "CONFIG_GPL 1" config.h
+      - name: Configure and build
+        run: |
+          ff="$PWD/ffprefix"
+          if [ "${{ matrix.platform }}" = windows ]; then ff=$(cygpath -m "$ff"); export PATH="$PWD/ffprefix/bin:$PATH"; fi
+          export PKG_CONFIG_PATH="$ff/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+          cmake -S work/port/join -B build-join -G Ninja -DCMAKE_BUILD_TYPE=Release -DIMGUI_DIR="$PWD/imgui" \
+            | tee configure.log
+          grep -q "FFmpeg" configure.log && grep -q "Opus" configure.log
+          cmake --build build-join
+      - name: No lifted code, and it runs
+        run: |
+          export PATH="$PWD/ffprefix/bin:$PATH"
+          export LD_LIBRARY_PATH="$PWD/ffprefix/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          export DYLD_LIBRARY_PATH="$PWD/ffprefix/lib"
+          ctest --test-dir build-join --output-on-failure
+      - name: Pack
+        run: |
+          export PATH="$PWD/ffprefix/bin:$PATH"
+          export LD_LIBRARY_PATH="$PWD/ffprefix/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          export FFMPEG_PREFIX="$PWD/ffprefix"
+          scripts/kit/make_join.sh ${{ matrix.platform }} build-join "$RUNNER_TEMP/join" --ffmpeg-src "ffmpeg-$FFMPEG_VERSION"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: infamous2-join-${{ matrix.platform }}
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/join/*.tar.gz
+            ${{ runner.temp }}/join/*.zip
+
+  # A tag v* (git tag v0.3.0 && git push --tags) publishes the kits and the JOIN clients as a
+  # release. Nothing from the game: the kits are sources, the JOIN client has none of it.
   release:
     name: Release the kits
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [ kit ]
+    needs: [ kit, join ]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -287,7 +384,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          pattern: infamous2-kit-*
+          pattern: infamous2-*
           path: kits
           merge-multiple: true
       - name: Create or update the release

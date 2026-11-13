@@ -42,6 +42,16 @@
 !/work/port/coop_remote.h
 !/work/port/coop_session.c
 !/work/port/coop_session.h
+!/work/port/coop_video.c
+!/work/port/coop_video.h
+!/work/port/coop_audio.c
+!/work/port/coop_audio.h
+!/work/port/coop_auth.c
+!/work/port/coop_auth.h
+!/work/port/coop_netui.cpp
+!/work/port/coop_netui.h
+!/work/port/coop_join.cpp
+!/work/port/join/
 !/work/port/liftless/
 !/work/port/ppu_native.cpp
 !/work/port/ppu_native.h
@@ -64,6 +74,10 @@
 !/work/port/tests/coop_net_test.c
 !/work/port/tests/coop_session_test.c
 !/work/port/tests/run_coop_net_test.sh
+!/work/port/tests/coop_video_test.c
+!/work/port/tests/coop_abr_test.c
+!/work/port/tests/coop_audio_test.c
+!/work/port/tests/run_coop_video_test.sh
 !/work/port/tools/
 /work/port/tools/*
 !/work/port/tools/spu_cc.sh

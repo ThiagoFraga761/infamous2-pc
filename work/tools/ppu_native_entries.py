@@ -98,6 +98,12 @@ PROBES = [
     0x002C4A20,     # CRadialMenu::vf75 activate (co-op menu2: the radial takes the owner's pad)
     0x001BA9D8,     # CMenu::vf77 activate (co-op menu2: the power menu's input focus on the owner's pad)
     0x00426A70,     # CUno::vf43 one widget's draw for a view (co-op menu2: the menu only in the owner's view)
+    0x00189F74,     # vt_008DED60::vf1, START -> pause menu 688 (co-op menu2: whose pad asked, docs/coop/SPLIT_UI.md)
+    0x0042A090,     # CDamageMeter update (co-op hud2: P2's health meter, docs/coop/SPLIT_UI.md)
+    0x004299EC,     # CMagicMeter::vf80 (co-op hud2: P2's energy meter)
+    0x00429CDC,     # CMeleeComboMeter update (co-op hud2: reads the global hero)
+    0x0016D36C,     # CHeroGunSkill state machine (co-op H1: the clone's death state 17 refused, docs/coop/BUG_HUNT.md)
+    0x003454E8,     # CStep::DIE_IMMEDIATE body (co-op H1)
 ]
 
 # func_00314BC8's inner loop, ~85% of the function and ~5% of the main thread

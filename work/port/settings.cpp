@@ -67,6 +67,18 @@ void port_settings_defaults(port_settings* s)
     s->coop_split = 0;
     s->coop_icon = 1;
     s->coop_overlay_video = 0;
+    s->coop_volume = 100;
+    s->coop_mute = 0;
+    s->coop_mouse = 1;
+    s->coop_mouse_sens = 100;
+}
+
+/* a pairing code as typed ("K7QX-M2PD"): letters, digits, dashes; nothing that ends a field */
+static void set_code(char* dst, size_t cap, const std::string& v)
+{
+    bool ok = v.size() < cap;
+    for (char ch : v) if (!((ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch == '-')) ok = false;
+    if (ok) snprintf(dst, cap, "%s", v.c_str());
 }
 
 static std::string trim(const std::string& t)
@@ -185,7 +197,7 @@ int port_settings_load(port_settings* s, const char* path)
             else if (k == "deadzone") set_hundredths(&s->kbm_deadzone, v, 0, 60);
             else if (k == "map") snprintf(s->kbm_map, sizeof s->kbm_map, "%s", v.c_str());
         } else if (section == "coop") {
-            if (k == "port") set_int(&s->coop_port, v, 1024, 65535);
+            if (k == "port") set_int(&s->coop_port, v, 1024, 65534);
             else if (k == "peer") {
                 /* an address, never anything that could end the line or the field */
                 bool ok = v.size() < sizeof s->coop_peer;
@@ -196,6 +208,12 @@ int port_settings_load(port_settings* s, const char* path)
             else if (k == "split") set_int(&s->coop_split, v, 0, 1);
             else if (k == "icon") set_int(&s->coop_icon, v, 0, 1);
             else if (k == "overlay_in_video") set_int(&s->coop_overlay_video, v, 0, 1);
+            else if (k == "code") set_code(s->coop_code, sizeof s->coop_code, v);
+            else if (k == "peer_code") set_code(s->coop_peer_code, sizeof s->coop_peer_code, v);
+            else if (k == "volume") set_int(&s->coop_volume, v, 0, 100);
+            else if (k == "mute") set_int(&s->coop_mute, v, 0, 1);
+            else if (k == "mouse") set_int(&s->coop_mouse, v, 0, 1);
+            else if (k == "mouse_sensitivity") set_hundredths(&s->coop_mouse_sens, v, 10, 500);
         }
     }
     fclose(f);
@@ -286,14 +304,21 @@ int port_settings_save(const port_settings* in, const char* path)
             "quality = %d       ; friend's video: 0 = light (540p30), 1 = balanced (720p60), 2 = high (1080p60)\n"
             "split = %d         ; host: split screen on this window too\n"
             "icon = %d          ; the Wi-Fi icon always (0: only during a session)\n"
-            "overlay_in_video = %d ; host: the icon and panel also in the friend's picture\n",
+            "overlay_in_video = %d ; host: the icon and panel also in the friend's picture\n"
+            "code = %s ; host: the pairing code the friend types (the panel makes a new one)\n"
+            "peer_code = %s ; the code of the host in peer\n"
+            "volume = %d        ; friend: the host's sound, 0..100\n"
+            "mute = %d\n"
+            "mouse = %d         ; friend: the mouse turns the camera in the co-op window\n"
+            "mouse_sensitivity = %.2f\n",
             s->scale, s->fullscreen, s->vsync, s->stretch, s->display,
             k_aa_names[s->post_aa], k_up_names[s->upscale], k_down_names[s->downscale],
             sharpen_text(s->sharpen).c_str(), s->fov, s->ultrawide,
             s->voice, s->text, s->fps_limit, s->fps_counter, s->record_thread, s->async_effects,
             s->skip_launcher, s->fullres_particles, s->aniso, s->mods_on,
             s->kbm, s->kbm_sens / 100.0, s->kbm_invert_y, s->kbm_deadzone / 100.0, s->kbm_map,
-            s->coop_port, s->coop_peer, s->coop_quality, s->coop_split, s->coop_icon, s->coop_overlay_video);
+            s->coop_port, s->coop_peer, s->coop_quality, s->coop_split, s->coop_icon, s->coop_overlay_video,
+            s->coop_code, s->coop_peer_code, s->coop_volume, s->coop_mute, s->coop_mouse, s->coop_mouse_sens / 100.0);
     const int ok = fclose(f) == 0;
 #ifdef _WIN32
     /* The CRT's rename() refuses an existing target. */

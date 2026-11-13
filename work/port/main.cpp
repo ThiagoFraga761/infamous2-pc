@@ -164,6 +164,15 @@ extern "C" int coop_call_addr(struct ppu_context* c, uint32_t addr)
     case 0x001768B8u: func_001768B8(c); break;   /* CHeroGunSkill::vf8 (gun) */
     case 0x001BADB8u: func_001BADB8(c); break;   /* open menu (record, joyid) */
     case 0x001B873Cu: func_001B873C(c); break;   /* find the CMenu of a record (record) -> r3 */
+    /* the pause per player and the HUD per player (docs/coop/SPLIT_UI.md) */
+    case 0x00084A90u: func_00084A90(c); break;   /* world clock factor (clock, slot, f1) */
+    case 0x00316C78u: func_00316C78(c); break;   /* sound pause (mgr 0xA251E0, 7) */
+    case 0x00316A9Cu: func_00316A9C(c); break;   /* sound resume (mgr 0xA251E0, 7) */
+    case 0x0042A090u: func_0042A090(c); break;   /* CDamageMeter update (meter, snap) */
+    case 0x004299ECu: func_004299EC(c); break;   /* CMagicMeter::vf80 (meter) */
+    case 0x00429CDCu: func_00429CDC(c); break;   /* CMeleeComboMeter update (meter, snap) */
+    /* P2's death as a co-op respawn (BUG_HUNT.md H1) */
+    case 0x0014BB94u: func_0014BB94(c); break;   /* CHero::vf49 damage taken */
     default: return 0;
     }
     COOP_DRAIN(c);

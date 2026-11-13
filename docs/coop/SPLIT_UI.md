@@ -1,0 +1,193 @@
+# UI por jogador: HUD, pausa e o que aparecia repetido
+
+Relato (Thiago, 12/11/2026): "o HUD não é separado; muitas coisas que eu faço, até pausar, pausa para os
+2; tá tudo repetindo". Fontes: leitura estática do `EBOOT.elf` (`work/tools/re/who.py -d`, tabela de
+vtables lida do ELF), `work/port/coop.c` e os logs `work/runs/play-20261112-*.log`. **O jogo não estava
+rodando**: nada aqui foi medido ao vivo depois da mudança. As linhas de log da seção 5 decidem o que
+falta.
+
+Marcas: **[code]** = li a instrução; **[log]** = visto num log de hoje; **[guess]** = hipótese, com o
+que decide.
+
+---
+
+## 0. Resumo
+
+1. **Por que "tudo repetindo"**: o clone sai do `CHeroSite` do herói 1, e o container dele (C2) traz
+   cópia de tudo que o container do herói (C1) tem: **79 `CUno`** (o HUD inteiro: medidores, prompts,
+   mapa, contadores), 23 `CTextBox`, 23 `CFill` (preenchimentos de tela, DOF/blur), um `CRadio`,
+   câmeras **[log: contagem de classes do site spawn, `play-20261112-195919.log`]**. Os dois HUDs eram
+   desenhados em todo quadro, um em cima do outro: as duas metades mostravam o mesmo (o último a
+   desenhar) e todo prompt/popup saía duas vezes. O `CRadio` do C2 tocava toda fala de rádio de novo.
+2. **HUD por jogador (hud2)**: o portão é o desenho por widget e por view (`CUno::vf43`, já usado pelo
+   menu2). Widget do C2 só na view do P2; widget do C1 sai da view do P2 assim que um widget da mesma
+   classe do C2 foi desenhado (o que o C2 não tiver continua nas duas). Widgets do nível (missão,
+   história) ficam nas duas. Os scripts do C2 já recebem o P2 quando pedem "o herói" (nativo 0x9AF,
+   `on_get_hero`), então o HUD do C2 segue o P2: mapa, ícones, prompts.
+3. **Medidores**: `CDamageMeter`/`CMagicMeter` leem o herói em `+0x320`; `CMeleeComboMeter` lê o global
+   `0xA011A4` **[code]**. Medidor do C2 com `+0x320` = herói 1 ou 0 passa a apontar o clone. Se o C2 não
+   tiver medidor daquela classe, o do C1 mostra o P2 nos quadros do P2 (herói trocado no update e estado
+   da barra `CAnimationMeter +0x1A0..+0x1CF` guardado por jogador, trocado a cada quadro).
+4. **Pausa por jogador**: START abre o menu 688 pelo `CHero::vf83` do herói **daquele pad** **[code]**.
+   Agora o menu de pausa (e tudo que ele abre: mapa, opções, 691) é do jogador que apertou: só na view
+   dele, só o pad dele navega, e o mundo **não para**. O mundo para (relógio slot 3 = 0 e pausa de som,
+   como a pausa do jogo) só quando os dois estão num menu que pausaria, ou quando um aperta START com o
+   menu de pausa do outro aberto ("os dois querem pausar"). `PS3RECOMP_COOP_PAUSE=global` devolve a pausa
+   clássica (global, nas duas views).
+5. **Rádio**: o `CRadio` do C2 nasce com `VOLUME` (+0xB0) = 0. O rádio toca uma vez, pelo do herói 1.
+
+---
+
+## 1. Quem lê o quê (estático)
+
+| Peça | Leitura | Marca |
+|---|---|---|
+| `CDamageMeter` update `func_0042A090(meter, snap)` (vf80 = `li r4,0; b`) | `hero = [m+0x320]`; `bar = [m+0x31C]` (`CAnimationMeter`); GOAL `bar+0x1C4` = clamp(`[0x948780]` − `hero+0x7C0`); com snap também CURRENT `+0x1C0` | code |
+| `CMagicMeter::vf80` 0x4299EC | `hero+0x1F40` (MAX_MAGIC_POINTS) e `hero+0x1F38` → `bar+0x1C0/+0x1C4` | code |
+| `CMeleeComboMeter` update `func_00429CDC` | global `0xA011A4`, `CHero::get_MAX_MELEE_COMBO`, `get_IS_MELEE_ULTRA_AVAILABLE` | code |
+| Chamada dos updates | `CLiveMeter::vf77` põe `meter+0x314` na lista de update por quadro `0xA331CC` (contagem `0xA331D0`); o sub-objeto `@0x314::vf2` = `vf80` | code |
+| `CAnimationMeter` (classe 264) | `+0x1A0` GOAL_SMOOTHING (16 B), `+0x1B0` VALUE_RANGE, `+0x1C0` CURRENT, `+0x1C4` GOAL, `+0x1C8` flag | code |
+| `CMapDisplay` | `VIEW_CENTER +0x320`, `VIEW_HEADING +0x334`, `IS_MINIMAP` = `+0x34C == 1`; centro e rumo vêm de script (setters `kind 0x12`) | code |
+| HP do herói | `MAX_HIT_POINTS +0x7BC`, HP `+0x7C0`, morto se `+0x7C0 <= [+0x7D0].x` (`get_SHOULD_BE_DEAD`) | code |
+| Pausa | `CHero::vf83`: `IS_PAUSE_ENABLED +0x1F06` e `func_0018932C([hero+0x2B4], 0x1000)` → `func_001BADB8(688, -1)` em 0x14DA38; `vt_008DED60::vf1` (0x189F74): o mesmo com o pad em `[this+4]` | code |
+| Pausa do menu | `func_001B8C94` (dentro do `CMenu::vf77` com `IS_PAUSE_MENU`): slot 3 = 0 (se `[[0xA251E0+0x10]+0x1C] <= 0`), `func_00316C78(0xA251E0, 7)`, `pad[joyid]->vf1`, `func_0018A3FC(0xA26C80,-1,0)`, fundo `[0xA08350]` vcall #75, contadores `0xA08354/58`; o inverso é `func_001B89B0` | code |
+
+---
+
+## 2. O que foi implementado (`work/port/coop.c`)
+
+### 2.1 HUD (`PS3RECOMP_COOP_HUD2`, ligado com `PUPPET=1 CLONE=1`; `=0` desliga)
+
+| Peça | Como |
+|---|---|
+| mundo do widget | `hud_world(o)`: sobe a cadeia de pais (`+0x1C`, 12 níveis); o primeiro com `[[p+0x18]+0x1C]` = C2 → 2, = C1 → 1; marca se algum é `CMenu`. Cache de 2048 entradas (objeto + vtable), zerado quando C1/C2 mudam |
+| portão | `on_uno_draw` (gancho de `CUno::vf43` 0x426A70): primeiro o dono do menu (menu2); depois, fora de menus: mundo 2 só na view do P2 (registra a vtable em `seen2`); mundo 1 fora da view do P2 se a vtable está em `seen2`. Com uma view só (sem split e sem stream), o C2 não é desenhado |
+| medidores | ganchos em 0x42A090, 0x4299EC, 0x429CDC (`on_meter`): mundo 2 → `+0x320` = clone (ou o global trocado, no combo); mundo 1 sem cópia no C2 → herói trocado quando o próximo quadro é do P2 |
+| estado por jogador | `hud_flip(next)` no fim do driver de render (`on_render_driver`): para cada medidor rastreado, guarda `bar+0x1A0..+0x1CF` do jogador atual e carrega o do próximo; volta ao P1 quando a alternância para |
+| rádio | `make_site_clone`: `CRadio` (vt 0x8E0290) do C2 com `VOLUME = 0` |
+
+### 2.2 Menus e pausa (`PS3RECOMP_COOP_MENU2`, extensão do SPLIT_MENU.md)
+
+| Peça | Como |
+|---|---|
+| entradas | `g_m2[8]`, uma por `CMenu` com dono (era 2 fixas, 690/691). Registro em `e->rec` |
+| quem abriu | `m2_opener`: gun (`t_gun_owner`), `CHero::vf83` (lr 0x14DA3C, herói em r31), `vt_008DED60::vf1` (lr 0x189FAC, pad visto por `on_pad_start` no 0x189F74), ou script de um menu com dono |
+| clone pode pausar | `on_tick_hero`: `IS_PAUSE_ENABLED` (+0x1F06) do clone = o do herói 1 |
+| menus abertos de dentro | `on_cmenu_activate`: `CMenu` ativado pelo script de um menu com dono (`PUSH_MENU`, `SWITCH_TO_MENU`, mapa/opções) ou submenu com `IS_PAUSE_MENU` vira entrada do mesmo dono, com `IS_PAUSE_MENU` zerado |
+| pad | `joyid = dono-1` também no menu de topo com `joyid -1` (antes só 0/1) |
+| outro jogador | pede o mesmo menu aberto: recusado; se é menu de pausa, vira "os dois querem pausar" (`joined`): o mundo para e o menu aparece nas duas views até fechar |
+| pausa real | `m2_pause_eval` (uma vez por quadro, thread do jogo): os dois com menu que pausaria (`IS_PAUSE_MENU` original) ou `joined` → `func_00084A90(CLOCK, 3, 0)` e `func_00316C78(0xA251E0, 7)`; ao sair, slot 3 = valor do jogo e `func_00316A9C` |
+| relógio (H6) | `on_clock_slot` só troca escrita **do menu com dono** (nativo 0x948 em lr 0x4D1C0 com `script_self` debaixo do menu, ou o slot 14 da gun do dono no menu de poderes), e troca pelo último valor que **o resto do jogo** pediu naquele slot (`g_clk_other`), não por 1.0. Toda outra escrita passa e vira esse valor. Ao fechar o último menu, os slots trocados recebem de volta o valor do jogo |
+| clássico | `PS3RECOMP_COOP_PAUSE=global`: só 690/691 têm dono; o resto é do jogo |
+
+### 2.3 Itens do BUG_HUNT.md resolvidos aqui
+
+| Item | Mudança |
+|---|---|
+| H1 morte do P2 | ganchos: `func_0016D36C` (estado da gun) com estado 17 no clone → recusado; `func_003454E8` (DIE_IMMEDIATE) no clone → recusado; `CHero::vf49` (0x14BB94) no clone roda o corpo e, com HP no limiar, põe o P2 "caído". Caído: HP = máximo, sem dano, e após `PS3RECOMP_COOP_RESPAWN_MS` (2000) volta ao lado do P1 (`place_clone`). Piso de HP também por quadro (`clone_down_tick`) |
+| H2 | `on_claim_pad` bloqueia só `r4 == 0`; a liberação (-1) passa |
+| H3 | `clone_forget` (reset de mundo) guarda v2/cam2/C2 para `coop_teardown` no próximo tick da thread do jogo: `set_joyid(v2,-1)` (ou lista do pad 1 esvaziada se v2 sumiu), devolve o +1 de ref, UNSPAWN de cam2 e v2. Já no reset, o sujeito do cam2 vira 0 (não aponta o clone morto) |
+| H4 | `hero_swap_call`: troca do global só na thread do jogo, restaura só se a chamada não mexeu (ou deixou o clone); `on_get_hero`, `swap_owner_call` e o medidor de combo usam |
+| H5 | clone sem vtable num mundo que segue: `clone_forget` + co-op desligado até o próximo mundo (sem segundo clone) |
+| H6 | ver relógio acima |
+| M1 | `clone_forget` põe o loadout do P1 de volta em S antes de tudo |
+| M2 | `coop_teardown` solta a ref do C2 (`func_001B2624`, ref em `+0xC`) se a vtable ainda é a do spawn e a ref é plausível; `SITE_OUT` zerado |
+| M3 | `place_clone` guarda e devolve `t_in_puppet` |
+| M4 | `ok()` e vtable do clone antes de ler `+0x378`/`+0x34` |
+| L2 | `g_pairs_dropped` zera no reset |
+
+Infra: PROBES novos `0x00189F74`, `0x0042A090`, `0x004299EC`, `0x00429CDC`, `0x0016D36C`,
+`0x003454E8` (o 0x14BB94 já estava). `coop_call_addr` ganhou `0x00084A90`, `0x00316C78`, `0x00316A9C`,
+`0x0042A090`, `0x004299EC`, `0x00429CDC`, `0x0014BB94`. O observador de dano do BLEED virou parte do
+`on_hero_damage`. Relift: `python3 tools/ppu_native_entries.py --recomp src/recomp` (mudou
+`ppu_recomp_000/001/002.cpp`).
+
+---
+
+## 3. Dono de cada coisa (auditoria)
+
+| Coisa | Dono | Rota agora |
+|---|---|---|
+| vida, energia, combo | jogador | C2 → P2; C1 → P1 (ou troca por quadro se o C2 não tiver) |
+| ícones de poder, mapa, prompts "aperte X", `CControlPrompt` | jogador | cópia do C2 na view do P2 (scripts do C2 recebem o P2), cópia do C1 na do P1 |
+| contadores (`CUiCounter`: XP, fragmentos), karma | global (save único) | o do C2 e o do C1 mostram o mesmo valor; cada um na sua view |
+| texto de missão, `CMissionStamp`, `CBriefingBox`, `CDialogBox` do nível | história | fora dos containers: nas duas views |
+| menu de poderes 690/691 | quem abriu | menu2 (SPLIT_MENU.md) |
+| pausa 688 e o que abre | quem apertou START | menu2/pausa acima |
+| rádio `CRadio` | global | só o do C1 toca |
+| preenchimento de tela `CFill` (vermelho de dano, DOF, blur, fundo de pausa) | jogador | **não roteado** (não é `CUno`; vira pós-processo global) |
+| tremor de câmera | jogador | cada câmera é própria (v1/v2); tremor por câmera **[guess]** |
+| vibração | jogador | `cellPad` por porta; não mexido **[guess]**: o pad de cada herói |
+
+---
+
+## 4. Como rodar
+
+```
+cd ~/Documentos/ps3infamou/work
+PS3RECOMP_COOP_VIEW2=1 PS3RECOMP_COOP_SPLIT=1 ./coop-stream.sh
+```
+
+Teste (5 min): (a) cada metade com a vida/energia do seu herói (P2 leva dano, só a barra de baixo cai);
+(b) nenhum prompt duplicado; (c) P1 aperta START: menu só em cima, P2 continua andando, o pad 1 não mexe
+no menu; (d) P2 aperta START com o menu do P1 aberto: o mundo para até o P1 fechar; (e) P1 no menu de
+pausa e P2 no 691: o mundo para; um sai, volta a andar; (f) P2 cai de um prédio ou morre para inimigos:
+2 s depois aparece ao lado do P1, o mundo **não** recarrega; (g) morte do P1 (reload de verdade): split
+volta sozinho no mundo novo.
+
+## 5. Linhas esperadas no log
+
+```
+[coop] menu2: pause split: START opens the pause menu in the presser's view only and the world goes on; ...
+[coop] hud2: on (P2's HUD only in P2's view, hero 1's out of it where P2 has its own; two views)
+[coop] site: 1 CRadio of the clone's container muted (VOLUME 0): the radio is heard once, from hero 1's
+[coop] hud2: P2's HUD draws a vt 0x008EFFF8 widget (0x........): hero 1's copies of it now only in P1's view
+[coop] hud2: P2's meter 0x........ (vt 0x008EFFF8) read hero 1: now reads P2
+[coop] hud2: draws/10s kept out of P1's view 2400 (P2's HUD), out of P2's view 2100 (P1's HUD) | P2 widget classes 9 | meters on frame swap 0, swapped updates 0
+[coop] menu2: P1 opened menu 688 0x........ (hero START, lr 0x0014DA3C) | ... | IS_PAUSE_MENU 1 (cleared) ... | joyid 0 -> 0 | open 1 | clock scale 1.000 ...
+[coop] menu2: CMenu 693 0x........ opened from menu 688 of P1: P1's too (IS_PAUSE_MENU 1, cleared)
+[coop] menu2: P2 asked for menu 688 that P1 has open: both want the pause, the world stops until it closes
+[coop] menu2: both players asked for the pause: world and sound paused | clock slot 3 0.000, scale 0.000
+[coop] menu2: a player left the menus: world and sound run again | clock slot 3 1.000, scale 1.000
+[coop] menu2: clock slot 11 0.000 -> 1.000 (menu 691 of P2 asked; the rest of the game's value) lr=0x0004D1C0
+[coop] menu2: clock slot 11 back to the game's 1.000 (was 0.000)
+[coop] P2's gun asked for state 17 (death) lr=0x........, hit points 0.0: refused
+[coop] P2 down (hit points, lr=0x........): hit points 0.0 / 100.0 (dead at 0.0) -> refilled, respawn beside P1 in 2000 ms (downs 1)
+[coop] P2 respawned beside P1 (hit points) at (...), hit points 100.0
+[coop] teardown (new world): v2 0x........ off pad 1 (pad1 views now 0x00000000), cam2 unspawned, v2 unspawned, C2 0x........ released (ref 1 -> 0)
+```
+
+## 6. O que cada linha decide
+
+| Linha / ausência | Leitura |
+|---|---|
+| nenhum `hud2: P2's HUD draws` | os widgets do C2 não passam no `vf43` ou não são achados por `[[p+0x18]+0x1C]`: logar `hud_world` de 20 widgets desenhados |
+| `meters on frame swap` > 0 | o C2 não tem aquele medidor: a troca por quadro está valendo; olhar se a barra treme |
+| HUD do P1 ainda na metade do P2 | a classe não tem cópia desenhada no C2 (`P2 widget classes` baixo) |
+| `P1 opened menu 688` sem `(cleared)` | o 688 não tem `IS_PAUSE_MENU`: a pausa vem de outro lugar (slot 11 por script?): ver `clock slot` |
+| herói do dono anda enquanto navega no menu | o foco do pad (`func_001BA658`) não bloqueia a leitura do herói; ver lacuna 7 |
+| `P2 down` seguido de `CHero ctor again` | a morte reinicia o mundo por outro caminho (script do nível checando SHOULD_BE_DEAD, ou evento): ver lacuna 7 |
+| `refused` de estado 17 com HP alto | 17 não é só morte: reduzir para "HP no limiar" no `on_gun_state` |
+| `teardown ... not released` | a ref do C2 não estava onde se pensava; o vazamento continua (um container por mundo) |
+
+## 7. Lacunas
+
+- **Medido nada** depois da mudança. Tudo em "como" é código; o efeito é **[guess]** até as linhas acima.
+- **`CFill`** (vermelho de dano, DOF, blur, fundo de pausa) não é `CUno` e não passa no `vf43`: o do C2
+  ainda aparece nas duas metades quando o P2 leva dano. Caminho: achar onde o `CFill` acumula no estado
+  de pós-processo e manter um por view (salvar/trocar no driver, como o `hud_flip`).
+- **Fundo de pausa / esconder HUD na pausa**: com `IS_PAUSE_MENU` zerado não há desfoque nem HUD
+  escondido na view do dono (o mesmo do SPLIT_MENU.md).
+- **Herói do dono com o menu aberto**: sem a pausa, se o foco do pad não barra a leitura do herói, o
+  herói do dono anda com o direcional do menu. Remédio, se aparecer: zerar o pad lido pelo herói dono
+  (`[hero+0x2B4]`) enquanto o menu dele está aberto.
+- **Morte do P2**: coberto o que passa por estado 17, DIE_IMMEDIATE e HP. Um script de nível que
+  reinicia ao ver o herói morto, ou um evento de morte instantânea que não passe por esses caminhos,
+  ainda reinicia o mundo.
+- **Um menu por registro**: os dois não podem estar no mesmo menu (688) ao mesmo tempo; o segundo vira
+  "os dois querem pausar".
+- **Minimapa**: só fica certo se o `CMapDisplay` do C2 existir e o script dele pedir "o herói" (recebe o
+  P2). Se não, o do C1 continua nas duas metades (não há troca por quadro para o mapa).
+- **Vibração**: não auditada no código; cada herói lê o próprio pad, então o motor deve ser o do pad
+  dele **[guess]**.
+- **`coop_teardown`** usa UNSPAWN em v2/cam2 fora da lista de render (A4 zerou `+0x2CA`); não testado.
