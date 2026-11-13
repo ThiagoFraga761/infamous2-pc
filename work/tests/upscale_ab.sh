@@ -26,7 +26,9 @@ VARIANTS=("$@")
 [ ${#VARIANTS[@]} -eq 0 ] && VARIANTS=(base fsr1q fsr2n fsr2q fsr2p mv1 mv2 hud)
 
 wait_slot() {
-    while pgrep -f "work/[p]lay.sh" >/dev/null || [ "$(pgrep -x MyGameRecomp | wc -l)" -ge 2 ]; do sleep 5; done
+    # ...and a machine quiet enough that the game reaches the world in time.
+    while pgrep -f "work/[p]lay.sh" >/dev/null || [ "$(pgrep -x MyGameRecomp | wc -l)" -ge 2 ] ||
+          [ "$(awk '{print int($1)}' /proc/loadavg)" -ge "${MAX_LOAD:-9}" ]; do sleep 5; done
 }
 
 run_one() {   # variant, then NAME=value...
