@@ -128,8 +128,9 @@ if(INFAMOUS_MOD_UPSCALE AND PS3RECOMP_RSX_VULKAN)
     file(STRINGS "${PORT_DIR}/settings.h" _ups_api REGEX "port_mod_opt_set")
     if(_ups_api)
         target_sources(infamous_upscale PRIVATE "${_ups}/upscale_ui.cpp")
-        set_property(SOURCE "${PORT_DIR}/settings.cpp" "${PORT_DIR}/ui.cpp" APPEND PROPERTY
-                     COMPILE_DEFINITIONS INFAMOUS_MOD_UPSCALE=1)
+        # Not in settings_test, which builds settings.cpp without the mod.
+        set_property(SOURCE "${PORT_DIR}/settings.cpp" "${PORT_DIR}/ui.cpp" APPEND PROPERTY COMPILE_DEFINITIONS
+                     "$<$<NOT:$<STREQUAL:$<TARGET_PROPERTY:NAME>,settings_test>>:INFAMOUS_MOD_UPSCALE=1>")
     endif()
     target_include_directories(infamous_upscale PRIVATE ${PORT_INCLUDES} "${_ups}" "${PS3RECOMP_VULKAN_INCLUDE_DIR}"
                                "${PS3RECOMP_DIR}/libs/thirdparty/imgui")
