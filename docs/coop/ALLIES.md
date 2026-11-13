@@ -422,7 +422,7 @@ Defeitos que sobram:
   nos quadros os passos aparecem pouco.
 - ~~o Amp do Cole continua visível nas costas~~: resolvido em 10.7.
 - o corpo usa as proporções do Cole (o `ROOT_SCALE` 1,11 vem do clone pai).
-- só Zeke (`zeke_militia`) foi testado; Kuo e Nix usam o mesmo código e o mesmo tipo de rig (2.4).
+- ~~só Zeke testado~~: Kuo e Nix em 10.10.
 
 ### 10.5 Variáveis novas (testes)
 
@@ -543,3 +543,19 @@ parece alta pela perspectiva). Se as árvores não baterem (outro rig), cai no m
 
 Sobra: as pernas do NPC não têm junta de skin além de quadril e pés, então não dobram joelho; os dedos não
 mexem; a cabeça não vira (anda com o peito).
+
+### 10.10 Kuo e Nix [testado]
+
+Mesmo harness (`/tmp` local, tela dividida, P2 anda, pula e vira; uma instância, ~80 quadros/5 s por vista
+com outras 2 rodando). Nos dois as árvores batem com a do NPC (mapa por cadeia), nenhum travamento,
+nenhum crash:
+
+| Aliado | Pacote | Juntas | `ROOT_SCALE` | Braço T->A | Screenshot |
+|---|---|---|---|---|---|
+| Zeke | `zeke_militia` | 89 | 0,80 | 23° | `runs/allyanim_zeke_135301_736657/zeke_chain_p1view.png` |
+| Kuo | `kuo_conduit` | 89 | 0,96 | 55° | `runs/allyanim_kuo_135531_753252/kuo_walk.png` |
+| Nix | `nix` | 89 | 1,00 | 25° | `runs/allyanim_nix_135655_767130/nix_walk.png` |
+
+A Kuo tem o braço quase horizontal no bind (-0,17 em z); com 55° de correção em volta do ombro ele ainda
+sai um pouco aberto e com o punho dobrado (a clavícula, 14/42, não gira junto). Ninguém dobra o joelho
+(10.9).
