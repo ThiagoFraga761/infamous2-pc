@@ -179,6 +179,7 @@ extern "C" int coop_call_addr(struct ppu_context* c, uint32_t addr)
     case 0x0014BB94u: func_0014BB94(c); break;   /* CHero::vf49 damage taken */
     /* a stale menu focus on a pad (coop.c focus_sweep) */
     case 0x0018A1C0u: func_0018A1C0(c); break;   /* pad focus slot (pad, priority, holder) + recompute */
+    case 0x0028A380u: func_0028A380(c); break;   /* ping targets' distances (sys) */
     /* P2 as an ally (coop_ally.c, docs/coop/ALLIES.md): the character-pack slot queue and the proxy registry */
     case 0x0007F154u: func_0007F154(c); break;   /* catalog index (char mgr 0x9BF8B0, symbol) -> r3 */
     case 0x00307D6Cu: func_00307D6C(c); break;   /* slot spec ctor (spec, kind) */
@@ -187,6 +188,8 @@ extern "C" int coop_call_addr(struct ppu_context* c, uint32_t addr)
     case 0x003086C4u: func_003086C4(c); break;   /* withdraw (queue, spec) */
     case 0x003082A4u: func_003082A4(c); break;   /* spec fully loaded (spec) -> r3 */
     case 0x000AAFB4u: func_000AAFB4(c); break;   /* proxy file by id (0x9C0100, preferred pack, id) -> holder */
+    case 0x00158A3Cu: func_00158A3C(c); break;   /* CHeroSite: set skin by file id and reload (site, id) */
+    case 0x00422AA0u: func_00422AA0(c); break;   /* unlock check (0xABB170, id) -> r3 byte */
     default: return 0;
     }
     COOP_DRAIN(c);

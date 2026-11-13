@@ -373,3 +373,53 @@ anterior à guarda.
   densos alternando as metades.
 
 Ainda aberto: o mapa pelo SELECT do P1 abre o 703 com pausa global (não passa pelo menu2).
+
+---
+
+## 11. Mapa do SELECT, origem do ping, destrava (13/11, madrugada)
+
+Execuções uma por vez, com no máximo 2 jogos na máquina. Uma rodada anterior com 3 em paralelo é
+descartada: as três caíram na mesma pasta `coopui_HHMMSS` e o log ficou misturado. A pasta agora leva o
+caso e o PID: `coopui_<caso>_<hora>_<pid>`.
+
+### 11.1 Mapa do P1 (menu 703) com pausa global
+
+**[log: runs/coopui_025532]** O SELECT abre o 703 por `vf75` sem passar pelo `func_001BADB8` e sem
+script; com `IS_PAUSE_MENU` 1, o mundo parava para os dois. Agora um `CMenu` que pausaria, aberto fora
+do menu2 durante o co-op, vira do jogador que tem botão apertado no pad (`+0x1C`): só um dos dois pads →
+dono; os dois ou nenhum → fica com o jogo, com uma linha. Resultado em `runs/coopui_map_032525_3322991`
+**[log]**:
+- `pausing CMenu 703 ... with P1's pad down: P1's`;
+- o mundo segue (ticks 106-143/2s) e o P2 anda 3599 cm com o mapa do P1 aberto;
+- o mapa sai da metade do P2 (`-> skipped` em v2);
+- CIRCLE e um segundo SELECT fecham.
+
+### 11.2 Pulso de eletricidade
+
+**[code]** O update do ping (`vt_008E23C0::vf2`, 0x28AAA4) acende um alvo quando a onda, que cresce com
+a idade do pulso, alcança a distância guardada no alvo; ao acender, chama o `vf2` do objeto. A distância
+é medida por `func_0028A380`, a cada 432 ticks, a partir de `func_0028FC60(0)`: o `Po` no slot 0 do foco
+do pad 0, ou seja, sempre o P1. Por isso o pulso do P2 acendia as fontes em volta do P1.
+
+Correção: com o pulso mais novo sendo do P2, a medida roda com o herói do P2 no slot 0 do pad 0 durante
+a chamada. O slot é só lido ali (`func_00189DC8`) e volta logo depois. A troca de dono força uma nova
+medida. **[log: runs/coopui_ping_*]** `ping: P2 pulsed` seguido de `targets measured from P2`. O efeito
+visual da origem não foi confirmado em print: no harness o P2 fica ao lado do P1.
+
+**Por view: não feito.** Os alvos acesos são estado do mundo (o `vf2` de cada objeto), desenhados para
+qualquer câmera. Esconder na outra metade exige filtrar o desenho desses objetos (efeitos e partículas,
+que não passam pelo `CUno::vf43`) por view.
+
+### 11.3 Destrava
+
+Não há sinal limpo de "parede" lido até agora. Voltou para 6 s com chão (`+0x390` != 0) e 3 s sem chão,
+que é o caso do corpo enterrado. No harness o P2 anda reto até a mesma parede (-50609,-16250) e fica lá:
+com caminhadas de 6 s ou menos o destrava não dispara mais nesse ponto **[log: runs/coopui_pause_*]**.
+
+### 11.4 Regressão
+
+`runs/coopui_pause_*` **[log]**:
+- pausa do P2 só na metade dele, CIRCLE fecha e o P2 anda depois;
+- os dois pausam → mundo para (0 ticks); P1 fecha → volta (134).
+
+`runs/coopui_ping_*` **[log]**: menu de poderes do P2 e do P1 fecham ao soltar (2184 / 2160 ms).

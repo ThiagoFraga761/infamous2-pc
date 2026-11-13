@@ -1076,6 +1076,44 @@ static void ping_claim(const uint32_t* before, int p)
         }
     }
 }
+/* func_0028A380(sys) [code]: every 432 ticks ([sys+0x18] = next time) it measures every ping target's
+ * distance from func_0028FC60(0) = the Po in pad 0's focus slot 0, i.e. P1, and the wave (radius growing
+ * with the pulse's age, vt_008E23C0::vf2 0x28AAA4) lights a target when it reaches that distance. So P2's
+ * pulse lit the sources around P1. While the newest live pulse is P2's, the measure runs with P2 in pad
+ * 0's slot 0 for the length of the call (only read there, func_00189DC8; put back after), and a change of
+ * owner forces a re-measure ([sys+0x18] = 0). */
+static int g_ping_from;           /* the player the cached distances were measured from */
+static int ping_newest_owner(void)
+{
+    int best = 0; uint32_t bt = 0;
+    for (int i = 0; i < 4; i++) {
+        const uint32_t v = rd32(PING_SYS + 8 + 4 * i);
+        if (v == PING_FREE || v != g_ping_val[i] || !g_ping_own[i]) continue;
+        if (!best || (int32_t)(v - bt) > 0) { best = g_ping_own[i]; bt = v; }
+    }
+    return best ? best : 1;
+}
+static __thread int t_in_ping;
+static uint32_t g_ping_swaps;
+static int on_ping_measure(ppu_context* x)
+{
+    if (t_in_ping || !g_puppet_ref || (uint32_t)x->gpr[3] != PING_SYS || coop_tid() != g_game_tid) return 0;
+    const int want = ping_newest_owner();
+    if (want != g_ping_from) { wr32(PING_SYS + 0x18, 0); g_ping_from = want; }
+    const uint32_t a0 = rd32(PAD0 + 0x610), a1 = rd32(PAD1 + 0x610);
+    const uint32_t s1 = ok(a1, 4) ? rd32(a1) : 0;
+    if (want != 2 || !ok(a0, 4) || s1 != g_puppet_ref + 0x2B0u) return 0;   /* P2's hero must hold pad 1's slot 0 */
+    const uint32_t s0 = rd32(a0);
+    const uint64_t lr = x->lr;
+    wr32(a0, s1);
+    t_in_ping = 1; const int ran = coop_call_addr(x, 0x0028A380u); t_in_ping = 0;
+    if (rd32(a0) == s1) wr32(a0, s0);
+    if (!ran) return 0;
+    x->lr = lr;
+    if (g_ping_swaps++ < 4) fprintf(stderr, "[coop] ping: targets measured from P2 (newest pulse is P2's)\n");
+    return 1;
+}
+
 /* M1 + M4: CHeroGunSkill::vf8 (0x1768B8), r3 = gun, [gun+0x1C] = its hero */
 static int on_gun_tick(ppu_context* x)
 {
@@ -1251,7 +1289,7 @@ static int on_menu_open(ppu_context* x)
  * an entry of the same owner. */
 /* every CMenu activation (vf77) and deactivation (vf78) while a clone exists, 160 lines: which menu is
  * the visible pause page, who opens and closes it, on which pad */
-static uint32_t g_mtrace_n;
+static uint32_t g_mtrace_n; static uint32_t g_m2_pad_unsure;
 static void menu_trace(const char* what, ppu_context* x, uint32_t m)
 {
     if (!g_puppet_ref || g_mtrace_n >= 160 || !is_cmenu(m)) return;
@@ -1276,7 +1314,22 @@ static int on_cmenu_activate(ppu_context* x)
         int j = m2_entry_of(m), owner = 0;
         if (j >= 0) { if (vm_base[m + 0x350]) owner = g_m2[j].owner; }
         else if (g_pause2_on && (j = m2_entry_of(script_self())) >= 0) owner = g_m2[j].owner;
-        if (owner) {
+        /* a pausing CMenu opened outside menu2 (P1's SELECT map 703: vf75 from no script, the global pause
+         * [measured: runs/coopui_025532]): the player whose pad has a button down owns it */
+        int pad_owner = 0;
+        if (!owner && j < 0 && g_pause2_on && g_puppet_ref && vm_base[m + 0x350]) {
+            const uint32_t b0 = rd32(PAD0 + 0x1C), b1 = rd32(PAD1 + 0x1C);
+            pad_owner = b0 && !b1 ? 1 : b1 && !b0 ? 2 : 0;
+            if (!pad_owner && g_m2_pad_unsure++ < 8)
+                fprintf(stderr, "[coop] menu2: pausing CMenu %d 0x%08X opened outside menu2, pads +1C 0x%08X / 0x%08X: owner unclear, left to the game\n", menu_record(m), m, b0, b1);
+        }
+        if (pad_owner) {
+            if ((i = m2_new(m, pad_owner, menu_record(m))) < 0) return 0;
+            g_m2[i].adopted = 1;
+            m2_unpause(&g_m2[i]);
+            fprintf(stderr, "[coop] menu2: pausing CMenu %d 0x%08X opened outside menu2 with P%d's pad down: P%d's (IS_PAUSE_MENU %u, cleared)\n",
+                    g_m2[i].rec, m, pad_owner, pad_owner, g_m2[i].pause_saved);
+        } else if (owner) {
             const int from = g_m2[j].rec;
             if ((i = m2_new(m, owner, menu_record(m))) < 0) return 0;
             g_m2[i].adopted = 1;
@@ -1878,11 +1931,11 @@ static void clone_down_tick(ppu_context* c, uint32_t hero, uint32_t cl)
             g_down_why ? g_down_why : "?", rdpos(cl, 0), rdpos(cl, 1), rdpos(cl, 2), rdf(cl + 0x7C0));
     g_down_ms = 0;
 }
-/* P2 pushes the stick and goes nowhere: PS3RECOMP_COOP_UNSTICK_MS (4000; 0 = off) of a pushed stick
+/* P2 pushes the stick and goes nowhere: PS3RECOMP_COOP_UNSTICK_MS (6000; half that with no ground under it, +0x390 = 0; 0 = off) of a pushed stick
  * (gaps under 1 s forgiven) with the clone within 50 cm of where it was -> beside P1. The log names
  * the pad the clone reads (+2B4) and pad 1's focus, so a stolen focus (focus_sweep's case) shows apart
  * from a body stuck in the ground (z -23 below a z 16 floor, /tmp/coop_host_live.log 12/11). */
-static int g_unstick_ms = 4000;
+static int g_unstick_ms = 6000;
 static uint32_t g_us_t0, g_us_last; static float g_us_x, g_us_y; static uint32_t g_unsticks;
 static void clone_unstick_tick(ppu_context* c, uint32_t hero, uint32_t cl)
 {
@@ -1895,13 +1948,17 @@ static void clone_unstick_tick(ppu_context* c, uint32_t hero, uint32_t cl)
         g_us_t0 = now; g_us_last = now; g_us_x = x; g_us_y = y; return;
     }
     g_us_last = now;
-    if (now - g_us_t0 < (uint32_t)g_unstick_ms) return;
+    /* 4 s let the harness's straight walk into a wall teleport P2 [measured: runs/coopui_000858]; a body in
+     * the ground (the 12/11 z -23 case) has no ground object: that one goes after half the time */
+    const int grounded = rd32(cl + 0x390) != 0;
+    if (now - g_us_t0 < (uint32_t)(grounded ? g_unstick_ms : g_unstick_ms / 2)) return;
     const float z = rdpos(cl, 2);
+    const uint32_t held = now - g_us_t0;
     place_clone(c, hero, cl, 250.0f);
     g_us_t0 = 0;
     if (g_unsticks++ < 16)
-        fprintf(stderr, "[coop] P2 stuck: stick %.2f,%.2f for %d ms at (%.0f,%.0f,%.0f) without moving | clone +2B4 0x%08X pad1 focus 0x%08X slot4 0x%08X -> beside P1 at (%.0f,%.0f,%.0f)\n",
-                sx, sy, g_unstick_ms, x, y, z, rd32(cl + 0x2B4), rd32(PAD1 + 0x600), pad_slot(1, 4), rdpos(cl, 0), rdpos(cl, 1), rdpos(cl, 2));
+        fprintf(stderr, "[coop] P2 stuck: stick %.2f,%.2f for %u ms at (%.0f,%.0f,%.0f) without moving (%s) | clone +2B4 0x%08X pad1 focus 0x%08X slot4 0x%08X -> beside P1 at (%.0f,%.0f,%.0f)\n",
+                sx, sy, held, x, y, z, grounded ? "on ground" : "no ground", rd32(cl + 0x2B4), rd32(PAD1 + 0x600), pad_slot(1, 4), rdpos(cl, 0), rdpos(cl, 1), rdpos(cl, 2));
 }
 static void clone_wake_if_moving(ppu_context* c, uint32_t cl)
 {
@@ -2191,6 +2248,7 @@ __attribute__((constructor)) static void coop_register(void)
           ppu_native_register(0x001BA9D8u, on_cmenu_activate);
           ppu_native_register(0x001BABD0u, on_cmenu_deactivate);
           ppu_native_register(0x001BAE80u, on_cmenu_deact78);
+          ppu_native_register(0x0028A380u, on_ping_measure);
           if (g_pause2_on) ppu_native_register(0x00189F74u, on_pad_start);
           fprintf(stderr, "[coop] menu2: on (power menus 690/691%s per player: owner's pad, the owner's menu clock writes get the game's value (slots 0x%05X), own loadout %s, skipped in the other view %s)\n",
                   g_pause2_on ? ", pause 688 and what they open" : "", g_m2_slot_mask, g_m2_loadout_on ? "on" : "off", g_m2_hide_on ? "on" : "off");

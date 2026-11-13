@@ -10,10 +10,10 @@ set -u
 # (work/play.sh), and holds the perf lock shared so FPS measurements wait for it (and it for them).
 if pgrep -f "work/[p]lay.sh" >/dev/null; then echo "coop_ui_test: the player's game is running, not starting" >&2; exit 2; fi
 if [ -z "${COOP_UI_LOCKED:-}" ]; then COOP_UI_LOCKED=1 exec flock -s /tmp/infamous-perf.lock "$0" "$@"; fi
-while [ "$(pgrep -x MyGameRecomp | wc -l)" -ge 3 ]; do sleep 10; done
+while [ "$(pgrep -x MyGameRecomp | wc -l)" -ge 2 ]; do sleep 10; done   # at most 2 games on the machine, one per agent
 WORK=/home/th/Documentos/ps3infamou/work
 SRC=${SRC:-/home/th/Documentos/ps3infamou/gamedata/dev_hdd0/home/00000001/savedata}
-OUT=$WORK/runs/coopui_$(date +%H%M%S); mkdir -p "$OUT/save" "$OUT/shots"
+OUT=$WORK/runs/coopui_${CASES:-pause}_$(date +%H%M%S)_$$; mkdir -p "$OUT/save" "$OUT/shots"
 cp -a "$SRC/." "$OUT/save/"
 P1=$OUT/p1.txt; P2=$OUT/p2.txt; : > "$P1"; : > "$P2"
 LOG=$OUT/game.log; STEPS=$OUT/steps.txt; : > "$STEPS"
@@ -33,7 +33,14 @@ walk() { echo "LY=0" > "$1"; sleep "$2"; : > "$1"; }
 for _ in $(seq 1 360); do grep -q "view2: start" "$LOG" && break; kill -0 $TPID 2>/dev/null || break; sleep 1; done
 grep -q "view2: start" "$LOG" || { echo "no view2 start" >> "$STEPS"; wait $TPID; exit 1; }
 sleep 12
-if [ "${CASES:-pause}" = ping ]; then
+if [ "${CASES:-pause}" = map ]; then
+# P1's SELECT map (menu 703, a global pause before): P1's own now, P2 keeps playing; then P2's
+step "P1 SELECT (map)";                  press "$P1" SELECT 0.4; sleep 4
+step "P2 walks while P1 is in the map";  walk "$P2" 5; sleep 1
+step "P1 CIRCLE (close map)";            press "$P1" CIRCLE 0.4; sleep 4
+step "P1 SELECT again / SELECT closes?"; press "$P1" SELECT 0.4; sleep 3; press "$P1" SELECT 0.4; sleep 3
+step "P2 walks at the end";              walk "$P2" 5; sleep 1
+elif [ "${CASES:-pause}" = ping ]; then
 # P2's power menu (LEFT held) and walk; then a ping by each player with shots 1 s apart (SHOT_EVERY odd: the
 # shots alternate between the halves)
 step "P2 holds LEFT 2 s";                echo "LEFT" > "$P2"; sleep 2; : > "$P2"; sleep 3

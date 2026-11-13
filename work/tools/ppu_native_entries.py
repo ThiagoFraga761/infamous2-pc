@@ -106,6 +106,7 @@ PROBES = [
     0x003454E8,     # CStep::DIE_IMMEDIATE body (co-op H1)
     0x001BABD0,     # CMenu::vf76 deactivate (co-op menu2: who closes an owned menu, docs/coop/SPLIT_UI.md)
     0x001BAE80,     # CMenu::vf78 deactivated (co-op menu2: the pause page's lifetime, docs/coop/SPLIT_UI.md)
+    0x0028A380,     # ping targets' distances from pad 0's Po (co-op: P2's ping measured from P2, docs/coop/SPLIT_UI.md)
 ]
 
 # func_00314BC8's inner loop, ~85% of the function and ~5% of the main thread
