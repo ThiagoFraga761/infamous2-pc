@@ -110,8 +110,14 @@ Ordem tentada (o primeiro que abre fica): Linux `h264_vaapi`, `h264_nvenc`, `h26
 CBR (VBV de 2 quadros), GOP longo (10 s) e IDR quando o amigo pede. O tamanho do quadro mudou ->
 encoder reaberto.
 
-Decoder: `h264` do libavcodec, threads por fatia (threads por quadro atrasariam), software por
-padrão; `PS3RECOMP_COOP_VDEC=hw` tenta VAAPI / D3D11VA / VideoToolbox.
+`h264_vaapi` manda 4 fatias por quadro (`PS3RECOMP_COOP_VSLICES`): com 1 o decoder do amigo
+usava uma thread só ([PERF_COOP.md](PERF_COOP.md)).
+
+Decoder: `h264` do libavcodec, threads por fatia (threads por quadro atrasariam), sem
+`FLAG2_FAST` (com fatias ele pula o deblocking entre elas e a imagem deriva). GPU primeiro
+(VAAPI / D3D11VA / VideoToolbox), software se a GPU não abrir, não aceitar o stream ou falhar 3
+vezes seguidas; `PS3RECOMP_COOP_VDEC=sw` força software. O quadro fica em 4:2:0 até a tela: o
+presenter usa textura YUV do SDL em BT.601 (a GPU converte).
 
 ## Variáveis
 
@@ -128,7 +134,9 @@ padrão; `PS3RECOMP_COOP_VDEC=hw` tenta VAAPI / D3D11VA / VideoToolbox.
 | `PS3RECOMP_COOP_VPACE` | 1 | 0 manda o quadro inteiro de uma vez |
 | `PS3RECOMP_COOP_VGOP_S` | 10 | IDR periódico mínimo, em segundos |
 | `PS3RECOMP_COOP_VJITTER_MS` | 1 intervalo de quadro (8..40) | quanto o cliente espera por um quadro incompleto |
-| `PS3RECOMP_COOP_VDEC=hw` | software | decodificação em hardware no cliente |
+| `PS3RECOMP_COOP_VDEC` | GPU, software de reserva | `sw`: só software no cliente |
+| `PS3RECOMP_COOP_VSLICES` | 4 | fatias por quadro no `h264_vaapi` (1: uma) |
+| `PS3RECOMP_COOP_VTEX=rgba` | YUV | presenter converte para RGBA na CPU (caminho antigo) |
 | `PS3RECOMP_COOP_VSYNC=1` | 0 | vsync na janela do cliente (+ até 1 quadro de atraso) |
 | `PS3RECOMP_COOP_VLOG=1` | — | deixa o log do FFmpeg no nível normal |
 

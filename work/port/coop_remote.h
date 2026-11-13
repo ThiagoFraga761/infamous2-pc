@@ -112,6 +112,10 @@ void cv_get_stats(cv_stats* out);
  * up, 0 when none, -1 when there is no window. Events stay the caller's: it keeps polling SDL
  * (SDL_QUIT, the controller) as it does. cv_present_window() is the SDL_Window*, NULL before. */
 int   cv_present_frame(void);
+/* Blocks until the decoder has a frame cv_present_frame has not shown yet, at most timeout_ms:
+ * 1 when there is one. The main loop waits here instead of sleeping, so a frame goes up as soon
+ * as it is decoded. */
+int   cv_present_wait(int timeout_ms);
 void  cv_present_close(void);
 void* cv_present_window(void);
 /* Drawn over the frame each cv_present_frame, before SDL_RenderPresent (the session's overlay):

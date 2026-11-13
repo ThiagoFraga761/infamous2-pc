@@ -518,7 +518,10 @@ int port_coop_join_main(int argc, char** argv, const char* addr)
             if (++no_window == 200) { fprintf(stderr, "[coop join] the video presenter has no window: giving up\n"); quit = true; }
         } else no_window = 0;
         if (!g.win && r >= 0) g.win = (SDL_Window*)cv_present_window();
-        if (r != 1) SDL_Delay(4);   /* the 120 Hz input sender runs on its own thread */
+        /* no new frame: wait for the decoder rather than sleep, so the next one goes up as soon as
+         * it is out (a 4 ms sleep added 0..4 ms); the 120 Hz input sender runs on its own thread */
+        if (r == 0) cv_present_wait(4);
+        else if (r < 0) SDL_Delay(4);
 #else
         (void)no_window;
         int ow = 0, oh = 0;

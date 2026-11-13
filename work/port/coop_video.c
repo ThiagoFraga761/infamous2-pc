@@ -8,8 +8,9 @@
  *         paced -> UDP. A second thread answers the client: NACKs (resend from the last 8 frames),
  *         keyframe requests, reports (loss, kbps, latency), hellos (learn the NAT'd address).
  * Client: receive thread: reassemble, FEC, NACK a gap, wait at most one frame for it (jitter
- *         buffer), else skip it, drop until a keyframe and ask for one -> decoder thread ->
- *         RGBA triple buffer -> cv_client_take_rgba / cv_present_frame (SDL2 window).
+ *         buffer), else skip it, drop until a keyframe and ask for one -> decoder thread (GPU
+ *         first, software fallback) -> 4:2:0 triple buffer -> cv_present_frame (SDL2 window, a
+ *         YUV texture: the GPU converts) / cv_client_take_rgba (converted on the caller's thread).
  *
  * Without FFmpeg at build time (COOP_HAVE_FFMPEG unset) everything links and logs why there is
  * no video; the presenter still opens its window.
@@ -24,6 +25,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #ifdef _WIN32
 #  include <ws2tcpip.h>
@@ -485,8 +487,10 @@ static enum AVPixelFormat enc_pick_fmt(const AVCodec* c)
     return AV_PIX_FMT_NONE;
 }
 
-/* keep_dev: a VAAPI device to reuse (ownership passes in; NULL opens one) */
-static int enc_open_one(cv_enc* e, const char* name, int w, int h, int fps, int kbps, AVBufferRef* keep_dev)
+/* keep_dev: a VAAPI device to reuse (ownership passes in; NULL opens one). slices: H.264 slices
+ * per picture for the hardware encoders that take avctx->slices (0: the encoder's own, one). */
+static int enc_open_one_s(cv_enc* e, const char* name, int w, int h, int fps, int kbps, AVBufferRef* keep_dev,
+                          int slices)
 {
     memset(e, 0, sizeof *e);
     e->hwdev = keep_dev;
@@ -521,6 +525,10 @@ static int enc_open_one(cv_enc* e, const char* name, int w, int h, int fps, int 
     } else if (vaapi) {
         av_dict_set(&o, "rc_mode", "CBR", 0);
         av_dict_set(&o, "async_depth", "1", 0);
+        /* One slice per picture leaves the friend's software decoder on one thread (FFmpeg's
+         * h264 threads by slice here; frame threads would hold frames back): 1080p took
+         * 5.9 ms a frame with 1 slice, 2.4 ms with 4 (docs/coop/PERF_COOP.md). */
+        if (slices > 1) x->slices = slices;
     } else if (!strcmp(name, "h264_nvenc")) {
         av_dict_set(&o, "preset", "p1", 0);
         av_dict_set(&o, "tune", "ull", 0);
@@ -590,6 +598,28 @@ fail:
     return -1;
 }
 
+/* PS3RECOMP_COOP_VSLICES (default 4; 0/1: one): slices per picture for h264_vaapi. A driver
+ * that refuses them gets one slice, and that is remembered for the reopens. */
+static int s_enc_slices = -1;
+static int enc_open_one(cv_enc* e, const char* name, int w, int h, int fps, int kbps, AVBufferRef* keep_dev)
+{
+    if (s_enc_slices < 0) {
+        s_enc_slices = env_int("PS3RECOMP_COOP_VSLICES", 4);
+        if (s_enc_slices < 1) s_enc_slices = 1;
+        if (s_enc_slices > 16) s_enc_slices = 16;
+    }
+    if (strcmp(name, "h264_vaapi") || s_enc_slices <= 1) return enc_open_one_s(e, name, w, h, fps, kbps, keep_dev, 0);
+    AVBufferRef* again = keep_dev ? av_buffer_ref(keep_dev) : NULL;
+    if (!enc_open_one_s(e, name, w, h, fps, kbps, keep_dev, s_enc_slices)) {
+        av_buffer_unref(&again);
+        return 0;
+    }
+    if (enc_open_one_s(e, name, w, h, fps, kbps, again, 0)) return -1;   /* no VAAPI at all */
+    CV_LOG("%s did not open with %d slices: one slice\n", name, s_enc_slices);
+    s_enc_slices = 1;
+    return 0;
+}
+
 static int enc_open(cv_enc* e, int w, int h, int fps, int kbps)
 {
     static const char* const order[] = {
@@ -636,9 +666,14 @@ static int enc_set_rate(cv_enc* e, int kbps)
 
 typedef void (*cv_au_fn)(const uint8_t* data, int size, int key);
 
+/* where the last enc_frame's time went (the encoder thread's own): colour conversion, the
+ * upload into the hardware frame, the encoder itself, the datagrams out (paced) */
+static struct { uint64_t conv_us, up_us, enc_us, send_us; } s_enc_t;
+
 /* one frame in; every access unit that comes out goes to `out` */
 static int enc_frame(cv_enc* e, const uint8_t* rgba, int stride, int64_t pts_us, int idr, cv_au_fn out)
 {
+    const uint64_t t0 = cv_now_us();
     if (av_frame_make_writable(e->sw) < 0) return -1;
     AVFrame* s = e->sw;
     if (e->sw_fmt == AV_PIX_FMT_NV12)
@@ -648,12 +683,14 @@ static int enc_frame(cv_enc* e, const uint8_t* rgba, int stride, int64_t pts_us,
         rgba_to_yuv420(rgba, stride, e->w, e->h, s->data[0], s->linesize[0], s->data[1], s->data[2],
                        s->linesize[1], 1);
     AVFrame* in = s;
+    const uint64_t t1 = cv_now_us();
     if (e->hw) {
         av_frame_unref(e->hw);
         if (av_hwframe_get_buffer(e->hwframes, e->hw, 0) < 0 || av_hwframe_transfer_data(e->hw, s, 0) < 0)
             return -1;
         in = e->hw;
     }
+    const uint64_t t2 = cv_now_us();
     if (pts_us <= e->last_pts) pts_us = e->last_pts + 1;
     e->last_pts = pts_us;
     in->pts = pts_us;
@@ -664,10 +701,17 @@ static int enc_frame(cv_enc* e, const uint8_t* rgba, int stride, int64_t pts_us,
 #endif
     int r = avcodec_send_frame(e->ctx, in);
     if (r < 0) return -1;
+    uint64_t send_us = 0;
     while ((r = avcodec_receive_packet(e->ctx, e->pkt)) == 0) {
+        const uint64_t ts = cv_now_us();
         out(e->pkt->data, e->pkt->size, (e->pkt->flags & AV_PKT_FLAG_KEY) != 0);
+        send_us += cv_now_us() - ts;
         av_packet_unref(e->pkt);
     }
+    s_enc_t.conv_us = t1 - t0;
+    s_enc_t.up_us = t2 - t1;
+    s_enc_t.enc_us = cv_now_us() - t2 - send_us;
+    s_enc_t.send_us = send_us;
     return r == AVERROR(EAGAIN) || r == AVERROR_EOF ? 0 : -1;
 }
 #endif /* COOP_HAVE_FFMPEG */
@@ -683,7 +727,8 @@ static struct {
     uint64_t        pts;
     int             pending;
     uint32_t        overwritten;      /* frames the encoder never saw (it was busy) */
-} s_in = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, { 0, 0 }, { 0, 0 }, 0, 0, 0, 0, 0 };
+    uint64_t        copy_n, copy_us, copy_worst;   /* cv_host_submit_rgba's copy, on the caller's thread */
+} s_in = { .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER };
 
 typedef struct {
     uint32_t id, bytes, pts;
@@ -1156,9 +1201,31 @@ CV_MAYBE_UNUSED static void* host_enc_main(void* arg)
             enc_close(&e);
             continue;
         }
+        const uint64_t t1 = cv_now_us();
         pthread_mutex_lock(&s_host.st.mu);
-        s_host.st.work_ms += (double)(cv_now_us() - t0) / 1000.0;
+        s_host.st.work_ms += (double)(t1 - t0) / 1000.0;
         pthread_mutex_unlock(&s_host.st.mu);
+        /* every 10 s: where a frame's time goes on this side, for docs/coop/PERF_COOP.md
+         * (capture -> here is the GPU readback's frame of delay plus the wait for this thread) */
+        { static uint64_t since, n, conv, up, enc, send, age, worst;
+          const uint64_t total = s_enc_t.conv_us + s_enc_t.up_us + s_enc_t.enc_us;
+          n++; conv += s_enc_t.conv_us; up += s_enc_t.up_us; enc += s_enc_t.enc_us; send += s_enc_t.send_us;
+          age += t0 > pts ? t0 - pts : 0;
+          if (total > worst) worst = total;
+          if (!since) since = t1;
+          if (t1 - since >= 10000000u) {
+              pthread_mutex_lock(&s_in.mu);
+              const uint64_t cn = s_in.copy_n, cu = s_in.copy_us, cw = s_in.copy_worst;
+              s_in.copy_n = s_in.copy_us = s_in.copy_worst = 0;
+              pthread_mutex_unlock(&s_in.mu);
+              const double k = 1.0 / (1000.0 * (double)n);
+              CV_LOG("host/10s: %llu frames %dx%d (%d slices), convert %.2f + upload %.2f + encode %.2f ms "
+                     "(worst %.1f), send %.2f ms, capture->encoder %.1f ms; capture copy %.2f ms (worst %.1f, "
+                     "renderer thread)\n", (unsigned long long)n, w, h, e.ctx ? (e.ctx->slices > 0 ? e.ctx->slices : 1) : 0,
+                     conv * k, up * k, enc * k, worst / 1000.0, send * k, age * k,
+                     cn ? (double)cu / 1000.0 / (double)cn : 0.0, cw / 1000.0);
+              since = t1; n = conv = up = enc = send = age = worst = 0;
+          } }
     }
     enc_close(&e);
 #endif
@@ -1185,8 +1252,13 @@ void cv_host_submit_rgba(const void* pixels, int width, int height, int stride, 
         s_in.buf[0] = nb;
         s_in.cap[0] = need;
     }
-    for (int y = 0; y < height; y++)
-        memcpy(s_in.buf[0] + (size_t)y * width * 4u, (const uint8_t*)pixels + (size_t)y * stride, (size_t)width * 4u);
+    const uint64_t tc = cv_now_us();
+    if (stride == width * 4) memcpy(s_in.buf[0], pixels, need);
+    else
+        for (int y = 0; y < height; y++)
+            memcpy(s_in.buf[0] + (size_t)y * width * 4u, (const uint8_t*)pixels + (size_t)y * stride, (size_t)width * 4u);
+    { const uint64_t d = cv_now_us() - tc;
+      s_in.copy_n++; s_in.copy_us += d; if (d > s_in.copy_worst) s_in.copy_worst = d; }
     if (s_in.pending) s_in.overwritten++;
     s_in.w = width;
     s_in.h = height;
@@ -1409,15 +1481,26 @@ static struct {
 } s_cl = { .sock = COOP_BAD_SOCK, .qmu = PTHREAD_MUTEX_INITIALIZER, .qcv = PTHREAD_COND_INITIALIZER,
            .st = { .mu = PTHREAD_MUTEX_INITIALIZER } };
 
-/* the RGBA triple buffer between the decoder and whoever shows it */
+/* The triple buffer between the decoder and whoever shows it: the decoder's 4:2:0 planes as they
+ * came (Y, then NV12's interleaved chroma or I420's U and V), no colour conversion on the CPU.
+ * The presenter hands them to SDL as a YUV texture (the GPU converts); cv_client_take_rgba
+ * converts on its caller's thread, into its own buffer. */
+enum { CV_OUT_NV12 = 0, CV_OUT_I420 = 1 };
 static struct {
     pthread_mutex_t mu;
+    pthread_cond_t  cv;               /* a frame became ready (cv_present_wait) */
     uint8_t*        buf[3];
     size_t          cap[3];
     int             w[3], h[3];
+    int             fmt[3], full[3];
     uint32_t        pts[3];
+    uint64_t        done_us[3];       /* when the decoder finished it (decoded -> shown) */
     int             back, ready, front, fresh;
-} s_out = { .mu = PTHREAD_MUTEX_INITIALIZER, .back = 0, .ready = 1, .front = 2 };
+    uint32_t        dec_n, dec_dropped;   /* this window: decoded; replaced before anyone took them */
+    uint64_t        dec_us, dec_worst;
+} s_out = { .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER, .back = 0, .ready = 1, .front = 2 };
+static uint8_t* s_rgba;               /* cv_client_take_rgba's picture */
+static size_t   s_rgba_cap;
 
 static void cl_sendto(const cv_addr* to, const uint8_t* p, size_t n)
 {
@@ -1835,19 +1918,26 @@ static enum AVPixelFormat dec_get_format(AVCodecContext* c, const enum AVPixelFo
     return AV_PIX_FMT_NONE;
 }
 
-static AVCodecContext* dec_open(void)
+/* PS3RECOMP_COOP_VDEC: unset/"auto" the GPU's decoder (VAAPI, D3D11VA, VideoToolbox) when it
+ * opens, else software; "hw" the same; "sw" software only. A GPU decoder that FFmpeg cannot set
+ * up for the stream falls back inside FFmpeg (dec_get_format is asked again without it); one
+ * that keeps failing on frames is replaced by software (cl_dec_main). */
+static AVCodecContext* dec_open(int allow_hw)
 {
     const AVCodec* c = avcodec_find_decoder(AV_CODEC_ID_H264);
     if (!c) return NULL;
     AVCodecContext* x = avcodec_alloc_context3(c);
     if (!x) return NULL;
     x->flags |= AV_CODEC_FLAG_LOW_DELAY;
-    x->flags2 |= AV_CODEC_FLAG2_FAST;
+    /* No AV_CODEC_FLAG2_FAST: with slice threads it skips the deblocking across slice edges, the
+     * reference drifts from the encoder's and the picture degrades until the next IDR (a 4-slice
+     * h264_vaapi stream: 32.4 dB against 37.8; ffmpeg -flags2 fast changes the decoded MD5). */
     x->thread_type = FF_THREAD_SLICE;   /* frame threads would hold frames back */
     x->thread_count = 4;
     const char* hw = getenv("PS3RECOMP_COOP_VDEC");
+    s_hw_fmt = AV_PIX_FMT_NONE;
     snprintf(s_cl.codec, sizeof s_cl.codec, "h264 (software)");
-    if (hw && !strcmp(hw, "hw")) {
+    if (allow_hw && !(hw && !strcmp(hw, "sw"))) {
 #if defined(__APPLE__)
         const enum AVHWDeviceType t = AV_HWDEVICE_TYPE_VIDEOTOOLBOX;
 #elif defined(_WIN32)
@@ -1874,18 +1964,26 @@ static AVCodecContext* dec_open(void)
     return x;
 }
 
-static void dec_output(const AVFrame* f)
+static void copy_plane(uint8_t* d, int dstride, const uint8_t* s, int sstride, int bytes, int rows)
+{
+    if (dstride == sstride && dstride == bytes) { memcpy(d, s, (size_t)bytes * (size_t)rows); return; }
+    for (int y = 0; y < rows; y++) memcpy(d + (size_t)y * dstride, s + (size_t)y * sstride, (size_t)bytes);
+}
+
+/* The planes into the back buffer, packed (Y w wide; NV12 chroma cw*2, I420 U and V cw each). */
+static void dec_output(const AVFrame* f, uint64_t t0)
 {
     const int w = f->width, h = f->height;
     const enum AVPixelFormat fmt = (enum AVPixelFormat)f->format;
     const int full = f->color_range == AVCOL_RANGE_JPEG || fmt == AV_PIX_FMT_YUVJ420P;
     const int nv12 = fmt == AV_PIX_FMT_NV12;
-    if (!nv12 && fmt != AV_PIX_FMT_YUV420P && fmt != AV_PIX_FMT_YUVJ420P) {
+    if ((!nv12 && fmt != AV_PIX_FMT_YUV420P && fmt != AV_PIX_FMT_YUVJ420P) || w <= 0 || h <= 0) {
         static int said;
         if (!said++) CV_LOG("client: decoder gives %s, not 4:2:0 8-bit: frames dropped\n", av_get_pix_fmt_name(fmt));
         return;
     }
-    const size_t need = (size_t)w * h * 4u;
+    const int cw = (w + 1) / 2, ch = (h + 1) / 2;
+    const size_t ysz = (size_t)w * h, need = ysz + (size_t)cw * ch * 2u;
     const int b = s_out.back;
     if (s_out.cap[b] < need) {
         uint8_t* nb = (uint8_t*)realloc(s_out.buf[b], need);
@@ -1893,17 +1991,29 @@ static void dec_output(const AVFrame* f)
         s_out.buf[b] = nb;
         s_out.cap[b] = need;
     }
-    if (nv12) yuv420_to_rgba(f->data[0], f->linesize[0], f->data[1], f->data[1] + 1, f->linesize[1], 2, w, h, full,
-                             s_out.buf[b], w * 4);
-    else      yuv420_to_rgba(f->data[0], f->linesize[0], f->data[1], f->data[2], f->linesize[1], 1, w, h, full,
-                             s_out.buf[b], w * 4);
+    uint8_t* d = s_out.buf[b];
+    copy_plane(d, w, f->data[0], f->linesize[0], w, h);
+    if (nv12) copy_plane(d + ysz, cw * 2, f->data[1], f->linesize[1], cw * 2, ch);
+    else {
+        copy_plane(d + ysz, cw, f->data[1], f->linesize[1], cw, ch);
+        copy_plane(d + ysz + (size_t)cw * ch, cw, f->data[2], f->linesize[2], cw, ch);
+    }
     s_out.w[b] = w;
     s_out.h[b] = h;
+    s_out.fmt[b] = nv12 ? CV_OUT_NV12 : CV_OUT_I420;
+    s_out.full[b] = full;
     s_out.pts[b] = (uint32_t)f->pts;
+    const uint64_t now = cv_now_us();
+    s_out.done_us[b] = now;
     pthread_mutex_lock(&s_out.mu);
+    if (s_out.fresh) s_out.dec_dropped++;
     s_out.back = s_out.ready;
     s_out.ready = b;
     s_out.fresh = 1;
+    s_out.dec_n++;
+    s_out.dec_us += now - t0;
+    if (now - t0 > s_out.dec_worst) s_out.dec_worst = now - t0;
+    pthread_cond_broadcast(&s_out.cv);
     pthread_mutex_unlock(&s_out.mu);
 }
 #endif
@@ -1912,13 +2022,23 @@ CV_MAYBE_UNUSED static void* cl_dec_main(void* arg)
 {
     (void)arg;
 #ifdef COOP_HAVE_FFMPEG
-    AVCodecContext* x = dec_open();
+    AVCodecContext* x = dec_open(1);
     AVPacket* pkt = av_packet_alloc();
     AVFrame* fr = av_frame_alloc();
     AVFrame* sw = av_frame_alloc();
     if (!x || !pkt || !fr || !sw) CV_LOG("client: no H.264 decoder in this FFmpeg\n");
     else CV_LOG("client: decoder %s\n", s_cl.codec);
     int need_key = 1;
+    int hw_fail = 0, said_sw = 0;
+    /* the GPU decoder failed this often in a row: software from the next keyframe on */
+    #define CV_HW_FAILS 3
+    #define CV_TO_SOFTWARE(why) do { \
+        CV_LOG("client: %s failed %d times (%s): software decoder\n", s_cl.codec, hw_fail, why); \
+        avcodec_free_context(&x); \
+        x = dec_open(0); \
+        hw_fail = 0; need_key = 1; s_cl.dec_reset = 1; \
+        if (!x) CV_LOG("client: no software H.264 decoder either\n"); \
+    } while (0)
     for (;;) {
         pthread_mutex_lock(&s_cl.qmu);
         while (s_cl.qh == s_cl.qt && !s_cl.stop) pthread_cond_wait(&s_cl.qcv, &s_cl.qmu);
@@ -1940,6 +2060,7 @@ CV_MAYBE_UNUSED static void* cl_dec_main(void* arg)
         if (r < 0 && r != AVERROR(EAGAIN)) {
             need_key = 1;
             s_cl.dec_reset = 1;
+            if (x->hw_device_ctx && ++hw_fail >= CV_HW_FAILS) { CV_TO_SOFTWARE("packets"); continue; }
             avcodec_flush_buffers(x);
             continue;
         }
@@ -1947,13 +2068,19 @@ CV_MAYBE_UNUSED static void* cl_dec_main(void* arg)
             const AVFrame* out = fr;
             if (fr->hw_frames_ctx) {
                 av_frame_unref(sw);
-                if (av_hwframe_transfer_data(sw, fr, 0) < 0) { av_frame_unref(fr); continue; }
+                if (av_hwframe_transfer_data(sw, fr, 0) < 0) { av_frame_unref(fr); ++hw_fail; continue; }
                 sw->pts = fr->pts;
                 sw->color_range = fr->color_range;
                 out = sw;
+            } else if (x->hw_device_ctx && !said_sw) {
+                /* FFmpeg could not set the GPU up for this stream and went on in software */
+                said_sw = 1;
+                snprintf(s_cl.codec, sizeof s_cl.codec, "h264 (software, no GPU)");
+                CV_LOG("client: the GPU decoder did not take the stream: software\n");
             }
+            hw_fail = 0;
             if (fr->decode_error_flags && !s_cl.dec_reset) s_cl.dec_reset = 2;   /* concealed: shown; an IDR cleans up */
-            dec_output(out);
+            dec_output(out, t0);
             const uint64_t now = cv_now_us();
             s_cl.last_dec_pts = (uint32_t)fr->pts;
             s_cl.last_dec_us = now;
@@ -1966,7 +2093,10 @@ CV_MAYBE_UNUSED static void* cl_dec_main(void* arg)
             pthread_mutex_unlock(&s_cl.st.mu);
             av_frame_unref(fr);
         }
+        if (hw_fail >= CV_HW_FAILS && x && x->hw_device_ctx) CV_TO_SOFTWARE("frames out of the GPU");
     }
+    #undef CV_TO_SOFTWARE
+    #undef CV_HW_FAILS
     av_frame_free(&sw);
     av_frame_free(&fr);
     av_packet_free(&pkt);
@@ -2050,10 +2180,12 @@ void cv_client_stop(void)
     CV_LOG("client: stopped (%u frames decoded)\n", s_cl.decoded);
 }
 
-int cv_client_take_rgba_pts(const void** pixels, int* width, int* height, int* stride, uint32_t* pts_us)
+/* The newest decoded frame becomes the front buffer (valid until the next take): its index, or -1
+ * when none came since the last take. */
+static int cl_take(void)
 {
     pthread_mutex_lock(&s_out.mu);
-    if (!s_out.fresh) { pthread_mutex_unlock(&s_out.mu); return 0; }
+    if (!s_out.fresh) { pthread_mutex_unlock(&s_out.mu); return -1; }
     const int f = s_out.ready;
     s_out.ready = s_out.front;
     s_out.front = f;
@@ -2068,12 +2200,53 @@ int cv_client_take_rgba_pts(const void** pixels, int* width, int* height, int* s
           if (rel > 2000000 || rel < -2000000) { s_cl.vt_ref = d; s_cl.vt_ema = 0; }
           else s_cl.vt_ema += ((double)rel - s_cl.vt_ema) * 0.05;
       } }
-    if (pixels) *pixels = s_out.buf[f];
+    return f;
+}
+
+/* Front buffer f as RGBA (BT.601, the stream's range) into `dst` (`ds` bytes a row). */
+static void out_to_rgba(int f, uint8_t* dst, int ds)
+{
+    const int w = s_out.w[f], h = s_out.h[f], cw = (w + 1) / 2, ch = (h + 1) / 2;
+    const uint8_t* y = s_out.buf[f];
+    const uint8_t* c = y + (size_t)w * h;
+    if (s_out.fmt[f] == CV_OUT_NV12) yuv420_to_rgba(y, w, c, c + 1, cw * 2, 2, w, h, s_out.full[f], dst, ds);
+    else                             yuv420_to_rgba(y, w, c, c + (size_t)cw * ch, cw, 1, w, h, s_out.full[f], dst, ds);
+}
+
+int cv_client_take_rgba_pts(const void** pixels, int* width, int* height, int* stride, uint32_t* pts_us)
+{
+    const int f = cl_take();
+    if (f < 0) return 0;
+    const size_t need = (size_t)s_out.w[f] * (size_t)s_out.h[f] * 4u;
+    if (s_rgba_cap < need) {
+        uint8_t* nb = (uint8_t*)realloc(s_rgba, need);
+        if (!nb) return 0;
+        s_rgba = nb;
+        s_rgba_cap = need;
+    }
+    out_to_rgba(f, s_rgba, s_out.w[f] * 4);
+    if (pixels) *pixels = s_rgba;
     if (width) *width = s_out.w[f];
     if (height) *height = s_out.h[f];
     if (stride) *stride = s_out.w[f] * 4;
     if (pts_us) *pts_us = s_out.pts[f];
     return 1;
+}
+
+int cv_present_wait(int timeout_ms)
+{
+    pthread_mutex_lock(&s_out.mu);
+    if (!s_out.fresh && timeout_ms > 0) {
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
+        ts.tv_sec += timeout_ms / 1000 + ts.tv_nsec / 1000000000L;
+        ts.tv_nsec %= 1000000000L;
+        while (!s_out.fresh && pthread_cond_timedwait(&s_out.cv, &s_out.mu, &ts) == 0) {}
+    }
+    const int fresh = s_out.fresh;
+    pthread_mutex_unlock(&s_out.mu);
+    return fresh;
 }
 
 void cv_client_set_aux(cv_aux_fn fn) { s_cl.aux = fn; }
@@ -2154,9 +2327,17 @@ static struct {
     SDL_Renderer* ren;
     SDL_Texture*  tex;
     int           tw, th;
+    Uint32        tfmt;               /* the texture's SDL pixel format */
+    int           tfull;              /* its YUV range (full: JPEG) */
+    int           rgba_only;          /* the renderer took no YUV texture: RGBA converted here */
+    uint8_t*      rgba;
+    size_t        rgba_cap;
     int           failed;
     void        (*overlay)(void* renderer, int w, int h, void* user);
     void*         overlay_user;
+    /* every 10 s (PERF_COOP.md): frames shown, the texture update, decoded -> taken */
+    uint64_t      st_since, st_up_us, st_up_worst, st_wait_us, st_wait_worst;
+    uint32_t      st_n;
 } s_pr;
 
 void cv_present_set_overlay(void (*fn)(void* renderer, int w, int h, void* user), void* user)
@@ -2191,23 +2372,98 @@ static int pr_open(void)
     }
     SDL_RendererInfo ri;
     if (SDL_GetRendererInfo(s_pr.ren, &ri) == 0) CV_LOG("presenter: SDL renderer %s\n", ri.name);
+    /* PS3RECOMP_COOP_VTEX=rgba: the old path (BT.601 -> RGBA on the CPU, RGBA texture), should a
+     * renderer's YUV texture come out with the wrong colours */
+    { const char* t = getenv("PS3RECOMP_COOP_VTEX");
+      s_pr.rgba_only = t && !strcmp(t, "rgba"); }
     return 0;
+}
+
+#if SDL_VERSION_ATLEAST(2, 0, 16)
+#  define CV_SDL_YUV 1
+#endif
+
+static int pr_texture(Uint32 fmt, int full, int w, int h)
+{
+    if (s_pr.tex && s_pr.tw == w && s_pr.th == h && s_pr.tfmt == fmt && s_pr.tfull == full) return 0;
+    if (s_pr.tex) SDL_DestroyTexture(s_pr.tex);
+#ifdef CV_SDL_YUV
+    /* SDL's automatic mode takes BT.709 above 576 lines; the host encodes BT.601 */
+    if (fmt != SDL_PIXELFORMAT_RGBA32)
+        SDL_SetYUVConversionMode(full ? SDL_YUV_CONVERSION_JPEG : SDL_YUV_CONVERSION_BT601);
+#endif
+    s_pr.tex = SDL_CreateTexture(s_pr.ren, fmt, SDL_TEXTUREACCESS_STREAMING, w, h);
+    s_pr.tw = s_pr.tex ? w : 0;
+    s_pr.th = s_pr.tex ? h : 0;
+    s_pr.tfmt = fmt;
+    s_pr.tfull = full;
+    return s_pr.tex ? 0 : -1;
+}
+
+/* Front buffer f into the texture: the planes as they are (the renderer converts on the GPU), or
+ * RGBA converted here when the renderer has no YUV texture. */
+static void pr_upload(int f)
+{
+    const int w = s_out.w[f], h = s_out.h[f], cw = (w + 1) / 2, ch = (h + 1) / 2;
+    const uint8_t* y = s_out.buf[f];
+    const uint8_t* c = y + (size_t)w * h;
+#ifdef CV_SDL_YUV
+    if (!s_pr.rgba_only && !(w & 1) && !(h & 1)) {
+        const int nv12 = s_out.fmt[f] == CV_OUT_NV12;
+        int r = pr_texture(nv12 ? SDL_PIXELFORMAT_NV12 : SDL_PIXELFORMAT_IYUV, s_out.full[f], w, h);
+        if (!r) r = nv12 ? SDL_UpdateNVTexture(s_pr.tex, NULL, y, w, c, cw * 2)
+                         : SDL_UpdateYUVTexture(s_pr.tex, NULL, y, w, c, cw, c + (size_t)cw * ch, cw);
+        if (!r) return;
+        CV_LOG("presenter: no %s texture (%s): RGBA converted on the CPU\n", nv12 ? "NV12" : "IYUV", SDL_GetError());
+        s_pr.rgba_only = 1;
+    }
+#else
+    (void)cw; (void)ch; (void)y; (void)c;
+#endif
+    const size_t need = (size_t)w * h * 4u;
+    if (s_pr.rgba_cap < need) {
+        uint8_t* nb = (uint8_t*)realloc(s_pr.rgba, need);
+        if (!nb) return;
+        s_pr.rgba = nb;
+        s_pr.rgba_cap = need;
+    }
+    out_to_rgba(f, s_pr.rgba, w * 4);
+    if (!pr_texture(SDL_PIXELFORMAT_RGBA32, 0, w, h)) SDL_UpdateTexture(s_pr.tex, NULL, s_pr.rgba, w * 4);
 }
 
 int cv_present_frame(void)
 {
     if (pr_open()) return -1;
-    const void* px = NULL;
-    int w = 0, h = 0, stride = 0;
-    const int fresh = cv_client_take_rgba(&px, &w, &h, &stride);
+    const int f = cl_take();
+    const int fresh = f >= 0;
     if (fresh) {
-        if (!s_pr.tex || s_pr.tw != w || s_pr.th != h) {
-            if (s_pr.tex) SDL_DestroyTexture(s_pr.tex);
-            s_pr.tex = SDL_CreateTexture(s_pr.ren, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STREAMING, w, h);
-            s_pr.tw = s_pr.tex ? w : 0;
-            s_pr.th = s_pr.tex ? h : 0;
+        const uint64_t t0 = cv_now_us();
+        pr_upload(f);
+        const uint64_t t1 = cv_now_us();
+        const uint64_t up = t1 - t0, wait = t0 - s_out.done_us[f];
+        s_pr.st_n++;
+        s_pr.st_up_us += up;
+        if (up > s_pr.st_up_worst) s_pr.st_up_worst = up;
+        s_pr.st_wait_us += wait;
+        if (wait > s_pr.st_wait_worst) s_pr.st_wait_worst = wait;
+        if (!s_pr.st_since) s_pr.st_since = t1;
+        if (t1 - s_pr.st_since >= 10000000u) {
+            pthread_mutex_lock(&s_out.mu);
+            const uint32_t dn = s_out.dec_n, dd = s_out.dec_dropped;
+            const uint64_t du = s_out.dec_us, dw = s_out.dec_worst;
+            s_out.dec_n = s_out.dec_dropped = 0;
+            s_out.dec_us = s_out.dec_worst = 0;
+            pthread_mutex_unlock(&s_out.mu);
+            CV_LOG("client/10s: %u decoded by %s in %.2f ms (worst %.1f), %u shown (%u replaced before), "
+                   "decoded->taken %.2f ms (worst %.1f), texture %s %.2f ms (worst %.1f)\n",
+                   dn, s_cl.codec, dn ? (double)du / 1000.0 / dn : 0.0, dw / 1000.0, s_pr.st_n, dd,
+                   (double)s_pr.st_wait_us / 1000.0 / s_pr.st_n, s_pr.st_wait_worst / 1000.0,
+                   s_pr.rgba_only ? "RGBA (CPU conversion)" : "YUV", (double)s_pr.st_up_us / 1000.0 / s_pr.st_n,
+                   s_pr.st_up_worst / 1000.0);
+            s_pr.st_since = t1;
+            s_pr.st_n = 0;
+            s_pr.st_up_us = s_pr.st_up_worst = s_pr.st_wait_us = s_pr.st_wait_worst = 0;
         }
-        if (s_pr.tex) SDL_UpdateTexture(s_pr.tex, NULL, px, stride);
     }
     int ow = 0, oh = 0;
     SDL_GetRendererOutputSize(s_pr.ren, &ow, &oh);
