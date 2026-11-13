@@ -17,10 +17,10 @@ com arquivo:linha; **[hipótese]** = plausível, não provado.
 | 2 | Abort no boot: `malloc(): unaligned tcache chunk detected` | `SDL_InitSubSystem` (controle e áudio) chamado da thread do jogo (cellPad/cellAudio) enquanto a thread do RSX bombeia eventos SDL e o overlay pede o mouse ao X11 | 8 abortos: 7 em 25/10, 1 em 12/11 09:00 (core) **[medido]** | os dois subsistemas sobem na thread principal antes de qualquer outra thread existir (`port_sdl_preinit`) | não |
 | 3 | SIGSEGV na thread principal em `func_005047F0` (16:53 de 12/11) | memória do guest corrompida depois de chamadas por ponteiro nulo/lixo que começam logo após `[coop] puppet = NPC` — **do mod co-op**, não do jogo base | 1 crash (core) + 8 sessões co-op com rajadas de `[null-call]`/`bctr to NULL` **[medido]** | nenhuma aqui (dono: coop.c / coop_ally.c); o relatório de crash novo registra o próximo | — |
 | 4 | Crash sem rastro útil | não havia handler de sinal fatal; o log em memória (log pump) morria junto e o core aponta para um binário que já foi recompilado | todo crash **[código]** `port/main.cpp` (pump), nenhum handler fatal | `port/crash_report.cpp`: relatório `<log>.crash.txt` | handler testado num harness isolado (SIGSEGV e SIGABRT, core preservado); no jogo não |
-| 5 | Loop de diálogo "Erro ao salvar." | o save termina (`SAVE complete`), o jogo abre um diálogo sem botões, o HLE fecha na hora e o jogo reabre a cada frame | 3 sessões consecutivas, 12/11 11:14–11:19, 5,8k–17k aberturas cada **[medido]**; nunca mais depois | nenhuma (causa do erro de save não identificada; ver abaixo) | — |
+| 5 | Loop de diálogo "Erro ao salvar." | o save termina (`SAVE complete`), o jogo abre um diálogo sem botões, o HLE fecha na hora e o jogo reabre a cada frame | 3 sessões consecutivas, 12/11 11:14–11:19, 5,8k–17k aberturas cada; de novo no soak de 13/11 aos 118 min **[medido]** | os 64 slots de thread PPU acabam: toda thread era criada joinable e a "Game State Thread" (flags 0, nunca recebe join) ficava FINISHED; a próxima criação falha e o save junto (seção 9) | thread não joinable roda detached e libera o slot ao terminar (fork 5d4e1f5) | sim: slot reutilizado e pilhas de host estáveis em 100 min de soak, nenhum "Erro ao salvar" |
 | 6 | Engasgos de 25–100 ms | desempenho, não estabilidade: `ppu_usleep`/`rsx_idle`/`rsx_drain` dominam = CPU do guest ou drenagem do FIFO | ~13,6 mil linhas em ~840 min de mundo, concentradas em 3 sessões de experimento; o resto quase todo no boot/carregamento **[medido]** | nenhuma | — |
 | 7 | `[eng] N texture misses ... page faults on the RSX thread` | rajada única de ~80 MB de texturas novas ao entrar no mundo | 1 linha por sessão (54 sessões), ~4,7 mil faltas de página **[medido]** | nenhuma (custo de carga, uma vez) | — |
-| 8 | Crescimento de memória | sem dado: nenhum log registrava RSS | — | `[mem] rss` a cada 60 s no log (thread stall-watch) | não |
+| 8 | Crescimento de memória | (a) uma pilha de host de 256 MB por "Game State Thread" que nunca era liberada (o mesmo vazamento do #5); (b) o resto cresce cada vez mais devagar: páginas do guest e arenas do malloc | soak de 2 h: 829 → 903 MB; 840 → 863 MB entre 10 e 100 min (15 MB/h) **[medido]** | (a) corrigido junto com o #5; (b) nenhuma (não é vazamento identificado) | sim (seção 9) |
 
 ## 1. Congelamento por acquire do swapchain sem timeout
 
@@ -156,9 +156,11 @@ Três sessões seguidas (11:14, 11:16, 11:19 de 12/11): o HLE registra
 **[medido]**. O tipo 0 é sem botões; o HLE responde `NONE` e fecha na hora
 (`libs/system/cellMsgDialog.c:233`; manter aberto fica atrás de
 `MSGDIALOG_NOBUTTON_WAITS=1` por causa do VF5) e o jogo reabre a cada frame.
-O que faz o jogo achar que o save falhou não foi identificado; 66 outras
-sessões salvam sem erro. Próximo passo, se voltar: `PS3_SCTRACE=fail` na hora
-do save e comparar o `cbResult` dos callbacks de arquivo.
+**Causa (13/11) [medido]:** a tabela de threads PPU tinha esgotado. Nas
+três sessões de 12/11 e no soak de 13/11, a última thread criada antes do
+erro é a de tid 64 (`PPU_THREAD_MAX`); a criação seguinte da
+"Game State Thread" retorna EAGAIN e o jogo mostra o erro de save. Ver
+seção 9.
 
 ## 6–8. Engasgos, faltas de página, memória
 
@@ -169,9 +171,64 @@ do save e comparar o `cbResult` dos callbacks de arquivo.
   congelamento.
 - A linha `[eng] ... texture misses` sai uma vez por sessão (~80 MB, ~4,7 mil
   faltas) na entrada do mundo.
-- Memória: nada no log media RSS. Agora a thread stall-watch escreve
+- Memória: a thread stall-watch escreve
   `[mem] rss N MB (first F, peak P) at frame X` a cada 60 s (quando
-  `PS3_STALL_MS` está ligado, como no play.sh).
+  `PS3_STALL_MS` está ligado, como no play.sh). Medição na seção 9.
+
+## 9. Memória e slots de thread PPU (soak de 13/11)
+
+Bot `tests/autoplay.sh solo` (seed 11, mundo aberto, cópia do save),
+`/proc/<pid>/smaps` a cada 5–10 min, agrupado por faixa (VM do guest, binário,
+anônimo do host, pilhas de host). Ferramentas e dados:
+`work/runs/soak2h_tools/`, `work/runs/autoplay_solo_soak2h_125024` (antes),
+`autoplay_solo_fixverify2_150827` e `autoplay_solo_fixverify3_161748`
+(depois).
+
+**Antes (build sem a correção, 120 min) [medido].** `[mem] rss`:
+829 MB (min 1), 840 (10), 848 (30), 855 (60), 857 (90), 863 (100),
+886 (110), 903 (119). De 10 a 100 min: +23 MB, 15 MB/h, desacelerando
+(60–100 min: 12 MB/h). Aos ~100 min, +23 MB em 10 min; aos 118 min,
+`save_error_loop` (o bot fechou o jogo no tempo, sem crash).
+
+**Causa [código + medido].** `sys_ppu_thread_create` ignorava o argumento
+flags e marcava toda thread como joinable. O jogo cria a
+"Game State Thread" com `flags=0x0` (todas as outras usam `0x1`), uma a cada
+5–10 min, e nunca dá join nela, como o lv2 espera de uma thread não
+joinable. Cada uma ficava FINISHED para sempre: o slot nunca voltava (tids
+20 → 64 sem reuso) e o pthread nunca era reaproveitado, então a pilha de host
+de 256 MB (`PPU_HOST_STACK_BYTES`) continuava mapeada. As pilhas de host
+mapeadas foram de 12 (10 min) para 44 (110 min). Cada uma custa ~0,2 MB de
+RSS e 256 MB de VSZ; o dano real é o slot: com 64 ocupados, a criação
+seguinte falha.
+
+**Correção** (`runtime/syscalls/sys_ppu_thread.c`, fork 5d4e1f5).
+Uma thread sem `SYS_PPU_THREAD_CREATE_JOINABLE` (nem `_INTERRUPT`) nasce
+DETACHED com o pthread detached; o slot vira FREE como último passo do
+thread proc, sob o table lock (antes, `sys_ppu_thread_exit` liberava o slot
+e o thread proc ainda o lia). Join nela dá EINVAL e detach dá EINVAL, como
+no lv2. A linha `sys_ppu_thread_create` agora mostra `flags=`.
+
+**Depois [medido].**
+- fixverify3 (40 min, máquina sem pressão de memória): 833 MB (min 1),
+  847 (10), 848 (20), 849 (22–39). De 10 a 39 min: +2 MB, 4 MB/h (o build
+  antigo, na mesma janela: +8 MB, 16 MB/h). 7 "Game State Thread", todas
+  no tid 21; pilhas de host estáveis em 16.
+- fixverify2 (60 min): 11 "Game State Thread", todas no tid 21; pilhas de
+  host entre 16 e 18. A partir de 40 min, outro processo levou 117–203 MB
+  do jogo para o swap (zram) e o VmRSS caiu; medido como Anonymous + Swap,
+  foi de 649,3 para 662,1 MB entre 10 e 60 min (+12,8 MB; o build antigo,
+  na mesma janela: +14,7 MB).
+- Nenhum "Erro ao salvar" nos dois.
+
+**O que sobra [medido + hipótese].** Na primeira hora, nas duas builds,
+~5 MB vêm de páginas do guest tocadas pela primeira vez e ~7 MB de arenas do
+malloc do host, cada vez mais devagar. O salto de +23 MB aos 100 min do soak
+antigo coincide com 10 recargas seguidas (Bink IO + workloads Wws_Job
+recriados); não reproduzido nos soaks curtos, então não dá pra dizer se é
+custo de pico ou vazamento por recarga **[hipótese]**. Também não corrigido:
+as pilhas de guest saem de um alocador bump (`vm_stack_allocate`) que nunca
+devolve; 16–32 KB por thread num espaço de 256 MB, e não é limite numa
+sessão real.
 
 ## Sessões que terminam sem "[rsx] window closed"
 
