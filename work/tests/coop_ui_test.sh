@@ -16,7 +16,7 @@ cp -a "$SRC/." "$OUT/save/"
 P1=$OUT/p1.txt; P2=$OUT/p2.txt; : > "$P1"; : > "$P2"
 LOG=$OUT/game.log; STEPS=$OUT/steps.txt; : > "$STEPS"
 cd "$WORK/.."
-PS3_SAVEDATA_ROOT="$OUT/save" PS3_SYS_LANG=pt PS3_VERBOSE=0 SDL_NO_SIGNAL_HANDLERS=1 SDL_AUDIODRIVER=dummy \
+PS3_SKIP_LAUNCHER=1 PS3_SAVEDATA_ROOT="$OUT/save" PS3_SYS_LANG=pt PS3_VERBOSE=0 SDL_NO_SIGNAL_HANDLERS=1 SDL_AUDIODRIVER=dummy \
 PS3RECOMP_VK_GUEST_PROGRAMS=1 PS3RECOMP_VK_WINDOW=1 PS3RECOMP_ENG_FPSLOG=1 \
 PS3RECOMP_ENG_SHOT="$OUT/shots" PS3RECOMP_ENG_SHOT_EVERY=${SHOT_EVERY:-400} \
 PS3RECOMP_COOP_MODE=stream PS3RECOMP_COOP_VIEW2=1 PS3RECOMP_COOP_SPLIT=1 \
@@ -32,17 +32,17 @@ for _ in $(seq 1 360); do grep -q "view2: start" "$LOG" && break; kill -0 $TPID 
 grep -q "view2: start" "$LOG" || { echo "no view2 start" >> "$STEPS"; wait $TPID; exit 1; }
 sleep 12
 step "baseline (P2 walks)";              walk "$P2" 6; sleep 2
-step "P2 START";                         press "$P2" START; sleep 6
-step "P2 walks after own START";         walk "$P2" 6; sleep 2
-step "P2 START again / CIRCLE (close)";  press "$P2" CIRCLE; sleep 1; press "$P2" START; sleep 6
+step "P2 START";                         press "$P2" START; sleep 4
+step "P2 walks in own menu (stays)";     walk "$P2" 5; sleep 1
+step "P2 CIRCLE (close)";                press "$P2" CIRCLE; sleep 4
 step "P2 walks after closing";           walk "$P2" 6; sleep 2
 step "P1 START (P2 walks meanwhile)";    press "$P1" START; sleep 1; walk "$P2" 6; sleep 1
 step "P2 START while P1 menu open (both)"; press "$P2" START; sleep 6
-step "P1 close";                         press "$P1" CIRCLE; sleep 1; press "$P1" START; sleep 6
-step "P2 close";                         press "$P2" CIRCLE; sleep 1; press "$P2" START; sleep 6
+step "P1 CIRCLE (close, world runs)";    press "$P1" CIRCLE; sleep 5
 step "P2 walks at the end";              walk "$P2" 6; sleep 2
 step "P2 SELECT (map)";                  press "$P2" SELECT; sleep 6
-step "P2 close map";                     press "$P2" SELECT; sleep 1; press "$P2" CIRCLE; sleep 6
+step "P2 close map";                     press "$P2" CIRCLE; sleep 5
+step "P2 walks after map";               walk "$P2" 6; sleep 2
 step "end"
 kill "$(pgrep -P $TPID | head -1)" 2>/dev/null; wait $TPID 2>/dev/null
 # per step: ticks, P2's travel, +2B4, the lines that matter, and the screen
@@ -61,7 +61,7 @@ for i, (t, ln, name) in enumerate(steps):
     moved = max((((x - pos[0][0]) ** 2 + (y - pos[0][1]) ** 2) ** 0.5 for x, y in pos), default=0.0) if pos else -1
     print(f"== {name}: hero1 ticks/2s {ticks} | P2 moved {moved:.0f} cm | P2 reads pad {','.join(pad) or '?'}")
     for s in seg:
-        if re.search(r"menu2:|hud2: P2|focus:|P2 stuck|P2 down|P2 respawn|P2 file pad|both players|left the menus", s): print("   ", s[:240])
+        if re.search(r"menu2:|menu trace|hud2: P2|focus:|P2 stuck|P2 down|P2 respawn|P2 file pad|both players|left the menus", s): print("   ", s[:240])
     pick = [p for p in shots if t0 + 2 <= os.path.getmtime(p) <= t1]
     if pick:
         png = os.path.join(os.path.dirname(sys.argv[3]), f"step{i:02d}.png")

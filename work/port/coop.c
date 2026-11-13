@@ -400,7 +400,8 @@ static int obs_fx(ppu_context* x)
 typedef struct { volatile uint32_t menu; volatile int owner; int rec; int power; int pausey; int joined; int adopted;
                  uint8_t pause_saved; int pause_cleared;
                  uint32_t open_ms, clamped, refused, hidden[2], hero_asks, gate_said;
-                 uint32_t joy_menu[6]; int32_t joy_was[6]; int njoy; } m2_entry;
+                 uint32_t joy_menu[6]; int32_t joy_was[6]; int njoy;
+                 uint32_t kids[8]; int nkids; } m2_entry;   /* kids: CMenus activated under it (the visible pause page) */
 static m2_entry g_m2[M2_MAX];
 /* o is the menu, or a widget hanging under it (parent chain +0x1C) */
 static int under_obj(uint32_t o, uint32_t top)
@@ -983,6 +984,25 @@ static int menu_focus_pad(uint32_t m) { for (int p = 0; p < 2; p++) if (m && pad
 /* open = activated (+0x30E) or still holding a pad's focus: an entry is not dropped (and its joyids not
  * put back) while the menu could still release the focus on the pad it took it on */
 static int menu_is_open(uint32_t m) { return ok(m, 0x370) && (vm_base[m + 0x30E] != 0 || menu_focus_pad(m) >= 0); }
+/* an entry is open while its menu is, or while a CMenu activated under it still is: 688 hands over to
+ * its page within 12 ms (+0x30E 0, keeping pad focus as the page's input root) and the page stays up
+ * [measured: runs/coopui_234401 step02.png after "menu 688 of P2 closed (game closed it) after 12 ms"] */
+/* CMenus between their vf77 (activated) and vf78 (deactivated). 688 runs both from its own show/hide
+ * (lr 0x425818 / 0x425138) with +0x30E staying 0 the whole time [measured: runs/coopui_000020 trace], so
+ * +0x30E is not "open" for it; this set is */
+#define ACT_MAX 24
+static volatile uint32_t g_act[ACT_MAX];
+static int act_has(uint32_t m) { for (int i = 0; i < ACT_MAX; i++) if (m && g_act[i] == m) return 1; return 0; }
+static void act_add(uint32_t m) { if (act_has(m)) return; for (int i = 0; i < ACT_MAX; i++) if (!g_act[i]) { g_act[i] = m; return; } }
+static void act_del(uint32_t m) { for (int i = 0; i < ACT_MAX; i++) if (g_act[i] == m) g_act[i] = 0; }
+static void act_reset(void) { for (int i = 0; i < ACT_MAX; i++) g_act[i] = 0; }
+static int cmenu_up(uint32_t m) { return is_cmenu(m) && (vm_base[m + 0x30E] || act_has(m)); }
+static int m2_kid_open(const m2_entry* e)
+{
+    for (int k = 0; k < e->nkids; k++) if (cmenu_up(e->kids[k])) return 1;
+    return 0;
+}
+static int m2_open(const m2_entry* e) { return e->menu && (cmenu_up(e->menu) || m2_kid_open(e)); }
 static int player_of(uint32_t h) { return h && h == g_hero ? 1 : h && h == g_puppet_ref ? 2 : 0; }
 static int pad_player(uint32_t pad)
 {
@@ -1064,7 +1084,7 @@ static void m2_close(int i, const char* why)
      * a CMenu still active keeps its pad (its focus was registered there) */
     for (int k = 0; k < e->njoy; k++) {
         const uint32_t jm = e->joy_menu[k];
-        if (is_cmenu(jm) && !vm_base[jm + 0x30E] && menu_focus_pad(jm) < 0) wr32(jm + 0x348, (uint32_t)e->joy_was[k]);
+        if (is_cmenu(jm) && !cmenu_up(jm)) wr32(jm + 0x348, (uint32_t)e->joy_was[k]);   /* a slot it left behind: focus_sweep frees it by pad */
         else fprintf(stderr, "[coop] menu2: CMenu 0x%08X still active at close: joyid left at %d\n", jm, ok(jm, 0x350) ? (int)rd32(jm + 0x348) : -9);
     }
     const int power = e->power, rec = e->rec, joined = e->joined;
@@ -1078,6 +1098,7 @@ static void m2_close(int i, const char* why)
 }
 static void m2_reset_all(void)
 {
+    act_reset();
     for (int i = 0; i < M2_MAX; i++) {
         if (g_m2[i].pause_cleared && is_cmenu(g_m2[i].menu)) vm_base[g_m2[i].menu + 0x350] = g_m2[i].pause_saved;
         memset(&g_m2[i], 0, sizeof g_m2[i]);
@@ -1103,7 +1124,7 @@ static void m2_pause_eval(ppu_context* c)
     int has[3] = { 0, 0, 0 }, joined = 0;
     for (int i = 0; i < M2_MAX; i++) {
         const m2_entry* e = &g_m2[i];
-        if (!e->menu || !e->owner || !menu_is_open(e->menu)) continue;
+        if (!e->menu || !e->owner || !m2_open(e)) continue;
         if (e->pausey) has[e->owner] = 1;
         if (e->joined) joined = 1;
     }
@@ -1141,7 +1162,7 @@ static int on_menu_open(ppu_context* x)
     if (!power && !g_pause2_on) return 0;
     const int p = m2_opener(x);
     if (!p) return 0;                                 /* nobody's: as the game does it */
-    for (int j = 0; j < M2_MAX; j++) if (g_m2[j].menu && !menu_is_open(g_m2[j].menu)) m2_close(j, "closed before a new open");
+    for (int j = 0; j < M2_MAX; j++) if (g_m2[j].menu && !m2_open(&g_m2[j])) m2_close(j, "closed before a new open");
     const uint64_t lr = x->lr;
     /* the menu the body will activate: func_001B873C(record), the find it starts with */
     ppu_context s0 = *x;
@@ -1183,7 +1204,7 @@ static int on_menu_open(ppu_context* x)
                 (uint32_t)lr, b0, b1, e->pause_cleared ? e->pause_saved : vm_base[m + 0x350], e->pause_cleared ? " (cleared)" : "",
                 vm_base[m + 0x351], (int)j0, (int)rd32(m + 0x348), menu_is_open(m), rdf(CLOCK + 0x10),
                 rdf(CLOCK + 0x34 + 4 * 3), rdf(CLOCK + 0x34 + 4 * 11), rdf(CLOCK + 0x34 + 4 * 14));
-    if (!menu_is_open(m)) m2_close(i, "the activation left it closed");
+    if (!m2_open(e)) m2_close(i, "the activation left it closed");
     return 1;
 }
 
@@ -1194,11 +1215,28 @@ static int on_menu_open(ppu_context* x)
  * A CMenu that is not under an owned menu but is activated by an owned menu's script (PUSH_MENU,
  * SWITCH_TO_MENU, the map or options out of the pause menu), or a sub-menu that would pause, becomes
  * an entry of the same owner. */
+/* every CMenu activation (vf77) and deactivation (vf78) while a clone exists, 160 lines: which menu is
+ * the visible pause page, who opens and closes it, on which pad */
+static uint32_t g_mtrace_n;
+static void menu_trace(const char* what, ppu_context* x, uint32_t m)
+{
+    if (!g_puppet_ref || g_mtrace_n >= 160 || !is_cmenu(m)) return;
+    g_mtrace_n++;
+    const uint32_t par = ok(m, 0x20) ? rd32(m + 0x1C) : 0, ss = script_self();
+    const int e = m2_find(m), u = m2_entry_of(m);
+    fprintf(stderr, "[coop] menu trace: %s CMenu %d 0x%08X (parent 0x%08X%s%d) joyid %d +30E %u alpha %.2f +2C4 %u pause %u | lr 0x%08X script 0x%08X (rec %d) | focus pad %d | entry %d under %d%s\n",
+            what, menu_record(m), m, par, is_cmenu(par) ? " CMenu " : " rec ", is_cmenu(par) ? menu_record(par) : -1, (int)rd32(m + 0x348), vm_base[m + 0x30E],
+            rdf(m + 0x2D8), rd32(m + 0x2C4), vm_base[m + 0x350], (uint32_t)x->lr, ss, is_cmenu(ss) ? menu_record(ss) : -1,
+            menu_focus_pad(m), e, u, t_in_open ? " (inside an owned open)" : "");
+}
+static int on_cmenu_deact78(ppu_context* x) { if (g_m2_on) { menu_trace("-", x, (uint32_t)x->gpr[3]); act_del((uint32_t)x->gpr[3]); } return 0; }
 static int on_cmenu_activate(ppu_context* x)
 {
     if (!g_m2_on) return 0;
     const uint32_t m = (uint32_t)x->gpr[3];
     if (!is_cmenu(m)) return 0;
+    menu_trace("+", x, m);
+    act_add(m);
     int i = m2_find(m);
     if (i < 0) {
         int j = m2_entry_of(m), owner = 0;
@@ -1215,6 +1253,7 @@ static int on_cmenu_activate(ppu_context* x)
         else i = j;                                   /* a plain sub-menu: the pad of the menu it hangs under */
     }
     m2_entry* e = &g_m2[i];
+    if (m != e->menu) { int k = 0; for (; k < e->nkids; k++) if (e->kids[k] == m) break; if (k == e->nkids && k < 8) e->kids[e->nkids++] = m; }
     const int32_t want = e->owner - 1, was = (int32_t)rd32(m + 0x348);
     if (was == want) return 0;
     if (was < 0 && m != e->menu) return 0;            /* -1 under a menu: it follows its parent's focus (func_001B8698) */
@@ -1287,24 +1326,29 @@ static int on_radial_open(ppu_context* x)
  * vf76, func_00427A7C, func_00427CCC], so a closed menu in the slot is never a menu half way through.
  * The one other taker, CMenu::vf17, registers a closed menu only with +0x2C4 > 0; a closed menu in slot 4
  * would take the pad from that pad's hero, which never happens in play (P1 moves), so it is stale too. */
-static uint32_t g_fs_seen[2]; static int g_fs_n[2]; static uint32_t g_fs_cleared;
+static uint32_t g_fs_menu[2], g_fs_n[2], g_fs_cleared;
+/* a CMenu past its vf78 still in slot 4 of a pad: its release did not free the slot (688 with
+ * IS_PAUSE_MENU cleared, for P1 and P2 alike [measured: runs/coopui_000020, pad 1 held after P2's
+ * CIRCLE closed the page, pad 0 held 52 s after P1's]) and that pad's hero reads the null pad. Two frames,
+ * then func_0018A1C0(pad, 4, 0) frees it and recomputes the focus. A menu still between vf77 and vf78
+ * (the page's input root) is left alone. */
 static void focus_sweep(ppu_context* c)
 {
     if (!g_puppet_ref) return;                        /* co-op only: the single-player game is left as it is */
     for (int p = 0; p < 2; p++) {
         const uint32_t s = pad_slot(p, 4), m = s ? s - 0x314u : 0;
-        if (!s || !is_cmenu(m) || vm_base[m + 0x30E]) { g_fs_seen[p] = 0; g_fs_n[p] = 0; continue; }
-        if (s != g_fs_seen[p]) { g_fs_seen[p] = s; g_fs_n[p] = 1; continue; }
+        if (!s || !is_cmenu(m) || cmenu_up(m)) { g_fs_menu[p] = 0; g_fs_n[p] = 0; continue; }
+        if (m != g_fs_menu[p]) { g_fs_menu[p] = m; g_fs_n[p] = 1; continue; }
         if (++g_fs_n[p] < 2) continue;
         const uint32_t pad = PAD0 + (uint32_t)p * PAD_STRIDE;
         ppu_context sv = *c;
         c->gpr[2] = GAME_TOC; c->gpr[3] = pad; c->gpr[4] = 4; c->gpr[5] = 0;
         const int ran = coop_call_addr(c, 0x0018A1C0u);
         *c = sv;
-        g_fs_seen[p] = 0; g_fs_n[p] = 0;
+        g_fs_menu[p] = 0; g_fs_n[p] = 0;
         const uint32_t h = p ? g_puppet_ref : g_hero;
         if (g_fs_cleared++ < 16)
-            fprintf(stderr, "[coop] focus: pad %d held by closed CMenu %d 0x%08X (joyid %d): slot 4 %s | P%d +2B4 now 0x%08X\n",
+            fprintf(stderr, "[coop] focus: pad %d held by deactivated CMenu %d 0x%08X (joyid %d): slot 4 %s | P%d +2B4 now 0x%08X\n",
                     p, menu_record(m), m, (int)rd32(m + 0x348), ran ? "cleared" : "NOT cleared (0x0018A1C0 not in coop_call_addr)",
                     p + 1, h && ok(h, 0x2B8) ? rd32(h + 0x2B4) : 0);
     }
@@ -1318,7 +1362,7 @@ static void menu2_tick(ppu_context* c)
         const uint32_t m = g_m2[i].menu;
         if (!m) continue;
         if (!is_cmenu(m)) m2_close(i, "menu object gone");
-        else if (!menu_is_open(m)) m2_close(i, "game closed it");
+        else if (!m2_open(&g_m2[i])) m2_close(i, "game closed it");
     }
     if (!c || coop_tid() != g_game_tid) return;
     focus_sweep(c);
@@ -1477,9 +1521,9 @@ static int on_uno_draw(ppu_context* x)
 {
     const uint32_t o = (uint32_t)x->gpr[3], v = (uint32_t)x->gpr[4];
     const int two_views = g_split_on || g_remote_alt;
-    if (g_m2_on && g_m2_hide_on && two_views && m2_any_open()) {
+    if (g_m2_on && m2_any_open()) {
         const int i = m2_entry_of(o);
-        if (i >= 0) {
+        if (i >= 0 && g_m2_hide_on && two_views) {
             m2_entry* e = &g_m2[i];
             const int k = draw_view_k(v);
             if (k < 0) {
@@ -1799,15 +1843,15 @@ static void clone_down_tick(ppu_context* c, uint32_t hero, uint32_t cl)
             g_down_why ? g_down_why : "?", rdpos(cl, 0), rdpos(cl, 1), rdpos(cl, 2), rdf(cl + 0x7C0));
     g_down_ms = 0;
 }
-/* P2 pushes the stick and goes nowhere: PS3RECOMP_COOP_UNSTICK_MS (6000; 0 = off) of a pushed stick
+/* P2 pushes the stick and goes nowhere: PS3RECOMP_COOP_UNSTICK_MS (4000; 0 = off) of a pushed stick
  * (gaps under 1 s forgiven) with the clone within 50 cm of where it was -> beside P1. The log names
  * the pad the clone reads (+2B4) and pad 1's focus, so a stolen focus (focus_sweep's case) shows apart
  * from a body stuck in the ground (z -23 below a z 16 floor, /tmp/coop_host_live.log 12/11). */
-static int g_unstick_ms = 6000;
+static int g_unstick_ms = 4000;
 static uint32_t g_us_t0, g_us_last; static float g_us_x, g_us_y; static uint32_t g_unsticks;
 static void clone_unstick_tick(ppu_context* c, uint32_t hero, uint32_t cl)
 {
-    if (g_unstick_ms <= 0 || !cl || !ok(cl, 0x2B8) || g_down_ms) { g_us_t0 = 0; return; }
+    if (g_unstick_ms <= 0 || !cl || !ok(cl, 0x2B8) || g_down_ms || g_m2_frozen) { g_us_t0 = 0; return; }   /* not while the world is paused */
     for (int i = 0; i < M2_MAX; i++) if (g_m2[i].menu && g_m2[i].owner == 2) { g_us_t0 = 0; return; }   /* the stick drives a menu */
     const uint32_t now = ms_now_c();
     const float sx = rdf(PAD1 + 4), sy = rdf(PAD1 + 8), x = rdpos(cl, 0), y = rdpos(cl, 1);
@@ -2108,6 +2152,7 @@ __attribute__((constructor)) static void coop_register(void)
           ppu_native_register(0x002C4A20u, on_radial_open);
           ppu_native_register(0x001BA9D8u, on_cmenu_activate);
           ppu_native_register(0x001BABD0u, on_cmenu_deactivate);
+          ppu_native_register(0x001BAE80u, on_cmenu_deact78);
           if (g_pause2_on) ppu_native_register(0x00189F74u, on_pad_start);
           fprintf(stderr, "[coop] menu2: on (power menus 690/691%s per player: owner's pad, the owner's menu clock writes get the game's value (slots 0x%05X), own loadout %s, skipped in the other view %s)\n",
                   g_pause2_on ? ", pause 688 and what they open" : "", g_m2_slot_mask, g_m2_loadout_on ? "on" : "off", g_m2_hide_on ? "on" : "off");

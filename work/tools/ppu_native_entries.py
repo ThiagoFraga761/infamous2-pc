@@ -105,6 +105,7 @@ PROBES = [
     0x0016D36C,     # CHeroGunSkill state machine (co-op H1: the clone's death state 17 refused, docs/coop/BUG_HUNT.md)
     0x003454E8,     # CStep::DIE_IMMEDIATE body (co-op H1)
     0x001BABD0,     # CMenu::vf76 deactivate (co-op menu2: who closes an owned menu, docs/coop/SPLIT_UI.md)
+    0x001BAE80,     # CMenu::vf78 deactivated (co-op menu2: the pause page's lifetime, docs/coop/SPLIT_UI.md)
 ]
 
 # func_00314BC8's inner loop, ~85% of the function and ~5% of the main thread

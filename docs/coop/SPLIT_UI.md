@@ -271,3 +271,51 @@ segunda) para decidir 8.3, última linha. A execução das 22:39 (`runs/coopui_2
   jogo está em `libs/video/rsx_ui.cpp:439` (área do agente de vídeo); nenhum log de hoje tem o abort.
   Não mexido.
 - **Fundo de pausa / esconder HUD**: igual a 7.
+
+---
+
+## 9. Testes ao vivo de 13/11 (harness, split local) — a pausa por jogador funciona
+
+### 9.1 O que a seção 8 errou
+
+`runs/coopui_234401` (build 66897fc) **[log]**: o `focus_sweep` disparou e o `+2B4` do P2 ficou no pad
+real, mas o P2 continuou parado e a página de pausa continuou na tela (`step02.png`) depois de o menu2
+dar o 688 por fechado "after 12 ms". O foco roubado não era a causa; o teste de "aberto" estava errado.
+
+Trace de `CMenu::vf77`/`vf78` (`runs/coopui_000020`) **[log]**: o 688 é ativado por `vf77` vindo de
+`lr 0x425818` e desativado por `vf78` de `lr 0x425138`, com **`+0x30E` = 0 o tempo todo** e `+0x2C4` 1
+enquanto está ativo. O 688 é a própria página (sem CMenu filho). O menu2 fechava a entrada em 1-12 ms,
+devolvia o `joyid` com a página no ar, o `IS_PAUSE_MENU` voltava a 1 antes do `vf78`, e a liberação do
+slot 4 não acontecia: o pad do dono ficava preso (P1 também: `focus: pad 0 held ... for 52442 ms`).
+
+### 9.2 Correção
+
+| Mudança | Como |
+|---|---|
+| vida do menu | conjunto `g_act`: entra no `vf77` (0x1BA9D8), sai no `vf78` (PROBE novo 0x1BAE80). `cmenu_up(m)` = `+0x30E` ou em `g_act`; a entrada fica aberta enquanto o menu ou um filho ativado sob ele está de pé |
+| `m2_close` | devolve o `joyid` de quem não está mais de pé |
+| `focus_sweep` | só limpa o slot 4 de um `CMenu` que já passou do `vf78` (2 quadros) |
+| destrava | 4000 ms (era 6000) e nunca com o mundo pausado pelo menu2 |
+| trace | `[coop] menu trace: +/- CMenu ...` (160 linhas por sessão com clone) |
+
+### 9.3 Resultado (`runs/coopui_000858`, `tests/coop_ui_test.sh`) **[log]**
+
+| Passo | Medido |
+|---|---|
+| P2 START | 688 do P2: `-> skipped` na view do P1, `-> drawn` na do P2; mundo segue (ticks 120-168/2s); P2 não anda (o pad dele dirige o menu: em `step02.png` o stick do P2 moveu a seleção para MENSAGENS SECRETAS) |
+| P2 CIRCLE | `deactivated ... 10305 ms after open`, `closed (game closed it)`; P2 volta a andar |
+| P1 START com P2 andando | menu só na view do P1; **P2 andou 2258 cm** |
+| P2 START com o menu do P1 aberto | `both want the pause` → mundo para (ticks 0) |
+| P1 CIRCLE | menu fecha, `world and sound run again`, ticks voltam (36 → 123) |
+| P2 SELECT / CIRCLE e anda | P2 anda (2187 cm) |
+
+Os prints são um quadro por arquivo (as views alternam), então cada `stepNN.png` mostra uma metade.
+O "P2 moved" do harness inclui o teleporte do destrava: nas linhas `P2 stuck` o clone tinha andado e
+batido numa parede (andar reto por 6 s com `LY=0`).
+
+### 9.4 Ainda aberto
+
+- Sem fundo de pausa e sem HUD escondido na view do dono (o `IS_PAUSE_MENU` continua zerado).
+- O mapa (SELECT) não passa pelo menu2 (nenhuma linha); não medido se aparece nas duas metades.
+- A sessão online não foi testada com esta build.
+- CFill, minimapa, vibração, SIGABRT do ImGui: como em 8.5.
