@@ -26,6 +26,7 @@
 #include "rsx_ui.h"
 
 #include <SDL2/SDL.h>
+#include "rsx_display_pick.h"
 #ifdef PORT_HAVE_PNG
 #include <png.h>
 #endif
@@ -379,12 +380,33 @@ void page_video(port_settings& s)
     }
     const int nd = SDL_GetNumVideoDisplays();
     if (nd > 1 && !pinned(PORT_PIN_DISPLAY)) {
-        const char* cur = SDL_GetDisplayName(s.display < nd ? s.display : 0);
-        if (ImGui::BeginCombo("Monitor", cur ? cur : "?")) {
+        /* By connector (rsx_display_pick.h): SDL's numbers are not stable. */
+        char cur[160] = "O maior";
+        for (int i = 0; i < nd && s.display_name[0]; i++) {
+            char c[64];
+            rsx_display_connector(i, c, sizeof c);
+            if (!strcmp(c, s.display_name)) {
+                const char* n = SDL_GetDisplayName(i);
+                SDL_DisplayMode m;
+                if (SDL_GetDesktopDisplayMode(i, &m) == 0) snprintf(cur, sizeof cur, "%s (%dx%d)", n ? n : c, m.w, m.h);
+                else snprintf(cur, sizeof cur, "%s", n ? n : c);
+            }
+        }
+        if (ImGui::BeginCombo("Monitor", cur)) {
+            if (ImGui::Selectable("O maior", !s.display_name[0])) { s.display_name[0] = 0; save(); }
             for (int i = 0; i < nd; i++) {
                 const char* n = SDL_GetDisplayName(i);
-                char label[160]; snprintf(label, sizeof label, "%d: %s", i + 1, n ? n : "?");
-                if (ImGui::Selectable(label, i == s.display)) { s.display = i; save(); }
+                char c[64];
+                rsx_display_connector(i, c, sizeof c);
+                SDL_DisplayMode m;
+                char label[200];
+                if (SDL_GetDesktopDisplayMode(i, &m) == 0) snprintf(label, sizeof label, "%s (%dx%d)", n ? n : "?", m.w, m.h);
+                else snprintf(label, sizeof label, "%s", n ? n : "?");
+                if (c[0] && ImGui::Selectable(label, !strcmp(c, s.display_name))) {
+                    s.display = i;
+                    snprintf(s.display_name, sizeof s.display_name, "%s", c);
+                    save();
+                }
             }
             ImGui::EndCombo();
         }
@@ -623,7 +645,7 @@ std::string restart_note(const port_settings& s)
     std::string n;
     auto add = [&](const char* w) { n += n.empty() ? "" : ", "; n += w; };
     if (s.scale != g_boot.scale) add("resolução");
-    if (s.display != g_boot.display) add("monitor");
+    if (s.display != g_boot.display || strcmp(s.display_name, g_boot.display_name)) add("monitor");
     if (strcmp(s.voice, g_boot.voice) || strcmp(s.text, g_boot.text)) add("idioma");
     if (s.record_thread != g_boot.record_thread) add("thread de gravação");
     if (s.ultrawide != g_boot.ultrawide) add("ultrawide");
@@ -1588,10 +1610,7 @@ void port_resolve_aspect_auto(void)
      * again here: the rsx thread brings it up for itself. */
     const char* win = getenv("PS3RECOMP_VK_WINDOW");
     if (win && win[0] && win[0] != '0' && SDL_InitSubSystem(SDL_INIT_VIDEO) == 0) {
-        int disp = 0;
-        const char* e = getenv("PS3RECOMP_VK_DISPLAY");
-        if (e && *e) disp = atoi(e);
-        if (disp < 0 || disp >= SDL_GetNumVideoDisplays()) disp = 0;
+        const int disp = rsx_display_pick();   /* the monitor the backend will open on */
         SDL_DisplayMode dm;
         if (SDL_GetDesktopDisplayMode(disp, &dm) == 0) { w = dm.w; h = dm.h; }
         SDL_QuitSubSystem(SDL_INIT_VIDEO);

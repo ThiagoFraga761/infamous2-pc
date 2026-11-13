@@ -7,6 +7,7 @@
 #include "mods/upscale/upscale_mod.h"
 #endif
 
+#include <cctype>
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
@@ -235,6 +236,11 @@ int port_settings_load(port_settings* s, const char* path)
             else if (k == "vsync") set_int(&s->vsync, v, 0, 1);
             else if (k == "stretch") set_int(&s->stretch, v, 0, 1);
             else if (k == "display") set_int(&s->display, v, 0, 15);
+            else if (k == "display_name") {
+                bool ok = v.size() < sizeof s->display_name;
+                for (char ch : v) if (!isalnum((unsigned char)ch) && ch != '-' && ch != '_') ok = false;
+                if (ok) snprintf(s->display_name, sizeof s->display_name, "%s", v.c_str());
+            }
             else if (k == "aa") set_name(&s->post_aa, v, k_aa_names, 3);
             else if (k == "upscale") set_name(&s->upscale, v, k_up_names, 2);
             else if (k == "downscale") set_name(&s->downscale, v, k_down_names, 2);
@@ -342,6 +348,7 @@ int port_settings_save(const port_settings* in, const char* path)
             "vsync = %d\n"
             "stretch = %d        ; 0 = black bars, 1 = stretch\n"
             "display = %d\n"
+            "display_name = %s ; the monitor by its connector (DP-2, HDMI-A-1); empty = the largest\n"
             "aa = %s             ; off, fxaa, smaa\n"
             "upscale = %s        ; picture smaller than the window: bilinear, fsr1\n"
             "downscale = %s      ; picture larger than the window: bilinear, area\n"
@@ -383,7 +390,7 @@ int port_settings_save(const port_settings* in, const char* path)
             "mouse = %d         ; friend: the mouse turns the camera in the co-op window\n"
             "mouse_sensitivity = %.2f\n"
             "p2_char = %s      ; who P2 plays: cole, zeke, kuo, nix (zeke_classic, kuo_fbi, kuo_prisoner, nix_militia)\n",
-            s->scale, s->fullscreen, s->vsync, s->stretch, s->display,
+            s->scale, s->fullscreen, s->vsync, s->stretch, s->display, s->display_name,
             k_aa_names[s->post_aa], k_up_names[s->upscale], k_down_names[s->downscale],
             sharpen_text(s->sharpen).c_str(), s->fov, s->ultrawide,
             s->voice, s->text, s->fps_limit, s->fps_counter, s->record_thread, s->async_effects,
@@ -525,7 +532,10 @@ void port_settings_export(const port_settings* s)
     put("PS3RECOMP_UPSCALE", k_up_names[s->upscale]);
     put("PS3RECOMP_DOWNSCALE", k_down_names[s->downscale]);
     put("PS3RECOMP_SHARPEN", sharpen_text(s->sharpen).c_str());
-    snprintf(b, sizeof b, "%d", s->display);       put("PS3RECOMP_VK_DISPLAY", b);
+    /* By connector: SDL's numbers move with the focus under XWayland on niri,
+     * so a saved number names a different monitor from one start to the next
+     * (libs/video/rsx_display_pick.h). Without a name, the largest monitor. */
+    if (s->display_name[0]) put("PS3RECOMP_VK_DISPLAY_NAME", s->display_name);
     /* Unset at 0: the SetFov wrap (ppu_native.cpp) then stays off. */
     if (s->fov) { snprintf(b, sizeof b, "%.2f", 1.0 + s->fov / 100.0); put("PS3RECOMP_FOV_SCALE", b); }
     /* The wide targets and the game's own aspect go together, or the picture

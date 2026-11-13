@@ -16,7 +16,8 @@ typedef struct port_settings {
     int fullscreen;     /* 0 window, 1 full screen */
     int vsync;          /* 1 fifo, 0 mailbox */
     int stretch;        /* 1 stretch to the window, 0 black bars */
-    int display;        /* which monitor the window opens on */
+    int display;        /* which monitor the window opens on: SDL's number when it was chosen */
+    char display_name[64]; /* its connector ("DP-2"), what is used (rsx_display_pick.h); empty: the largest */
     /* The present chain (rsx_vulkan_backend.c, vk_post_record), changed live. */
     int post_aa;        /* 0 off, 1 FXAA, 2 SMAA 1x */
     int upscale;        /* a frame smaller than the window: 0 bilinear, 1 FSR 1 */

@@ -7,9 +7,11 @@
 #if __has_include(<SDL.h>)
 #include <SDL.h>
 #define UPS_HAVE_SDL 1
+#include "rsx_display_pick.h"
 #elif __has_include(<SDL2/SDL.h>)
 #include <SDL2/SDL.h>
 #define UPS_HAVE_SDL 1
+#include "rsx_display_pick.h"
 #endif
 
 #include <cstdio>
@@ -84,7 +86,7 @@ extern "C" void upscale_mod_export(const port_settings* s)
     int out_h = 720 * (s->scale > 0 ? s->scale : 1);
 #ifdef UPS_HAVE_SDL
     if (s->fullscreen && SDL_InitSubSystem(SDL_INIT_VIDEO) == 0) {
-        int disp = s->display >= 0 && s->display < SDL_GetNumVideoDisplays() ? s->display : 0;
+        const int disp = rsx_display_pick();   /* the monitor the window will open on */
         SDL_DisplayMode dm;
         if (SDL_GetDesktopDisplayMode(disp, &dm) == 0 && dm.h > 0) out_h = dm.h;
         SDL_QuitSubSystem(SDL_INIT_VIDEO);
