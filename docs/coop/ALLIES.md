@@ -687,3 +687,58 @@ para a cópia de pose (`side` suavizado, histerese 0,6 / 0,3). Medido no log: mi
   mistura, matriz a matriz, a cópia com a pose que o job dos clipes deixou. Os mapas do doppelganger só
   voltam com a cópia em 100%. Quadros do pulo andando sem salto visível:
   `runs/allyanim_zeke_154550_388457/zeke_jump_fade.png`.
+
+### 12.3 Police e first_thug: roupa escolhida por grupos de glob [medido + testado]
+
+Dump dos globs do corpo (`show_body`: chave do grupo / byte de flags / palavras `+8`/`+0xC` de cada
+entrada de `[obj+0x128]+0x54`):
+
+- Zeke: 11 entradas, flags `0xC0/0xC4`, nenhuma escondida.
+- police: 53 entradas; quase todas `0x88` (bit 3 = escondido) em **sequências de chaves consecutivas**
+  (`7D7D..7D80`, 3 entradas cada; `8B6E..8B75`, todas com a mesma malha; `450E4`; `450E6..450E9`),
+  visíveis só `7B5C/7B5D` e `450F5..450FC`.
+- first_thug: 54 entradas, 2 visíveis; sequências `8F54/8F55`, `8F57/8F58`, `8F5A..8F5E`.
+
+Leitura: cada sequência é um "slot" de roupa/cabeça e o NPC escolhe uma variante de cada. **Quem escolhe
+no jogo: não achado ainda** (nenhum `ori 0x40`/`stb` nas funções de glob; `ADD_GEOM` tem 5 chamadores,
+entre eles a troca de clipe `func_000263BC`, então clipes também ligam geometria). Emulação: `ADD_GEOM`
+(0x30BAA4) na **primeira chave de cada sequência escondida** (ordenadas; a sequência quebra em salto > 1
+ou em chave que já tem entrada visível). Police: `7D7D 8B6E 450E4 450E6`, 11 -> 20 entradas visíveis;
+first_thug: `8F54 8F57 8F5A`, 2 -> 32. Os dois aparecem e andam:
+`runs/allyanim_police_155823_494112/body.png`, `runs/allyanim_militia_155910_501264/body.png`
+(o first_thug sai agachado/curvado: a variante escolhida pode não ser a "de pé"). O ice_elite também
+tinha sequências escondidas (`785 1312B 13133 38C40`) e agora desenha.
+
+### 12.4 Lista que faltava [testado, `PS3RECOMP_COOP_P2_ANIM=native`]
+
+| `p2_char` | Carrega | Desenha? | Nota | Screenshot (`runs/.../body.png` ou `native.png`) |
+|---|---|---|---|---|
+| laroche | sim | **sim** | colete, anda | `allyanim_laroche_160127_521037/body.png` |
+| wolfe | sim | **sim** | cabelo branco, anda | `allyanim_wolfe_160216_526938/body.png` |
+| shotgun_militia | sim | **sim** | | `allyanim_shotgun_militia_160304_534187/body.png` |
+| ice_heavy | sim | **sim** | armadura com escudo, `ROOT_SCALE` 1,25 | `allyanim_ice_heavy_160522_553209/body.png` |
+| ice_elite | sim | **sim** (com a escolha de roupa) | cristais de gelo, `ROOT_SCALE` 1,65 | `allyanim_ice_elite_160740_576667/body.png` |
+| ice_golem | sim | **sim** | gigante (`ROOT_SCALE` 3,0), mas fica no tamanho do Cole e ocupa a câmera do P2 | `allyanim_ice_golem_161004_597945/body.png` |
+| swamp_bomber | sim | **sim** (pequeno, amarelo) | | `allyanim_swamp_bomber_161053_604604/body.png` |
+| beast | sim | **sim** | corpo de lava; na câmera do P2 aparece alto, contra o céu (rig grande) | `allyanim_beast_161929_52992/native.png` |
+| plant_elite | sim | **não** | `model name table bad (n 76 first 76)`: o modelo **não tem junta de skin** (todos os nomes são nós sem pose); não é um rig de personagem como o resto. P2 fica Cole | - |
+| plant_giant | sim | **não** | idem | - |
+
+Nenhum travou nem crashou. Para golem/beast (e o `ROOT_SCALE` em geral) o corpo usa a escala do clone;
+escala própria e câmera mais longe ficam como pendência (só relatório).
+
+### 12.5 `native` como padrão? Não (ainda) [testado]
+
+Rodada com `native` em Kuo, Nix, John e beast (`runs/allyanim_{kuo_162156_74510,nix_162421_94605,
+john_162646_113775,beast_161929_52992}/native.png`): troca para a cópia no pulo, na mira de lado
+(`side 0,66`) e no golpe (`side 0,00` com velocidade, 900 ms), e volta no chão, como desenhado.
+Achados que seguram o padrão em `copy`:
+
+- os registros de locomoção são **os mesmos para todos** (`0x4192C500` idle, `0x42AA1810` andar,
+  `0x42AA0B20` correr em Zeke, Kuo, Nix, John): é um conjunto genérico de NPC, não o do aliado. Na Kuo,
+  o idle genérico sai agachado;
+- beast, ice_golem e outros não têm `CAnimIdle`: o `native` não liga (precisa dos três);
+- a direção do strafe não foi achada (12.1).
+
+Escolha automática das chaves por dicionário (`6a13b0f`): idle = o `CAnimIdle` do dicionário; andar /
+correr = o strafe com velocidade mais perto de 150 / 650 cm/s, quando as chaves do Zeke não existem.
