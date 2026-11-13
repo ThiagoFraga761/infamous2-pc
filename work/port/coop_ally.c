@@ -30,6 +30,26 @@ static const coop_ally_def k_allies[] = {
     { "kuo_prisoner", "kuo_prisoner", 0x78Fu },
     { "nix",          "nix",          0x78Au },
     { "nix_militia",  "nix_militia",  0x78Cu },
+    /* the rest of the character table (0x8D2868, {name, id}: ALLIES.md 11.3); names lower-case + '_',
+     * under 24 chars (settings.cpp p2_char) */
+    { "bertrand",        "bertrand",                     0x798u },
+    { "laroche",         "laroche",                      0x799u },
+    { "sara",            "sara",                         0x7A0u },
+    { "john",            "john",                         0x7A1u },
+    { "wolfe",           "wolfe",                        0x7A2u },
+    { "police",          "police",                       0x790u },
+    { "militia",         "first_thug",                   0x764u },
+    { "militia_heavy",   "militia_heavy",                0x76Fu },
+    { "shotgun_militia", "Shotgun_Militia",              0x772u },
+    { "ice_soldier",     "ice_soldier",                  0x774u },
+    { "ice_heavy",       "ice_heavy",                    0x77Du },
+    { "ice_elite",       "ice_elite",                    0x785u },
+    { "ice_golem",       "ice_golem",                    0x784u },
+    { "swamp_monster",   "swamp_monster_melee",          0x793u },
+    { "swamp_bomber",    "swamp_monster_suicide_bomber", 0x796u },
+    { "plant_elite",     "plant_elite",                  0x781u },
+    { "plant_giant",     "plant_giant",                  0x780u },
+    { "beast",           "beast",                        0x79Fu },
 };
 
 const coop_ally_def* coop_ally_lookup(const char* name)
@@ -161,7 +181,7 @@ static void read_env(void)
     if (k1 && k1[0] && strlen(k1) < sizeof g_k1_name) snprintf(g_k1_name, sizeof g_k1_name, "%s", k1);
     if (g_def && g_k2 != K_OFF) { fprintf(stderr, "[coop skin] P2_CHAR=%s wins over P2_SKIN=%s\n", g_def->name, g_k2_name); g_k2 = K_OFF; }
     if (v && v[0] && !g_def && strcasecmp(v, "cole"))
-        fprintf(stderr, "[coop ally] PS3RECOMP_COOP_P2_CHAR=%s unknown (cole, zeke, kuo, nix, zeke_classic, kuo_fbi, kuo_prisoner, nix_militia): P2 is Cole\n", v);
+        fprintf(stderr, "[coop ally] PS3RECOMP_COOP_P2_CHAR=%s unknown (cole, zeke, kuo, nix or another name of coop_ally.c's table, ALLIES.md 11.3): P2 is Cole\n", v);
 }
 
 /* The ally record (entry 0 of its proxy file) and its rig against Cole's. */
@@ -186,8 +206,8 @@ static int check_record(ppu_context* c, uint32_t hero)
     }
     /* joints are names[first..n): Cole 88, every NPC rig 89 (ALLIES.md 2.4) */
     if (!coop_ally_joints_cover(names[0] + first[0], cnt[0] - first[0], names[1] + first[1], cnt[1] - first[1])) {
-        fprintf(stderr, "[coop ally] %s's rig lacks some of Cole's %u joints\n", g_def->pack, cnt[1] - first[1]);
-        return 0;
+        fprintf(stderr, "[coop ally] %s's rig lacks some of Cole's %u joint names%s\n", g_def->pack, cnt[1] - first[1], g_body_full == BODY_DOP ? " (the body maps by chain or by bind position: going on)" : "");
+        if (g_body_full != BODY_DOP) return 0;
     }
     g_ally_rec = rec; g_ally_model = m[0];
     g_cole_nj = cnt[1] - first[1] > COLE_MAX_J ? COLE_MAX_J : cnt[1] - first[1];
@@ -633,11 +653,34 @@ static uint32_t map_by_chain(uint32_t d, uint32_t pairs[][2])
     /* all 174 skeleton nodes of the NPC rig (the pose buffer and the bind table hold every node, not only
      * the 89 named joints: the legs are nodes 150..160, ALLIES.md 11.1); Cole has 198 */
     const uint32_t an = node_count(ma), cn = node_count(g_cole_model);
-    if (an != 174 || cn < 198) { fprintf(stderr, "[coop ally] jmap chain: %u / %u skeleton nodes (174 / 198 expected)\n", an, cn); return 0; }
+    if (an < 174 || an > 255 || cn < 198) { fprintf(stderr, "[coop ally] jmap chain: %u / %u skeleton nodes (174+ / 198 expected)\n", an, cn); return 0; }
     g_ally_nodes = an; g_cole_nodes = cn;
-    for (uint32_t j = 0; j < 174; j++) {
-        const int cj = k_npc_to_cole[j];
-        const int side = ((j >= 15 && j <= 40) || j == 163 || j == 164) ? 0 : ((j >= 43 && j <= 68) || j == 165 || j == 166) ? 1 : -1;
+    /* nodes past 89: the table where the rig is the 174-node one measured on Zeke/Kuo/Nix; on others (the
+     * police rig has 179) a role from the bind position, levelled at the hips (node 1): legs (thigh, knee,
+     * ankle, foot, toe by height and forward reach), head and face above the shoulders, hand sockets */
+    float hip[3] = { 0, 0, 0 };
+    bind_pos(ma, 1, hip);
+    const float hz = hip[2] > 50.0f ? hip[2] : 118.0f;
+    for (uint32_t j = 0; j < an; j++) {
+        int cj = j < 174 ? k_npc_to_cole[j] : -1;
+        if (an != 174 && j >= 89) {
+            float p[3];
+            cj = -1;
+            if (bind_pos(ma, j, p)) {
+                const float z = p[2] / hz, ay = fabsf(p[1]);
+                const int r = p[1] < 0;
+                if (z > 1.38f && ay < 25.0f) cj = 104;                                  /* head and face */
+                else if (ay > 50.0f && z > 0.75f && z < 1.15f) cj = r ? 77 : 46;        /* hand sockets */
+                else if (ay <= 7.0f && z > 0.70f && z < 0.92f) cj = 13;                 /* hips centre */
+                else if (ay > 7.0f && ay < 30.0f) {
+                    if (z > 0.70f && z < 0.92f) cj = r ? 24 : 14;                        /* thigh */
+                    else if (z > 0.33f && z <= 0.70f) cj = r ? 25 : 15;                  /* knee */
+                    else if (z > 0.04f && z <= 0.33f) cj = r ? 26 : 16;                  /* ankle */
+                    else if (z <= 0.04f) cj = p[0] > 25.0f ? (r ? 28 : 18) : (r ? 27 : 17);   /* toe / foot */
+                }
+            }
+        }
+        const int side = ((j >= 15 && j <= 40) || cj == 46 || (an == 174 && (j == 163 || j == 164))) ? 0 : ((j >= 43 && j <= 68) || cj == 77 || (an == 174 && (j == 165 || j == 166))) ? 1 : -1;
         if (cj >= 0) {
             g_head[g_nhead].aj = j; g_head[g_nhead].cj = (uint32_t)cj; g_head[g_nhead].own = 0; g_head[g_nhead].side = side;
             if (!bind_pos(g_cole_model, g_head[g_nhead].cj, g_head[g_nhead].pb)) g_head[g_nhead].pb[0] = g_head[g_nhead].pb[1] = g_head[g_nhead].pb[2] = 0;
@@ -713,6 +756,33 @@ static void hide_kit(ppu_context* c, uint32_t cl)
         if (hide_body(c, o) > 0) hid++;
     }
     fprintf(stderr, "[coop ally] Cole's kit on the clone: %d object(s) hidden (container 0x%08X, %u objects)\n", hid, C, N);
+}
+
+
+/* Some NPC models come with every glob group hidden (police, first_thug: the NPC picks an outfit later by
+ * script). Measured: on those the body drew nothing. Log the groups and, when none is shown, ADD_GEOM
+ * (func_0030BAA4) one entry per group key so something draws (ALLIES.md 11.3). */
+static void show_body(ppu_context* c, uint32_t o)
+{
+    const uint32_t ro = rd32(o + 0x128);
+    if (!ok(ro, 0x60)) return;
+    const uint32_t g = rd32(ro + 0x30), ents = rd32(ro + 0x54), n = ok(g, 8) ? rd32(g + 4) : 0;
+    if (!n || n > 512 || !ok(ents, 16 * n)) return;
+    uint32_t shown = 0;
+    for (uint32_t i = 0; i < n; i++) if (!(vm_base[ents + 16 * i] & 8)) shown++;
+    fprintf(stderr, "[coop ally] body globs: %u entries, %u shown\n", n, shown);
+    if (shown) return;
+    uint32_t keys[64]; int nk = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        const uint32_t p = rd32(ents + 16 * i + 4) & ~0xFu;
+        if (!ok(p, 4)) continue;
+        const uint32_t k = rd32(p);
+        int seen = 0; for (int j = 0; j < nk; j++) if (keys[j] == k) seen = 1;
+        if (!seen && nk < 64) keys[nk++] = k;
+    }
+    for (int j = 0; j < nk; j++) call(c, 0x0030BAA4u, o, keys[j], 0);
+    shown = 0; for (uint32_t i = 0; i < n; i++) if (!(vm_base[ents + 16 * i] & 8)) shown++;
+    fprintf(stderr, "[coop ally] body globs: all were hidden, ADD_GEOM on %d groups -> %u shown\n", nk, shown);
 }
 
 static uint32_t dop_attach(ppu_context* c, uint32_t cl)
@@ -839,6 +909,7 @@ static uint32_t dop_attach(ppu_context* c, uint32_t cl)
     if (rd32(d + 0x1CD0) != cl || !nm) { wr32(d + 0x2B4, 0); wr32(d + 0x2B0, d + 0x2C0); call(c, 0x001B1AC8u, d, 0, 0); fprintf(stderr, "[coop ally] dop: not wrapped, unspawned\n"); return 0; }
     hide_body(c, cl);
     hide_kit(c, cl);
+    show_body(c, d);
     { const char* dp = getenv("PS3RECOMP_COOP_P2_DICTDUMP");
       if (dp) {   /* the animation dictionaries of both records ([[rec+0x24]], +0x24 entries {key, cell}, +0x28 count) */
           const uint32_t rr[2] = { g_ally_rec, rd32(cl + 0x14) };

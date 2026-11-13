@@ -195,6 +195,7 @@ extern "C" int coop_call_addr(struct ppu_context* c, uint32_t addr)
     case 0x004E2B48u: func_004E2B48(c); break;   /* CDoppelganger::ADD_JOINT_MAP (this, args, mask) */
     case 0x004E42B8u: func_004E42B8(c); break;   /* CDoppelganger::WRAP (this, args, mask) */
     case 0x0030BA6Cu: func_0030BA6C(c); break;   /* REMOVE_GEOM (obj, group) */
+    case 0x0030BAA4u: func_0030BAA4(c); break;   /* ADD_GEOM (obj, group) */
     case 0x0030BF40u: func_0030BF40(c); break;   /* make an animation (owner, 0x324, key, dictionary) -> r3 */
     case 0x006AC0A4u: func_006AC0A4(c); break;   /* CAnimation::set_ALPHA (anim, f1) */
     case 0x0001FE34u: func_0001FE34(c); break;   /* CAnimation::set_MASTER_SPEED (anim, f1) */

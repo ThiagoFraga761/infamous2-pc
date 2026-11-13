@@ -621,3 +621,39 @@ A mistura entre os três é contínua (por quadro). **A troca native <-> cópia 
 com os braços do NPC, não os do Cole).
 
 Padrão continua `copy`.
+
+### 11.3 Outros modelos como corpo do P2 [testado]
+
+Fonte da lista: a tabela `{nome, id}` de personagens do EBOOT em `0x8D2868` (69 entradas; as de
+personagem são as 33 primeiras, o resto são pacotes de UGC/missão/vídeo). Atenção: o nome em cada
+entrada é o do **id anterior** (a tabela fica deslocada de uma posição); os símbolos certos são os de
+2.2 (`zeke` 0x788, `police` 0x790...), conferidos pelo `func_0007F154` (catálogo) e pelo registro de
+proxy do pacote. Todos os pacotes testados entram pela fila em 0,2..0,6 s, o registro é `SNpcData` e o
+rig tem 89 juntas com nome; nenhum travou, nenhum crashou (1 execução curta cada, ~70 quadros/5 s com
+outras instâncias rodando).
+
+| `p2_char` | Pacote | `ROOT_SCALE` | Nós ES03 | Mapa | Desenha? | Screenshot (`runs/.../body.png`) |
+|---|---|---|---|---|---|---|
+| zeke, kuo, nix | (10.10) | | 174 | cadeia | sim | ver 10.10 / 11.1 |
+| john | `john` | 1,00 | 174 | cadeia | **sim** (terno escuro, anda) | `allyanim_john_152607_220810` |
+| bertrand | `bertrand` | 1,10 | | cadeia | **sim** | `allyanim_bertrand_152919_248220` |
+| sara | `sara` | | | cadeia | **sim** (blusa roxa) | `allyanim_sara_153134_267602` |
+| ice_soldier | `ice_soldier` | 1,13 | 174 | cadeia | **sim** (armadura) | `allyanim_ice_soldier_152743_236027` |
+| swamp_monster | `swamp_monster_melee` | 1,45 | | cadeia | **sim** (corpo de monstro, braços longos) | `allyanim_swamp_monster_152830_241538` |
+| militia_heavy | `militia_heavy` | | | cadeia | **sim** | `allyanim_militia_heavy_153222_273189` |
+| militia | `first_thug` | 1,17 | | cadeia | **não** (corpo invisível) | `allyanim_militia_152654_229681` |
+| police | `police` | 0,95 | **179** | cadeia (papéis por posição) | **não** (53 globs, 11 visíveis, nada na tela) | `allyanim_police_153348_286550` |
+
+Os demais nomes da tabela de `coop_ally.c` (`laroche`, `wolfe`, `shotgun_militia`, `ice_heavy`,
+`ice_elite`, `ice_golem`, `swamp_bomber`, `plant_elite`, `plant_giant`, `beast`) **não foram testados**;
+gigantes e golems devem ter rig diferente (o mapa por cadeia cai no por posição).
+
+Mudanças para isso: o mapa por cadeia aceita esqueletos com mais de 174 nós (os nós além de 89 ganham
+papel pela posição de bind: perna por altura, cabeça/rosto acima dos ombros, soquetes de mão);
+`check_record` só avisa (não desiste) quando o rig não tem os nomes de junta do Cole; `show_body` loga os
+globs do corpo e, se todos vierem escondidos, faz `ADD_GEOM` em cada grupo. **Por que police e
+first_thug não aparecem: não achado ainda** (palpite: o NPC escolhe roupa/cabeça por script na
+inicialização, que o corpo não roda; 42 dos 53 globs do police vêm escondidos).
+
+`settings.cpp`: `coop_p2_char` passou de 16 para 24 bytes (`swamp_monster`, `shotgun_militia`); a
+validação continua minúsculas + `_`.

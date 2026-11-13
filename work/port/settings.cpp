@@ -399,7 +399,7 @@ int port_settings_save(const port_settings* in, const char* path)
             "mouse_sensitivity = %.2f\n"
             "p2_skin = %s      ; P2's Cole skin: default, kessler, gold_amp, jbintro (empty: P1's)\n"
             "p1_skin = %s      ; P1's skin, through the game's own change (saved, reloads the world)\n"
-            "p2_char = %s      ; who P2 plays: cole, zeke, kuo, nix (zeke_classic, kuo_fbi, kuo_prisoner, nix_militia)\n",
+            "p2_char = %s      ; who P2 plays: cole, zeke, kuo, nix (zeke_classic, kuo_fbi, kuo_prisoner, nix_militia, police, militia, john, ... docs/coop/ALLIES.md 11.3)\n",
             s->scale, s->fullscreen, s->vsync, s->stretch, s->display, s->display_name,
             k_aa_names[s->post_aa], k_up_names[s->upscale], k_down_names[s->downscale],
             sharpen_text(s->sharpen).c_str(), s->fov, s->ultrawide,
