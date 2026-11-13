@@ -499,3 +499,47 @@ seja, quando o P2 tem câmera). Sem ele as juntas do tronco ficam com a cópia d
 Variáveis: `PS3RECOMP_COOP_P2_SKIN=all|head`, `PS3RECOMP_COOP_P2_RIGLAG` (`-2` bind, `0..3` mapa
 por quadro), `PS3RECOMP_COOP_P2_RIGLOG=1` (sonda de atraso), `PS3RECOMP_COOP_P2_HEAD=free` (juntas da
 cabeça sem mapa), `PS3RECOMP_COOP_P2_MAPTEST=1`.
+
+### 10.9 Mapa por cadeia, a partir da tabela de pais [medido + testado]
+
+**Tabela de pais**: o bloco `[modelo+0x14]` é um esqueleto Edge (`"ES03"` em `+0x30`: tamanho, nº de
+nós 174/198, pose base em `+0x40`). Os `int16` de pai de todos os nós ficam em
+`(bloco + 0x12) + hword[bloco + 0x12]` (deslocamento relativo ao campo; Zeke `bloco+0x2EC8`, Cole
+`bloco+0x36C4`). As juntas de skin são os nós `0..n-1` (n = 89 / 88): lendo assim, o osso médio dá
+15,6 cm; lendo como `primeiro..total` dá 106 cm. Subindo cada junta até a junta de skin mais próxima saem
+as duas árvores (`k_npc_tree` / `k_cole_tree` em `coop_ally.c`, conferidas em runtime):
+
+| Papel | NPC (Zeke) | Cole |
+|---|---|---|
+| raiz, quadril | 0; 1, 2 | 0; 4, 5 |
+| ajudantes do pé (z 1..2) | 3/4, 5/6 | 6/7, 8/9 |
+| raiz 2, coluna | 7; 8, 9, 10, 11, 12 (peito 145) | 10; 11, 12, 36, 37, 38 (123) |
+| raiz da clavícula (alta) | 13 / 41 (z 172) | 39 / 70 |
+| clavícula, ombro, ajudante | 14, 15, 16 / 42, 43, 44 | 40, 41, 42 / 71, 72, 73 |
+| mão, 5 dedos (4 juntas cada), extra | 17, 18..39, 40 / 45, 46..67, 68 | 46, 47..68, 69 / 77, 78..87, 76 |
+| pernas | nenhuma junta de skin | 14..23 / 24..33 |
+| pescoço e cabeça | 69..88 | nenhuma junta |
+
+**Mapa** (`k_npc_to_cole`): cada papel na sua contraparte; dedos andam com a mão (copiados um a um
+viravam garras longas: os binds dos dedos do Cole têm escala 1,25); raízes de clavícula do NPC e a
+cabeça andam com o peito do Cole (38).
+
+**Como aplica**: todas as 89 juntas pegam, em `coop_ally_frame`, a matriz de skin da contraparte. Copiar
+o *frame* de mundo (o jeito do `vf33`) dobrava os ombros e esticava o pescoço
+(`runs/allyanim_zeke_134639_686024`): os eixos das juntas dos dois rigs não batem. Duas correções:
+
+- **rígido**: os binds do Cole têm escala (38: 0,5 num eixo; ombro/clavícula 1,22..1,54; mão 1,25), então
+  a matriz de skin dele não é rígida. Cada cópia vira rotação ortonormal (Gram-Schmidt nas colunas) na
+  escala uniforme do objeto (a da raiz, 1,11), em volta da posição de bind da junta do Cole;
+- **T contra A**: no bind o braço do NPC (ombro 15 -> mão 17) aponta (0,43, ±0,63, -0,65); o do Cole
+  (41 -> 46) (0,21, ±0,39, -0,90). `P` (por lado, rotação de Rodrigues em volta do ombro do NPC, 23°)
+  leva o braço do aliado para o A do Cole; as juntas do braço recebem `skin_cole * P`.
+  `PS3RECOMP_COOP_P2_ARMFIX=0` desliga.
+
+Resultado: `runs/allyanim_zeke_135301_736657/zeke_chain_p1view.png` (vista do P1: o Zeke andando, cabeça,
+cabelo, braços balançando, mãos normais) e `zeke_chain_p2view.png` (câmera do P2, colada atrás: a cabeça
+parece alta pela perspectiva). Se as árvores não baterem (outro rig), cai no mapa por posição (10.4);
+`PS3RECOMP_COOP_P2_JMAP=bind` força esse.
+
+Sobra: as pernas do NPC não têm junta de skin além de quadril e pés, então não dobram joelho; os dedos não
+mexem; a cabeça não vira (anda com o peito).

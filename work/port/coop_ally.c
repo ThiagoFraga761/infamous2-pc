@@ -100,7 +100,8 @@ static int g_head_free;
 static uint32_t g_dop;   /* the ally body (CDoppelganger), 0 when none */
 static struct { uint32_t j; uint8_t m[48]; } g_bind_save[64];
 static uint32_t g_nbind, g_bind_tab;
-static struct { uint32_t aj, cj; } g_head[128];
+static struct { uint32_t aj, cj; int own, side; float pb[3]; } g_head[128];   /* own: copy from the body's joint cj; side: arm correction 0 L, 1 R, -1 none */
+static int g_chain;
 static uint32_t g_nhead;
 static uint32_t g_maptest;   /* PS3RECOMP_COOP_P2_MAPTEST: 1 + the probed map */   /* PS3RECOMP_COOP_P2_JMAP=name: the by-name maps (ALLIES.md 10.3: they crumple the body) */
 static uint32_t g_dop_xsrc = 5;   /* PS3RECOMP_COOP_P2_XJOINT: Cole's joint that drives the ally rig's extra one */
@@ -534,6 +535,109 @@ static int bind_pos(uint32_t model, uint32_t j, float p[3])
     return 1;
 }
 /* every ally joint -> the nearest Cole joint in bind pose (rigs levelled at the pelvis); a tie goes to the same name */
+
+/* ---- map by chain (ALLIES.md 10.9) ----
+ * The skeleton block [model+0x14] is an Edge skeleton ("ES03" at +0x30); the int16 parent of every node is at
+ * (block + 0x12) + hword[block + 0x12] (self-relative), nodes 0..n-1 being the skin joints (bone lengths
+ * prove it: 15.6 cm mean against 106 cm for the other reading). Walking each skin joint up to the nearest
+ * skin joint gives the two trees below, measured on zeke_militia and cole_default. They are the same rig
+ * family: hips, foot helpers, spine, clavicle, shoulder, hand and five fingers on each side; the NPC rig adds
+ * a neck and a 20-joint head, Cole's adds the legs (14..33) and has no head joint at all. Where both trees
+ * are these, each ally joint takes its counterpart: hips, foot helpers, spine, shoulders, hands; the
+ * fingers ride the hand (Cole's finger binds are scaled 1.25 and differ in length: copied one by one they
+ * came out as long claws), the NPC rig's high clavicle roots (13, 41, at head height) and the head ride
+ * the chest (Cole 38; with Cole's clavicles the neck was pulled by the arm swing). */
+static const int8_t k_npc_tree[89] = { -1,0,1,1,3,1,5,1,7,8,9,10,11,12,13,14,15,15,17,18,19,20,17,22,23,24,25,22,27,28,29,22,31,32,33,22,35,36,37,22,15,12,41,42,43,43,45,46,47,48,45,50,51,52,53,50,55,56,57,50,59,60,61,50,63,64,65,50,43,12,69,70,71,72,72,72,72,72,72,72,72,72,72,72,72,72,72,72,72 };
+static const int8_t k_cole_tree[88] = { -1,0,0,0,0,4,4,6,4,8,4,10,11,12,13,14,15,16,17,16,19,15,21,21,13,24,25,26,27,26,29,25,31,31,12,34,12,36,37,38,39,40,41,42,42,41,41,46,47,48,49,46,51,52,53,54,51,56,57,58,51,60,61,62,51,64,65,66,51,41,38,70,71,72,73,73,72,72,77,78,79,80,77,82,83,84,85,82 };
+static const int8_t k_npc_to_cole[89] = { 0,4,5,6,7,8,9,10,11,12,36,37,38,38,40,41,42,46,46,46,46,46,46,46,46,46,46,46,46,46,46,46,46,46,46,46,46,46,46,46,69,38,71,72,73,77,77,77,77,77,77,77,77,77,77,77,77,77,77,77,77,77,77,77,77,77,77,77,76,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1 };
+#define NPC_HEAD_BASE 12
+static int skin_tree(uint32_t model, uint32_t n, int out[])
+{
+    const uint32_t blk = rd32(model + 0x14), total = rd16(model);
+    if (!ok(blk, 0x20) || total < n || total > 1024) return 0;
+    const uint32_t pt = blk + 0x12 + rd16(blk + 0x12);
+    if (!ok(pt, 2 * total)) return 0;
+    for (uint32_t j = 0; j < n; j++) {
+        int x = (int)j, k = 0;
+        do { x = (int16_t)rd16(pt + 2 * (uint32_t)x); } while (x >= (int)n && ++k < 1024);
+        if (x >= (int)total || k >= 1024) return 0;
+        out[j] = x < 0 ? -1 : x;
+    }
+    return 1;
+}
+
+/* The T/A correction of the arms. The NPC rig binds its arms out (shoulder 15 -> hand 17 at ~45 deg below the
+ * horizontal), Cole's hang (41 -> 46, close to vertical), so a copied skin matrix keeps the ally's arm out
+ * by that angle. P (per side, in model space) turns the ally's whole arm subtree about its shoulder so that
+ * shoulder -> hand points like Cole's; the arm joints then take skin_cole * P. Rodrigues from the two unit
+ * directions. */
+static float g_armP[2][12];
+static int g_arm_ok;
+static void rot_between(const float u[3], const float v[3], float R[9])
+{
+    const float c = u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
+    float a[3] = { u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0] };
+    const float k = 1.0f / (1.0f + (c > -0.999f ? c : -0.999f));
+    R[0] = c + a[0] * a[0] * k;        R[1] = a[0] * a[1] * k - a[2];  R[2] = a[0] * a[2] * k + a[1];
+    R[3] = a[1] * a[0] * k + a[2];     R[4] = c + a[1] * a[1] * k;     R[5] = a[1] * a[2] * k - a[0];
+    R[6] = a[2] * a[0] * k - a[1];     R[7] = a[2] * a[1] * k + a[0];  R[8] = c + a[2] * a[2] * k;
+}
+static void arm_fix(uint32_t ma)
+{
+    static const int sh_a[2] = { 15, 43 }, hd_a[2] = { 17, 45 }, sh_c[2] = { 41, 72 }, hd_c[2] = { 46, 77 };
+    g_arm_ok = 0;
+    const char* af = getenv("PS3RECOMP_COOP_P2_ARMFIX");
+    if (af && af[0] == '0') return;
+    for (int sd = 0; sd < 2; sd++) {
+        float a0[3], a1[3], c0[3], c1[3], u[3], v[3], R[9];
+        if (!bind_pos(ma, (uint32_t)sh_a[sd], a0) || !bind_pos(ma, (uint32_t)hd_a[sd], a1) || !bind_pos(g_cole_model, (uint32_t)sh_c[sd], c0) || !bind_pos(g_cole_model, (uint32_t)hd_c[sd], c1)) return;
+        float lu = 0, lv = 0;
+        for (int k = 0; k < 3; k++) { u[k] = a1[k] - a0[k]; v[k] = c1[k] - c0[k]; lu += u[k] * u[k]; lv += v[k] * v[k]; }
+        lu = sqrtf(lu); lv = sqrtf(lv);
+        if (lu < 1e-3f || lv < 1e-3f) return;
+        for (int k = 0; k < 3; k++) { u[k] /= lu; v[k] /= lv; }
+        rot_between(u, v, R);
+        float* P = g_armP[sd];
+        for (int y = 0; y < 3; y++) {
+            for (int x = 0; x < 3; x++) P[4 * y + x] = R[3 * y + x];
+            P[4 * y + 3] = a0[y] - (R[3 * y] * a0[0] + R[3 * y + 1] * a0[1] + R[3 * y + 2] * a0[2]);   /* about the shoulder */
+        }
+        fprintf(stderr, "[coop ally] arm %s: ally shoulder->hand (%.2f %.2f %.2f), Cole's (%.2f %.2f %.2f), turned %.0f deg\n", sd ? "R" : "L",
+                (double)u[0], (double)u[1], (double)u[2], (double)v[0], (double)v[1], (double)v[2], (double)(acosf(fmaxf(-1.0f, fminf(1.0f, u[0] * v[0] + u[1] * v[1] + u[2] * v[2]))) * 57.2958f));
+    }
+    g_arm_ok = 1;
+}
+static uint32_t map_by_chain(uint32_t d, uint32_t pairs[][2])
+{
+    int ta[COLE_MAX_J], tc[COLE_MAX_J];
+    const uint32_t ma = rd32(rd32(d + 0x190) + 0x614);
+    if (g_ally_nj != 89 || g_cole_nj != 88 || !skin_tree(ma, 89, ta) || !skin_tree(g_cole_model, 88, tc)) { fprintf(stderr, "[coop ally] jmap chain: rigs of %u/%u joints or no parent table\n", g_ally_nj, g_cole_nj); return 0; }
+    for (int j = 0; j < 89; j++) if (ta[j] != k_npc_tree[j]) { fprintf(stderr, "[coop ally] jmap chain: the ally's tree differs at joint %d (parent %d, NPC rig %d)\n", j, ta[j], k_npc_tree[j]); return 0; }
+    for (int j = 0; j < 88; j++) if (tc[j] != k_cole_tree[j]) { fprintf(stderr, "[coop ally] jmap chain: Cole's tree differs at joint %d (parent %d, expected %d)\n", j, tc[j], k_cole_tree[j]); return 0; }
+    uint32_t n = 0;
+    g_nhead = 0;
+    /* every joint takes the skin matrix of its counterpart after the update (coop_ally_frame): the two rigs'
+     * joint frames do not share axes (copying world frames, the doppelganger's own way, folds the shoulders
+     * and stretches the neck: runs/allyanim_zeke_134639_686024), skin matrices do not care. The head (no
+     * counterpart) takes the chest's (Cole 38, what the ally's chest 12 takes): it rides the chest rigidly.
+     * The arms get the T/A correction P (arm_fix). The doppelganger maps stay (by chain): they keep its
+     * own pass sane but are overwritten. */
+    for (uint32_t j = 0; j < 89; j++) {
+        const int cj = k_npc_to_cole[j];
+        const int side = (j >= 15 && j <= 40) ? 0 : (j >= 43 && j <= 68) ? 1 : -1;
+        g_head[g_nhead].aj = j; g_head[g_nhead].cj = (uint32_t)(cj < 0 ? k_npc_to_cole[NPC_HEAD_BASE] : cj); g_head[g_nhead].own = 0; g_head[g_nhead].side = side;
+        if (!bind_pos(g_cole_model, g_head[g_nhead].cj, g_head[g_nhead].pb)) g_head[g_nhead].pb[0] = g_head[g_nhead].pb[1] = g_head[g_nhead].pb[2] = 0;
+        g_nhead++;
+        if (cj < 0) continue;
+        g_map_rigid[n] = 0; g_map_aj[n] = j; g_map_cj[n] = (uint32_t)cj;
+        pairs[n][0] = g_ally_j[j]; pairs[n][1] = g_cole_j[cj]; n++;
+    }
+    arm_fix(ma);
+    g_chain = 1;
+    fprintf(stderr, "[coop ally] joint maps by chain: %u; %u joints take their counterpart's skin matrix\n", n, g_nhead);
+    return n;
+}
+
 static uint32_t map_by_bind(uint32_t d, uint32_t pairs[][2])
 {
     static float pc[COLE_MAX_J][3], pa[COLE_MAX_J][3];
@@ -623,7 +727,12 @@ static uint32_t dop_attach(ppu_context* c, uint32_t cl)
     if (g_map_by_name) {
         for (uint32_t i = 0; i < g_cole_nj; i++) { pairs[np][0] = g_cole_j[i]; pairs[np][1] = g_cole_j[i]; np++; }
         if (g_ally_x && g_cole_nj > 6) { pairs[np][0] = g_ally_x; pairs[np][1] = g_cole_j[g_dop_xsrc]; np++; }
-    } else np = map_by_bind(d, pairs);
+    } else {
+        g_chain = 0;
+        const char* jm = getenv("PS3RECOMP_COOP_P2_JMAP");
+        if (!(jm && !strcasecmp(jm, "bind"))) np = map_by_chain(d, pairs);
+        if (!np) np = map_by_bind(d, pairs);
+    }
     for (uint32_t i = 0; i < np; i++) {
         memset(vm_base + DOP_ARGS, 0, 0x40);
         wr32(DOP_ARGS, pairs[i][0]); wr32(DOP_ARGS + 4, pairs[i][1]);
@@ -653,6 +762,8 @@ static uint32_t dop_attach(ppu_context* c, uint32_t cl)
     if (getenv("PS3RECOMP_COOP_P2_MAPTEST")) {
         /* probe: the rigid maps get identity + translation (10,20,30); dop_log prints what +0xF8 becomes */
         for (uint32_t i = 0; i < nm; i++) if (g_map_rigid[i]) { const uint32_t m = DOP_MAPS + DOP_MAP_SZ * i; wrf(m + 0x40, 10.0f); wrf(m + 0x44, 20.0f); wrf(m + 0x48, 30.0f); if (!g_maptest) g_maptest = i + 1; }
+    } else if (g_chain) {
+        nrig = g_nhead;   /* map_by_chain set the head list */
     } else if (!g_map_by_name && nm == np) {
         /* the head and face joints ride the neck rigidly. vf33 applies a map's matrix after the source
          * joint, in world space (probe: +0x40 = (10,20,30) moved the target by exactly that, unrotated):
@@ -688,7 +799,7 @@ static uint32_t dop_attach(ppu_context* c, uint32_t cl)
                 float pa[3];
                 const int trunk = bind_pos(ma, g_map_aj[i], pa) && fabsf(pa[1]) < 30.0f;
                 if (!(all || (headonly ? g_map_rigid[i] : (trunk || g_map_rigid[i])))) continue;
-                g_head[g_nhead].aj = g_map_aj[i]; g_head[g_nhead].cj = g_map_cj[i]; g_nhead++;
+                g_head[g_nhead].aj = g_map_aj[i]; g_head[g_nhead].cj = g_map_cj[i]; g_head[g_nhead].own = 0; g_head[g_nhead].side = -1; g_nhead++;
             }
             fprintf(stderr, "[coop ally] %u joints take Cole's skin matrix after the update (%s)\n", g_nhead, all ? "all" : headonly ? "head" : "trunk + head");
             g_nrigid = 0;
@@ -713,6 +824,20 @@ static uint32_t dop_attach(ppu_context* c, uint32_t cl)
     if (rd32(d + 0x1CD0) != cl || !nm) { wr32(d + 0x2B4, 0); wr32(d + 0x2B0, d + 0x2C0); call(c, 0x001B1AC8u, d, 0, 0); fprintf(stderr, "[coop ally] dop: not wrapped, unspawned\n"); return 0; }
     hide_body(c, cl);
     hide_kit(c, cl);
+    { const char* dp = getenv("PS3RECOMP_COOP_P2_SKELDUMP");
+      if (dp) {   /* the skeleton block of both models, raw, for offline reading (ALLIES.md 10.9) */
+          const uint32_t mm[2] = { rd32(rd32(d + 0x190) + 0x614), g_cole_model };
+          for (int w = 0; w < 2; w++) {
+              char fn[512]; snprintf(fn, sizeof fn, "%s/skel_%s.bin", dp, w ? "cole" : "ally");
+              FILE* f = fopen(fn, "wb");
+              if (!f) continue;
+              const uint32_t sk = rd32(mm[w] + 0x14);
+              fwrite(vm_base + mm[w], 1, 0x40, f);   /* model header */
+              if (ok(sk, 0x8000)) fwrite(vm_base + sk, 1, 0x8000, f);
+              fclose(f);
+              fprintf(stderr, "[coop ally] skeleton dump %s: model 0x%08X block 0x%08X\n", fn, mm[w], sk);
+          }
+      } }
     return d;
 }
 
@@ -793,5 +918,35 @@ void coop_ally_frame(void)
     if (sd < 0 || sd > 1 || sc < 0 || sc > 1) return;
     const uint32_t bd = rd32(g_dop + 0x238 + 0x60 * (uint32_t)sd), bc = rd32(g_dop_cl + 0x238 + 0x60 * (uint32_t)sc);
     if (!ok(bd, 48 * g_ally_nj) || !ok(bc, 48 * g_cole_nj)) return;
-    for (uint32_t i = 0; i < g_nhead; i++) memcpy(vm_base + bd + 48 * g_head[i].aj, vm_base + bc + 48 * g_head[i].cj, 48);
+    /* Cole's rig carries scale in its binds (38: 0.5 on one axis, the arm joints 1.2..1.5), so his skin
+     * matrices are not rigid. Every copied matrix is made rigid about the Cole joint's bind position: the
+     * rotation orthonormalized (Gram-Schmidt on the columns) at the object's uniform scale (the root's, 1.11),
+     * the joint itself kept where Cole's skin puts it */
+    float s0 = 1.0f;
+    { const float a = rdf(bc), b = rdf(bc + 16), cc = rdf(bc + 32); s0 = sqrtf(a * a + b * b + cc * cc); if (!(s0 > 0.1f && s0 < 10.0f)) s0 = 1.0f; }
+    for (uint32_t i = 0; i < g_nhead; i++) {
+        const uint32_t src = (g_head[i].own ? bd : bc) + 48 * g_head[i].cj, dst = bd + 48 * g_head[i].aj;
+        if (g_head[i].own || !g_chain) { memcpy(vm_base + dst, vm_base + src, 48); continue; }
+        float k[12], r[12], o[12];
+        for (int q = 0; q < 12; q++) k[q] = rdf(src + 4 * (uint32_t)q);
+        const float* pb = g_head[i].pb;
+        float c0[3] = { k[0], k[4], k[8] }, c1[3] = { k[1], k[5], k[9] }, c2[3];
+        float n0 = sqrtf(c0[0] * c0[0] + c0[1] * c0[1] + c0[2] * c0[2]);
+        if (n0 < 1e-6f) { memcpy(vm_base + dst, vm_base + src, 48); continue; }
+        for (int q = 0; q < 3; q++) c0[q] /= n0;
+        const float dp = c0[0] * c1[0] + c0[1] * c1[1] + c0[2] * c1[2];
+        for (int q = 0; q < 3; q++) c1[q] -= dp * c0[q];
+        const float n1 = sqrtf(c1[0] * c1[0] + c1[1] * c1[1] + c1[2] * c1[2]);
+        if (n1 < 1e-6f) { memcpy(vm_base + dst, vm_base + src, 48); continue; }
+        for (int q = 0; q < 3; q++) c1[q] /= n1;
+        c2[0] = c0[1] * c1[2] - c0[2] * c1[1]; c2[1] = c0[2] * c1[0] - c0[0] * c1[2]; c2[2] = c0[0] * c1[1] - c0[1] * c1[0];
+        float q3[3];
+        for (int y = 0; y < 3; y++) q3[y] = k[4 * y] * pb[0] + k[4 * y + 1] * pb[1] + k[4 * y + 2] * pb[2] + k[4 * y + 3];
+        for (int y = 0; y < 3; y++) {
+            r[4 * y] = s0 * c0[y]; r[4 * y + 1] = s0 * c1[y]; r[4 * y + 2] = s0 * c2[y];
+            r[4 * y + 3] = q3[y] - (r[4 * y] * pb[0] + r[4 * y + 1] * pb[1] + r[4 * y + 2] * pb[2]);
+        }
+        if (g_head[i].side >= 0 && g_arm_ok) mul34(r, g_armP[g_head[i].side], o); else memcpy(o, r, sizeof o);
+        for (int q = 0; q < 12; q++) wrf(dst + 4 * (uint32_t)q, o[q]);
+    }
 }
