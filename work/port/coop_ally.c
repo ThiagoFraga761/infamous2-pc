@@ -770,19 +770,31 @@ static void show_body(ppu_context* c, uint32_t o)
     if (!n || n > 512 || !ok(ents, 16 * n)) return;
     uint32_t shown = 0;
     for (uint32_t i = 0; i < n; i++) if (!(vm_base[ents + 16 * i] & 8)) shown++;
-    fprintf(stderr, "[coop ally] body globs: %u entries, %u shown\n", n, shown);
-    if (shown) return;
-    uint32_t keys[64]; int nk = 0;
-    for (uint32_t i = 0; i < n; i++) {
+    fprintf(stderr, "[coop ally] body globs: %u entries, %u shown:", n, shown);
+    for (uint32_t i = 0; i < n && i < 80; i++) { const uint32_t p = rd32(ents + 16 * i + 4) & ~0xFu; fprintf(stderr, " %X/%02X/%08X%08X", ok(p, 4) ? rd32(p) : 0, vm_base[ents + 16 * i], rd32(ents + 16 * i + 8), rd32(ents + 16 * i + 12)); }
+    fprintf(stderr, " | ro+58 %02X %02X\n", vm_base[ro + 0x58], vm_base[ro + 0x59]);
+    /* police / first_thug: groups of consecutive keys all hidden (7D7D..7D80 heads, 8B6E..8B75 ...): the NPC's
+     * outfit picks one of each and nothing here does. Emulation: ADD_GEOM the first key of every run of
+     * consecutive hidden keys (a run is broken by a gap > 1 or a key with an entry already shown) */
+    uint32_t keys[128]; int nk = 0;
+    uint32_t hk[256]; int nh = 0;
+    for (uint32_t i = 0; i < n && nh < 256; i++) {
         const uint32_t p = rd32(ents + 16 * i + 4) & ~0xFu;
         if (!ok(p, 4)) continue;
         const uint32_t k = rd32(p);
-        int seen = 0; for (int j = 0; j < nk; j++) if (keys[j] == k) seen = 1;
-        if (!seen && nk < 64) keys[nk++] = k;
+        int vis = 0, seen = 0;
+        for (uint32_t j = 0; j < n; j++) { const uint32_t q = rd32(ents + 16 * j + 4) & ~0xFu; if (ok(q, 4) && rd32(q) == k && !(vm_base[ents + 16 * j] & 8)) vis = 1; }
+        for (int j = 0; j < nh; j++) if (hk[j] == k) seen = 1;
+        if (!vis && !seen) hk[nh++] = k;
     }
+    for (int i = 1; i < nh; i++) for (int j = i; j > 0 && hk[j - 1] > hk[j]; j--) { const uint32_t t = hk[j]; hk[j] = hk[j - 1]; hk[j - 1] = t; }
+    for (int i = 0; i < nh && nk < 128; i++) if (i == 0 || hk[i] != hk[i - 1] + 1) keys[nk++] = hk[i];
+    if (!nk) return;
     for (int j = 0; j < nk; j++) call(c, 0x0030BAA4u, o, keys[j], 0);
     shown = 0; for (uint32_t i = 0; i < n; i++) if (!(vm_base[ents + 16 * i] & 8)) shown++;
-    fprintf(stderr, "[coop ally] body globs: all were hidden, ADD_GEOM on %d groups -> %u shown\n", nk, shown);
+    fprintf(stderr, "[coop ally] body globs: %d runs of hidden groups, ADD_GEOM on the first of each:", nk);
+    for (int j = 0; j < nk; j++) fprintf(stderr, " %X", keys[j]);
+    fprintf(stderr, " -> %u shown\n", shown);
 }
 
 static uint32_t dop_attach(ppu_context* c, uint32_t cl)
