@@ -972,7 +972,9 @@ static uint32_t dop_attach(ppu_context* c, uint32_t cl)
 static int g_anim_native = -1;
 static uint32_t g_nat[3], g_nat_key[3] = { 0x898Au, 0x8100u, 0x80CEu };
 static float g_nat_speed[3] = { 0.0f, 150.0f, 600.0f };
-static int g_nat_on;            /* the native clips drive the body this frame */
+static int g_nat_on;            /* the native clips drive the body (fully or in a fade) */
+static uint32_t g_melee_mask = 0x40u, g_melee_until;   /* SQUARE in the game's pad word (measured: CROSS 0x20, SQUARE 0x40, TRIANGLE 0x10, CIRCLE 0x80, R1 0x400) */   /* see nat_tick */
+static uint32_t g_xfade_ms = 120;   /* PS3RECOMP_COOP_P2_XFADE_MS: native <-> copy crossfade */
 static uint32_t g_nat_frame, g_nat_ms, g_nat_logs, g_nat_maps;
 static float g_nat_px, g_nat_py, g_nat_v;
 static uint32_t ally_dict(void)
@@ -999,6 +1001,9 @@ static void nat_attach(ppu_context* c, uint32_t d)
     if (g_anim_native < 0) {
         const char* v = getenv("PS3RECOMP_COOP_P2_ANIM");
         g_anim_native = v && !strcasecmp(v, "native");
+        const char* mm = getenv("PS3RECOMP_COOP_P2_MELEE_MASK"); if (mm) g_melee_mask = (uint32_t)strtoul(mm, NULL, 0);
+        const char* xf = getenv("PS3RECOMP_COOP_P2_XFADE_MS"); if (xf && atoi(xf) >= 0 && atoi(xf) <= 2000) g_xfade_ms = (uint32_t)atoi(xf);
+        if (!g_xfade_ms) g_xfade_ms = 1;
         const char* k = getenv("PS3RECOMP_COOP_P2_NATKEYS");   /* idle,walk,run in hex */
         if (k) sscanf(k, "%x,%x,%x", &g_nat_key[0], &g_nat_key[1], &g_nat_key[2]);
     }
@@ -1016,6 +1021,9 @@ static void nat_attach(ppu_context* c, uint32_t d)
     }
 }
 /* once a game frame */
+static float g_xw = 1.0f;          /* weight of the pose copy (1 = copy only, 0 = native only) */
+static float g_nat_a[3];           /* the alphas last used on the ground, held through a fade out */
+static float g_nat_side;           /* |sin| of the angle between the clone's facing and its velocity */
 static void nat_tick(ppu_context* c, uint32_t cl)
 {
     if (!g_anim_native || !g_dop) return;
@@ -1024,14 +1032,33 @@ static void nat_tick(ppu_context* c, uint32_t cl)
     g_nat_frame = fr;
     const uint32_t now = ms_now();
     const float x = rdf(cl + 0x90), y = rdf(cl + 0x94);
+    float dt = 0.0f, vx = 0.0f, vy = 0.0f;
     if (g_nat_ms && now > g_nat_ms) {
-        const float dt = (float)(now - g_nat_ms) / 1000.0f, dx = x - g_nat_px, dy = y - g_nat_py;
-        const float v = sqrtf(dx * dx + dy * dy) / (dt > 0.001f ? dt : 0.001f);
+        dt = (float)(now - g_nat_ms) / 1000.0f;
+        vx = (x - g_nat_px) / (dt > 0.001f ? dt : 0.001f); vy = (y - g_nat_py) / (dt > 0.001f ? dt : 0.001f);
+        const float v = sqrtf(vx * vx + vy * vy);
         g_nat_v = g_nat_v * 0.7f + (v < 3000.0f ? v : 0.0f) * 0.3f;   /* light smoothing */
     }
     g_nat_px = x; g_nat_py = y; g_nat_ms = now;
+    /* facing: the clone's world matrix first row (+0xB0, forward axis x, scaled by ROOT_SCALE) */
+    { const float fx = rdf(cl + 0xB0), fy = rdf(cl + 0xB4), fl = sqrtf(fx * fx + fy * fy), vl = sqrtf(vx * vx + vy * vy);
+      if (fl > 0.1f && vl > 60.0f) { const float cs = (fx * vx + fy * vy) / (fl * vl); g_nat_side = g_nat_side * 0.7f + (cs < 0.7f ? 1.0f : 0.0f) * 0.3f; }
+      else if (vl <= 60.0f) g_nat_side *= 0.7f; }
     const int grounded = rd32(cl + 0x390) != 0;
-    const int on = grounded && g_nat[0] && g_nat[1] && g_nat[2];
+    /* melee: the NPC dictionary has no CAnimMelee (ALLIES.md 12.2), so a punch plays through the pose copy:
+     * P2's melee button in the game's pad word (pad 1 +0x1C, mask PS3RECOMP_COOP_P2_MELEE_MASK) holds the
+     * copy for 900 ms */
+    { const uint32_t pw = rd32(0xA05F60u + 0x1C);
+      static uint32_t prev_pw;
+      if (getenv("PS3RECOMP_COOP_P2_NATPROBE") && pw != prev_pw) fprintf(stderr, "[coop ally] natprobe pad1 word 0x%08X\n", pw);
+      prev_pw = pw;
+      if (pw & g_melee_mask) g_melee_until = now + 900u; }
+    const int melee = (int32_t)(g_melee_until - now) > 0;
+    /* the strafe sets would need a direction the NPC code feeds (not found, ALLIES.md 12.1): moving more
+     * than 45 deg off the facing (aiming, strafing) goes to the pose copy too */
+    static int strafing;
+    if (g_nat_side > 0.6f) strafing = 1; else if (g_nat_side < 0.3f) strafing = 0;   /* hysteresis */
+    const int on = grounded && !strafing && !melee && g_nat[0] && g_nat[1] && g_nat[2];
     float a[3] = { 0, 0, 0 };
     if (on) {
         const float v = g_nat_v, vw = g_nat_speed[1], vr = g_nat_speed[2];
@@ -1040,14 +1067,37 @@ static void nat_tick(ppu_context* c, uint32_t cl)
         else a[2] = 1.0f;
         if (a[1] > 0.0f) callf(c, 0x0001FE34u, g_nat[1], fmaxf(0.5f, fminf(2.0f, v / vw)));
         if (a[2] > 0.0f) callf(c, 0x0001FE34u, g_nat[2], fmaxf(0.5f, fminf(2.0f, v / vr)));
+        memcpy(g_nat_a, a, sizeof a);
     }
+    /* crossfade: g_xw walks to its target in g_xfade_ms; while it is between, the native clips keep their
+     * last ground weights and coop_ally_frame mixes the copied matrices into the clips' pose */
+    const float tgt = on ? 0.0f : 1.0f, step = dt > 0.0f ? dt * 1000.0f / (float)g_xfade_ms : 1.0f;
+    if (g_xw < tgt) g_xw = fminf(tgt, g_xw + step); else if (g_xw > tgt) g_xw = fmaxf(tgt, g_xw - step);
+    if (!on && g_xw < 1.0f) memcpy(a, g_nat_a, sizeof a);
     for (int i = 0; i < 3; i++) if (ok(g_nat[i], 0x190)) callf(c, 0x006AC0A4u, g_nat[i], a[i]);
-    if (on != g_nat_on) {
-        /* the doppelganger's own copy off while the clips drive it (its maps write +0xF8 after the job) */
-        if (on) { g_nat_maps = rd32(g_dop + 0x2B4); wr32(g_dop + 0x2B4, 0); }
-        else wr32(g_dop + 0x2B4, g_nat_maps);
-        if (g_nat_logs++ < 40) fprintf(stderr, "[coop ally] native %s (speed %.0f cm/s, %s)\n", on ? "on" : "off: pose copy", (double)g_nat_v, grounded ? "grounded" : "no ground");
-        g_nat_on = on;
+    const int maps_on = g_xw >= 1.0f;   /* the doppelganger's own copy only when the copy is all there is */
+    if (!maps_on && !g_nat_on) { g_nat_maps = rd32(g_dop + 0x2B4); wr32(g_dop + 0x2B4, 0); g_nat_on = 1; }
+    else if (maps_on && g_nat_on) { wr32(g_dop + 0x2B4, g_nat_maps); g_nat_on = 0; }
+    static int last_on = -1;
+    if (on != last_on) {
+        if (g_nat_logs++ < 60) fprintf(stderr, "[coop ally] native %s (speed %.0f cm/s, %s, side %.2f) fade %u ms\n", on ? "on" : "off: pose copy", (double)g_nat_v, grounded ? "grounded" : "no ground", (double)g_nat_side, g_xfade_ms);
+        last_on = on;
+    }
+    if (getenv("PS3RECOMP_COOP_P2_NATPROBE") && on) {
+        /* probe: the words of the walk/run strafe animations that changed since the last sample (500 ms) */
+        static uint8_t prev[2][0x1A0]; static uint32_t pms;
+        if (now - pms > 500u) {
+            pms = now;
+            for (int i = 1; i < 3; i++) {
+                if (!ok(g_nat[i], 0x1A0)) continue;
+                fprintf(stderr, "[coop ally] natprobe %s v %.0f heading(clone +0xB0 row0) %.2f %.2f:", i == 1 ? "walk" : "run", (double)g_nat_v, (double)rdf(cl + 0xB0), (double)rdf(cl + 0xB4));
+                for (uint32_t o = 0x20; o < 0x1A0; o += 4) if (memcmp(prev[i - 1] + o, vm_base + g_nat[i] + o, 4)) fprintf(stderr, " +%X=%08X(%.3f)", o, rd32(g_nat[i] + o), (double)rdf(g_nat[i] + o));
+                { const uint32_t st = rd32(g_nat[i] + 0x8C); fprintf(stderr, " | state 0x%08X:", st);
+                  for (uint32_t o = 0; o < 0x80 && ok(st, 0x80); o += 4) fprintf(stderr, " %.3f", (double)rdf(st + o)); }
+                fprintf(stderr, "\n");
+                memcpy(prev[i - 1], vm_base + g_nat[i], 0x1A0);
+            }
+        }
     }
     static uint32_t last_log;
     if (on && now - last_log > 1000u && g_nat_logs < 60) { last_log = now; g_nat_logs++; fprintf(stderr, "[coop ally] native: v %.0f alpha idle %.2f walk %.2f run %.2f\n", (double)g_nat_v, (double)a[0], (double)a[1], (double)a[2]); }
@@ -1126,7 +1176,8 @@ void coop_ally_tick(struct ppu_context* c, uint32_t hero, uint32_t cl)
  * current slot (obj+0x11E: +0x238 + slot*0x60), written by each object's job during the update. */
 void coop_ally_frame(void)
 {
-    if (g_nat_on) return;   /* the ally's own clips drive the body */
+    const float xw = g_anim_native > 0 ? g_xw : 1.0f;
+    if (xw <= 0.0f) return;   /* the ally's own clips drive the body */
     if (!g_dop || !g_nhead || !g_dop_cl || !ok(g_dop, 0x1CF0) || rd32(g_dop) != VT_DOP || !ok(g_dop_cl, 0x400)) return;
     const int sd = (int8_t)vm_base[g_dop + 0x11E], sc = (int8_t)vm_base[g_dop_cl + 0x11E];
     if (sd < 0 || sd > 1 || sc < 0 || sc > 1) return;
@@ -1161,6 +1212,7 @@ void coop_ally_frame(void)
             r[4 * y + 3] = q3[y] - (r[4 * y] * pb[0] + r[4 * y + 1] * pb[1] + r[4 * y + 2] * pb[2]);
         }
         if (g_head[i].side >= 0 && g_arm_ok) mul34(r, g_armP[g_head[i].side], o); else memcpy(o, r, sizeof o);
+        if (xw < 1.0f) for (int q = 0; q < 12; q++) o[q] = rdf(dst + 4 * (uint32_t)q) * (1.0f - xw) + o[q] * xw;   /* crossfade with the clips' pose */
         for (int q = 0; q < 12; q++) wrf(dst + 4 * (uint32_t)q, o[q]);
     }
 }

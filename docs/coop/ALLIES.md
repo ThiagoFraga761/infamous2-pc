@@ -657,3 +657,33 @@ inicialização, que o corpo não roda; 42 dos 53 globs do police vêm escondido
 
 `settings.cpp`: `coop_p2_char` passou de 16 para 24 bytes (`swamp_monster`, `shotgun_militia`); a
 validação continua minúsculas + `_`.
+
+## 12. Terceira fase (13/11, fim da tarde)
+
+### 12.1 Direção do strafe no `native` [medido]
+
+Sonda (`PS3RECOMP_COOP_P2_NATPROBE=1`): a cada 500 ms, as palavras do `CAnimBlendStrafe` de andar e de
+correr que mudaram, e 0x80 B do estado em `[anim+0x8C]`. Andando, virando e mirando de lado, **só mudam
+`+0x80` (`ALPHA`) e `+0x90` (`MASTER_SPEED`)**, os dois que nós escrevemos; no estado só o tempo
+(`+0x28`). Os vfuncs próprios do `CAnimBlendStrafe` (0x69EE40, 0x69EDF0, 0x4CD17C) são só destrutor e
+classinfo: a mistura dos 5 clipes é do código genérico de `CAnimation` guiado pelo registro.
+**De onde vem a direção: não achado ainda.** Palpite: do movimento físico do dono (`CXoSolve +0xF4`,
+que o `VELOCITY_LOCAL` lê); o corpo é um `CSo` sem físico, então fica no clipe da frente.
+
+O que foi feito: o Cole sempre vira para onde corre, então fora da mira não há andar de lado. Quando o
+clone se move a mais de 45° da direção para onde olha (mirando com L1 e andando de lado), o corpo volta
+para a cópia de pose (`side` suavizado, histerese 0,6 / 0,3). Medido no log: mirando e andando de lado
+`native off: pose copy (side 0,51..0,63)`.
+
+### 12.2 Golpe e crossfade [medido + testado]
+
+- **Golpe**: o dicionário do Zeke **não tem `CAnimMelee`** (nenhum registro 0x339; tipos em 11.2). Os
+  golpes do NPC, se existem, estão entre os 233 `CAnimation` sem nome: **não achados ainda**. Então o golpe
+  do P2 usa a cópia de pose: o botão de golpe na palavra de botões do jogo (pad 1 `+0x1C`) segura a cópia
+  por 900 ms. Bits medidos: CROSS `0x20`, SQUARE `0x40` (golpe), TRIANGLE `0x10`, CIRCLE `0x80`, R1
+  `0x400`. `PS3RECOMP_COOP_P2_MELEE_MASK` troca.
+- **Crossfade** (`PS3RECOMP_COOP_P2_XFADE_MS`, padrão 120): o peso da cópia `g_xw` anda até 0 ou 1 nesse
+  tempo; enquanto está no meio, os clipes do NPC ficam com os últimos pesos de chão e `coop_ally_frame`
+  mistura, matriz a matriz, a cópia com a pose que o job dos clipes deixou. Os mapas do doppelganger só
+  voltam com a cópia em 100%. Quadros do pulo andando sem salto visível:
+  `runs/allyanim_zeke_154550_388457/zeke_jump_fade.png`.
