@@ -26,7 +26,19 @@ fs_wait_world 240 && fs_wait 'view2: start' 120 && fs_wait 'split: frames/5s|spl
     || { echo "not ready: $(tr '\n' ' ' < "$FS_MARKS")" >> "$STEPS"; fs_stop; exit 1; }
 sleep 2
 echo "fast_start: first step at $(echo "$(fs_now) - $FS_T0" | bc | cut -d. -f1) s | $(tr '\n' ' ' < "$FS_MARKS")"
-if [ "${CASES:-pause}" = map ]; then
+if [ "${CASES:-pause}" = powerspage ]; then
+# the powers/XP page (691) opened from inside P2's pause menu (688), then closed back out; and P1 shooting
+# and jumping (vibration: no "rumble pattern ... ended" may show)
+step "P2 START (pause)";                 press "$P2" START 0.4; sleep 3
+step "P2 CROSS on PODERES (691)";        press "$P2" CROSS 0.4; sleep 4
+step "P1 walks meanwhile";               walk "$P1" 3; sleep 1
+step "P2 CIRCLE (back to pause)";        press "$P2" CIRCLE 0.4; sleep 3
+step "P2 CIRCLE (close pause)";          press "$P2" CIRCLE 0.4; sleep 3
+step "P2 walks after";                   walk "$P2" 4; sleep 1
+step "P1 aims and shoots";               echo "L1 R1" > "$P1"; sleep 2; echo L1 > "$P1"; sleep 0.5; echo "L1 R1" > "$P1"; sleep 2; : > "$P1"; sleep 2
+step "P1 jumps (landing)";               press "$P1" CROSS 0.3; sleep 2; press "$P1" CROSS 0.3; sleep 2
+step "P2 shoots";                        echo "L1 R1" > "$P2"; sleep 2; : > "$P2"; sleep 2
+elif [ "${CASES:-pause}" = map ]; then
 # P1's SELECT map (menu 703, a global pause before): P1's own now, P2 keeps playing; then P2's
 step "P1 SELECT (map)";                  press "$P1" SELECT 0.4; sleep 4
 step "P2 walks while P1 is in the map";  walk "$P2" 5; sleep 1
@@ -108,7 +120,7 @@ for i, (t, ln, name) in enumerate(steps):
     moved = max((((x - pos[0][0]) ** 2 + (y - pos[0][1]) ** 2) ** 0.5 for x, y in pos), default=0.0) if pos else -1
     print(f"== {name}: hero1 ticks/2s {ticks} | P2 moved {moved:.0f} cm | P2 reads pad {','.join(pad) or '?'}")
     for s in seg:
-        if re.search(r"menu2:|menu trace|hud2: P2|focus:|P2 stuck|ping:|P2 down|P2 respawn|P2 file pad|both players|left the menus", s): print("   ", s[:240])
+        if re.search(r"menu2:|menu trace|hud2: P2|focus:|P2 stuck|ping:|rumble|relax|put back|P2 down|P2 respawn|P2 file pad|both players|left the menus", s): print("   ", s[:240])
     pick = [p for p in shots if t0 + 2 <= os.path.getmtime(p) <= t1]
     if pick:
         png = os.path.join(os.path.dirname(sys.argv[3]), f"step{i:02d}.png")

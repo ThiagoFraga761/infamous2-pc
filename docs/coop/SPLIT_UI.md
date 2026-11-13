@@ -446,3 +446,19 @@ partida rápida **[log: runs/coopui_{pause,map,ping}_04*]**. O `PAD_SCRIPT` fixo
 | 6. Mapa do P1 vira pausa global se o P2 aperta algo | o dono era "quem tem algum botão" | dono = quem tem **SELECT** (`0x2000` no `+0x1C` do jogo, medido: `pads +1C 0x00002000 / 0x00000000`); `PS3RECOMP_COOP_PAD_SELECT` muda | **[log]** P2 segurando QUADRADO (`0x40`): `by P1 (pads +1C 0x00002000 / 0x00000040): P1's` |
 
 O achado 2 do bot (relatório de crash sem `sigaltstack`) é do `crash_report.cpp`, não do co-op.
+
+---
+
+## 14. Rodada 2 do bot (`docs/AUTOPLAY_FINDINGS.md`, "Rodada 2"), 13/11 de manhã
+
+| Achado | Causa | Mudança (`coop.c`) | Teste |
+|---|---|---|---|
+| Guarda da vibração (`0x2D2150`) cortando vibração normal: 24 linhas, sempre as tabelas `0x40125950` e `0x40125970` | a guarda lia `[tab]` como número de passos e somava os passos. Nas tabelas que o jogo usa, `[tab]` vale `tab + 0x20`: o "número de passos" passava de 512, então todo padrão de tiro e de aterrissagem era encerrado | a guarda agora roda o laço do jogo **exatamente como o jogo** (`idx = (idx+1) % [tab]`, `next += fctiwz(f32[tab + 12*idx + 0xC] * 1440 + 0.5)`), em cópias, por até 4096 voltas; só encerra o nó que não alcança `now` nelas | `CASES=powerspage` (`runs/coopui_powerspage_081710_1652722`): P1 mira e atira (L1+R1), pula e aterrissa, P2 atira; **nenhuma** linha `rumble` |
+| 7. Página de poderes (691) aberta de dentro da pausa fica sem dono | o 688 troca para o 691 com os dois pads soltos: nem SELECT nem botão segurado, então ficava "owner unclear" | um menu que pausaria, aberto fora do menu2 e sem dono pelo SELECT, herda o dono da entrada do menu2 mais nova que ainda existe. O 688 é desativado antes do 691 abrir, mas a entrada dele só cai no quadro seguinte | **[log]** sem a mudança, o mesmo caso reproduzido (`runs/coopui_powerspage_081553_1643524`): `owner unclear`, mundo parado (ticks 0), P2 no pad nulo até o fim. Com a mudança (`..._081710_...`): `691 ... opened while P2's menu is up: P2's`; o mundo segue (100-105 ticks); CIRCLE volta ao 688 (também do P2); CIRCLE fecha; o P2 anda 2983 cm |
+| 8. P2 lançado ao céu depois de dois "put back" em 1 s | o segundo put-back mediu a partir de um P1 ainda caindo (sem chão) e pôs o P2 a z −10 dentro do mapa | put-back no máximo a cada 2 s; com o P1 sem chão (`+0x390` 0), o alvo é o último ponto do P1 **com chão**, guardado a cada quadro e zerado a cada mundo novo; sem ponto conhecido, nenhum put-back. Velocidade: `CXo::get_VELOCITY` é derivada (posição menos a anterior), e o reset de passo (`CStep::vf24`) que o `place_clone` já chama refaz a anterior | replay `repro_p2_putback_launched_into_sky.jsonl` com `LEASH=40000` (`runs/autoplay_coop_20261113_081822`): não reproduziu (a física diverge; nenhum put-back, z máx. 1312) |
+
+Regressão (`runs/coopui_pause_*`, `runs/coopui_map_*` de 08:2x) **[log]**:
+- pausa do P2 só na metade dele, mundo segue, CIRCLE fecha;
+- os dois pausam → mundo para e volta;
+- mapa do P1 e do P2 por jogador;
+- P1 abre o mapa com o P2 segurando QUADRADO → mapa do P1.

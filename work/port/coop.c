@@ -589,10 +589,16 @@ static void log_skills(uint32_t h1, uint32_t cl)
  * same root for the clone through func_002F6C38(manager, id, arg). */
 /* Put the clone beside the hero and onto the ground: set_pos alone left it in the air with no
  * ground object (+0x390), and it fell through the map in CJumpSkill (docs/coop/CLONE_LIVE_DIFF.md). */
+/* P1's last spot with ground under it (+0x390), kept by puppet_tick: a put-back while P1 is in the air
+ * (falling off a roof) put P2 at P1's mid-air spot, once at z -10 inside the map with no ground, and the
+ * body was thrown 400 m up and died [AUTOPLAY_FINDINGS.md 8, runs/autoplay_coop_20261113_074102] */
+static float g_p1_ground_pos[3]; static int g_p1_ground_have;
 static void place_clone(ppu_context* c, uint32_t hero, uint32_t cl, float side)
 {
     ppu_context saved = *c;
-    float p[4] = { rdpos(hero, 0) + side, rdpos(hero, 1), rdpos(hero, 2) + 50.0f, 1.0f };
+    const int air = rd32(hero + 0x390) == 0 && g_p1_ground_have;
+    float p[4] = { (air ? g_p1_ground_pos[0] : rdpos(hero, 0)) + side, air ? g_p1_ground_pos[1] : rdpos(hero, 1),
+                   (air ? g_p1_ground_pos[2] : rdpos(hero, 2)) + 50.0f, 1.0f };
     c->gpr[3] = cl;
     uint8_t* v = (uint8_t*)&c->vr[2];
     for (int i = 0; i < 4; i++) { uint32_t u; memcpy(&u, &p[i], 4); v[4*i] = u >> 24; v[4*i+1] = u >> 16; v[4*i+2] = u >> 8; v[4*i+3] = u; }
@@ -1138,10 +1144,17 @@ static int on_relax(ppu_context* x)
 }
 
 /* docs/AUTOPLAY_FINDINGS.md 3: the main thread looped for good in func_002D2150 (pad rumble patterns, from
- * the pad update 0x18B724) right after P1 closed the map, and with both players shooting. Its catch-up
- * loop [code 0x2D226C]: while (next <= now) { step = (step + 1) % count; next += (int)(len[step] * 1440 +
- * 0.5); } never ends when every step of the pattern is shorter than 1/2880 (or NaN). Such a pattern is
- * ended (its end time put in the past, which the same function then removes) before the loop sees it. */
+ * the pad update 0x18B724) right after P1 closed the map, and with both players shooting [stacks]. Its
+ * catch-up loop [code 0x2D224C..0x2D22D0], per node of the list at [o+12] (link +24), while the node's
+ * next time [node+12] <= now ([0x9BFC74]):
+ *     tab = [node+0]; idx = ([node+4] + 1) % (int)[tab]   (divw/mullw/subf)
+ *     [node+4] = idx; [node+12] += fctiwz(f32 [tab + 12*idx + 0xC] * 1440 + 0.5)
+ * The first guard read [tab] as a step count and summed the steps: [tab] is not a count on the tables the
+ * game uses (it reads tab + 0x20, a pointer-sized value), so every shot and every landing had its
+ * vibration cut [AUTOPLAY_FINDINGS.md round 2: 24 lines, tables 0x40125950 / 0x40125970]. Now the loop is
+ * run here exactly as the game runs it, on copies, for up to 4096 rounds; only a node it does not finish
+ * within them (next never passes now: zero-length or NaN steps) is ended, its end time [node+8] put in
+ * the past, which the same function then removes. A normal pattern is left untouched. */
 static uint32_t g_rumble_cut;
 static int on_rumble(ppu_context* x)
 {
@@ -1150,20 +1163,28 @@ static int on_rumble(ppu_context* x)
     const int32_t now = (int32_t)rd32(0x9BFC74u);
     uint32_t node = rd32(o + 12);
     for (int k = 0; k < 64 && ok(node, 0x1C); k++, node = rd32(node + 24)) {
-        if ((int32_t)rd32(node + 8) < now) continue;  /* already over: removed by the function */
+        if ((int32_t)rd32(node + 8) < now) continue;  /* over: the function removes it before the loop */
+        int32_t next = (int32_t)rd32(node + 12), idx = (int32_t)rd32(node + 4);
+        if (next > now) continue;
         const uint32_t tab = rd32(node);
-        const int32_t cnt = ok(tab, 4) ? (int32_t)rd32(tab) : 0;
-        int64_t sum = 0; int bad = cnt <= 0 || cnt > 512;
-        for (int32_t i = 0; !bad && i < cnt; i++) {
-            const float d = rdf(tab + 4 + 12u * (uint32_t)i + 8);
-            if (d != d) { bad = 1; break; }
-            sum += (int32_t)(d * 1440.0f + 0.5f);
+        int r = 0, done = 0;
+        for (; r < 4096; r++) {
+            if (!ok(tab, 4)) { done = 1; break; }     /* the game would fault here anyway: not ours to judge */
+            const int32_t cnt = (int32_t)rd32(tab);
+            const int64_t i1 = (int64_t)idx + 1;
+            idx = cnt ? (int32_t)(i1 - (i1 / cnt) * cnt) : (int32_t)i1;
+            const uint32_t ea = tab + 12u * (uint32_t)idx + 0xCu;
+            if (!ok(ea, 4)) { done = 1; break; }
+            const float d = rdf(ea) * 1440.0f + 0.5f;
+            const int32_t inc = d != d ? INT32_MIN : d >= 2147483647.0f ? INT32_MAX : d <= -2147483648.0f ? INT32_MIN : (int32_t)d;
+            next = (int32_t)((uint32_t)next + (uint32_t)inc);
+            if (next > now) { done = 1; break; }
         }
-        if (!bad && sum > 0) continue;
+        if (done) continue;
         wr32(node + 8, (uint32_t)(now - 1));
         if (g_rumble_cut++ < 8)
-            fprintf(stderr, "[coop] rumble pattern 0x%08X (%d steps, cycle %lld ticks) on 0x%08X would loop forever: ended\n",
-                    tab, cnt, (long long)sum, o);
+            fprintf(stderr, "[coop] rumble pattern 0x%08X ([tab] 0x%08X) on 0x%08X does not catch up in 4096 steps (next %d, now %d): ended\n",
+                    tab, ok(tab, 4) ? rd32(tab) : 0, o, (int)rd32(node + 12), (int)now);
     }
     return 0;
 }
@@ -1345,7 +1366,7 @@ static int on_menu_open(ppu_context* x)
  * an entry of the same owner. */
 /* every CMenu activation (vf77) and deactivation (vf78) while a clone exists, 160 lines: which menu is
  * the visible pause page, who opens and closes it, on which pad */
-static uint32_t g_mtrace_n; static uint32_t g_pad_select = 0x2000u;   /* SELECT in the game's pad word +0x1C (PS3RECOMP_COOP_PAD_SELECT) */ static uint32_t g_m2_pad_unsure;
+static uint32_t g_mtrace_n; static uint32_t g_pad_select = 0x2000u;   /* SELECT in the game's pad word +0x1C (PS3RECOMP_COOP_PAD_SELECT) */ static uint32_t g_m2_pad_unsure, g_m2_inherit_said;
 static void menu_trace(const char* what, ppu_context* x, uint32_t m)
 {
     if (!g_puppet_ref || g_mtrace_n >= 160 || !is_cmenu(m)) return;
@@ -1379,6 +1400,20 @@ static int on_cmenu_activate(ppu_context* x)
             const uint32_t b0 = rd32(PAD0 + 0x1C), b1 = rd32(PAD1 + 0x1C);
             const uint32_t s0 = b0 & g_pad_select, s1 = b1 & g_pad_select;
             pad_owner = s0 && !s1 ? 1 : s1 && !s0 ? 2 : t_force_opener ? t_force_opener : 0;
+            /* opened from inside an owned menu (the powers/XP page 691 out of the pause menu: both pads
+             * already let go, so no SELECT and no button) -> the owner of the newest owned menu entry. The entry
+             * is still there: 688 switches to 691 (688's vf76 first), and menu2_tick drops 688's entry only on
+             * the next frame [AUTOPLAY_FINDINGS.md 7: "owner unclear", P2 left on the null pad / world paused;
+             * measured: runs/coopui_powerspage_081553_1643524] */
+            if (!pad_owner) {
+                uint32_t best_ms = 0;
+                for (int k = 0; k < M2_MAX; k++)
+                    if (g_m2[k].menu && g_m2[k].owner && g_m2[k].menu != m && (!pad_owner || g_m2[k].open_ms - best_ms < 0x80000000u)) {
+                        pad_owner = g_m2[k].owner; best_ms = g_m2[k].open_ms;
+                    }
+                if (pad_owner && g_m2_inherit_said++ < 8)
+                    fprintf(stderr, "[coop] menu2: pausing CMenu %d 0x%08X opened while P%d's menu is up: P%d's\n", menu_record(m), m, pad_owner, pad_owner);
+            }
             if (!pad_owner && g_m2_pad_unsure++ < 8)
                 fprintf(stderr, "[coop] menu2: pausing CMenu %d 0x%08X opened outside menu2, pads +1C 0x%08X / 0x%08X: owner unclear, left to the game\n", menu_record(m), m, b0, b1);
         }
@@ -1853,9 +1888,16 @@ static void stream_leash(ppu_context* c, uint32_t hero, uint32_t cl)
      * also needs P2 to have no ground. */
     const int falling = dz <= -800.0f && (!g_split_on || ground == 0);
     if (d2 < g_leash * g_leash && !falling) return;
+    /* one put-back per 2 s: the second one of the sky case came 1 s after the first, measured against a
+     * P1 still falling [AUTOPLAY_FINDINGS.md 8]; and none while P1 itself has no ground and no grounded
+     * spot is known yet */
+    static uint32_t last_ms;
+    if (last_ms && ms_now_c() - last_ms < 2000u) return;
+    if (rd32(hero + 0x390) == 0 && !g_p1_ground_have) return;
+    last_ms = ms_now_c();
     place_clone(c, hero, cl, 250.0f);
-    fprintf(stderr, "[coop] stream: clone was %.0f cm away (dz %.0f), put back beside the hero -> z %.0f ground 0x%08X\n",
-            sqrtf(dx * dx + dy * dy + dz * dz), dz, rdpos(cl, 2), rd32(cl + 0x390));
+    fprintf(stderr, "[coop] stream: clone was %.0f cm away (dz %.0f), put back beside the hero%s -> z %.0f ground 0x%08X\n",
+            sqrtf(dx * dx + dy * dy + dz * dz), dz, rd32(hero + 0x390) ? "" : " (P1 in the air: at P1's last grounded spot)", rdpos(cl, 2), rd32(cl + 0x390));
 }
 
 
@@ -1918,6 +1960,7 @@ static void m2_reset_all(void);
 static void clone_forget(const char* why)
 {
     if (g_lo_in == 2) lo_use(1);                       /* BUG_HUNT.md M1: S back to P1's before anything else reads or saves it */
+    g_p1_ground_have = 0;                             /* a grounded spot of the old world is no target in the new one */
     if (g_v2 || g_site_c2) {
         g_td_v2 = g_v2; g_td_cam2 = g_cam2; g_td_c2 = g_site_c2; g_td_c2_vt = g_site_c2_vt; g_td_why = why;
         if (g_cam2 && ok(g_cam2, 0x350) && rd32(g_cam2) == VT_CCMSTD && rd32(g_cam2 + 0x11C) == g_puppet_ref) wr32(g_cam2 + 0x11C, 0);   /* no dead subject */
@@ -2129,6 +2172,7 @@ static int puppet_tick(ppu_context* c)
     if (g_skills_log_ms && ms_now_c() - g_skills_log_ms > g_skills_delay_ms) { g_skills_log_ms = 0; if (g_skills_mode) { give_clone_skills(c, hero, g_puppet); if (g_mode == 1 || coop_netplay_on()) claim_pad1(c, g_puppet); if (g_view2_on && !g_view2_done) { if (g_mode == 1) { t_in_puppet = 1; view2_setup(c, hero, g_puppet); t_in_puppet = 0; } else { g_view2_done = 1; fprintf(stderr, "[coop] view2: needs PS3RECOMP_COOP_MODE=stream: skip\n"); } } g_skills_log_ms = ms_now_c() - 3000u; g_skills_mode = 0; } log_skills(hero, g_puppet); }
     if (g_puppet && g_puppet_ref && (g_skills_log_ms == 0)) clone_wake_if_moving(c, g_puppet);
     if (g_v2) view2_log(g_puppet_ref);
+    if (rd32(hero + 0x390)) { g_p1_ground_pos[0] = rdpos(hero, 0); g_p1_ground_pos[1] = rdpos(hero, 1); g_p1_ground_pos[2] = rdpos(hero, 2); g_p1_ground_have = 1; }
     if (g_puppet_ref && g_clone_mode) { clone_down_tick(c, hero, g_puppet_ref); clone_unstick_tick(c, hero, g_puppet_ref); }
     uint64_t t0_ = now_ns();
     coop_state rs; memset(&rs, 0, sizeof rs);
