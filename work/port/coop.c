@@ -1055,6 +1055,27 @@ static void lo_use(int p)
 /* S back to its resting holder: P2's while P2 has a power menu open, else P1's */
 static void lo_rest(void) { lo_use(m2_power_owner() == 2 ? 2 : 1); }
 
+/* The electricity ping (func_0016356C from the gun, [code]): func_0028A8D4(0xA111E0) writes the clock
+ * time into the first of 4 pulse slots at +8 holding 0x80000000 (free) and broadcasts event 74; nothing
+ * in it names a hero, so a ping showed in both views. A slot that turns busy inside a player's gun call
+ * is that player's (logged). Hiding the other player's pulse slots for the length of each view's render
+ * driver call changed nothing on screen [measured: runs/coopui_030253, the glow on the electricity
+ * sources in both halves]: the pulse is consumed outside the draw (event 74 to the ping targets), so the
+ * routing has to happen at the targets' effects; not done. */
+#define PING_SYS 0xA111E0u
+#define PING_FREE 0x80000000u
+static uint32_t g_ping_val[4]; static int g_ping_own[4]; static uint32_t g_ping_said;
+static void ping_snap(uint32_t* v) { for (int i = 0; i < 4; i++) v[i] = rd32(PING_SYS + 8 + 4 * i); }
+static void ping_claim(const uint32_t* before, int p)
+{
+    for (int i = 0; i < 4; i++) {
+        const uint32_t now = rd32(PING_SYS + 8 + 4 * i);
+        if (now != before[i] && now != PING_FREE) {
+            g_ping_val[i] = now; g_ping_own[i] = p;
+            if (g_ping_said++ < 12) fprintf(stderr, "[coop] ping: P%d pulsed (slot %d, time %u)\n", p, i, now);
+        }
+    }
+}
 /* M1 + M4: CHeroGunSkill::vf8 (0x1768B8), r3 = gun, [gun+0x1C] = its hero */
 static int on_gun_tick(ppu_context* x)
 {
@@ -1066,9 +1087,11 @@ static int on_gun_tick(ppu_context* x)
     if (p == 2 && g_hero && ok(own, 0x1F08)) vm_base[own + 0x1F07] = vm_base[g_hero + 0x1F07];   /* IS_POWER_MENU_ENABLED as P1's */
     const uint64_t lr = x->lr;
     lo_use(p);
+    uint32_t pg[4]; ping_snap(pg);
     t_gun_owner = own; t_in_gun = 1;
     const int ran = coop_call_addr(x, 0x001768B8u);
     t_in_gun = 0; t_gun_owner = 0;
+    ping_claim(pg, p);
     lo_rest();
     if (!ran) { fprintf(stderr, "[coop] menu2: 0x001768B8 is not in coop_call_addr: menu2 off\n"); g_m2_on = 0; return 0; }
     x->lr = lr;
@@ -1195,6 +1218,17 @@ static int on_menu_open(ppu_context* x)
     m2_unpause(e);                                    /* M3 */
     e->owner = p;                                     /* before the body: its clock writes, joyid and draws are this menu's */
     const uint32_t b0 = rd32(PAD0 + 0x1C), b1 = rd32(PAD1 + 0x1C), j0 = rd32(m + 0x348);
+    /* the owner's pad before the body, not only at vf77: 690's script checks its button on its own
+     * JOYSTICK_THUNK ([m+0x318] through func_001B8698) when triggered, before vf77 registers the focus.
+     * With joyid 0 it read P1's pad, saw the button up and UNTRIGGERed at once (vf76 "inside the
+     * open"); the activation still ran and the menu, its release watch gone, held pad 1 for good
+     * [measured: runs/coopui_025155 P2 LEFT vs runs/coopui_025532 P1 LEFT] */
+    if ((int32_t)j0 != p - 1) {
+        int k = 0; for (; k < e->njoy; k++) if (e->joy_menu[k] == m) break;
+        if (k == e->njoy && k < 6) { e->joy_menu[k] = m; e->joy_was[k] = (int32_t)j0; e->njoy++; }
+        wr32(m + 0x348, (uint32_t)(p - 1));
+    }
+    if (menu_focus_pad(m) < 0) wr32(m + 0x318, PAD0 + (uint32_t)(p - 1) * PAD_STRIDE);   /* the thunk's pad until vf77 sets it */
     t_in_open = 1; const int ran = coop_call_addr(x, 0x001BADB8u); t_in_open = 0;
     if (!ran) { m2_close(i, "not in coop_call_addr"); fprintf(stderr, "[coop] menu2: 0x001BADB8 is not in coop_call_addr: menu2 off\n"); g_m2_on = 0; return 0; }
     x->lr = lr;
@@ -1272,6 +1306,7 @@ static int on_cmenu_deactivate(ppu_context* x)
 {
     if (!g_m2_on) return 0;
     const uint32_t m = (uint32_t)x->gpr[3];
+    menu_trace("x (vf76, untrigger)", x, m);
     const int i = m2_find(m);
     if (i < 0 || g_m2_deact_said++ >= 24) return 0;
     fprintf(stderr, "[coop] menu2: menu %d 0x%08X of P%d deactivated (lr 0x%08X, script self 0x%08X%s, %u ms after open) | joyid %d, focus pad %d, +2C4 %u, IS_PAUSE_MENU %u | pad1 +1C 0x%08X\n",
@@ -1990,7 +2025,10 @@ static int puppet_tick(ppu_context* c)
             fprintf(stderr, "[coop] clone placed beside the hero at spawn -> z %.0f ground 0x%08X\n", rdpos(g_puppet, 2), rd32(g_puppet + 0x390));
             log_skills(hero, g_puppet); g_skills_log_ms = ms_now_c();
         }
-        if (g_puppet) fprintf(stderr, "[coop] puppet = NPC 0x%08X vt=0x%08X\n", g_puppet, rd32(g_puppet));
+        /* was "puppet = NPC" for both paths: STABILITY.md item 3 read the clone's spawn line as an NPC
+         * puppet. The 12/11 16:53 crash right after it is SITE_SPAWN_CRASH.md (the pair list overflow),
+         * guarded by on_pair_push since c15661d: "pair list count 4 ... dropped N" in every site spawn */
+        if (g_puppet) fprintf(stderr, "[coop] puppet = %s 0x%08X vt=0x%08X\n", g_clone_mode ? "clone (hero 2)" : "NPC (PS3RECOMP_COOP_CLONE unset)", g_puppet, rd32(g_puppet));
         return 0;
     }
     if (rd32(g_puppet) < 0x800000 || rd32(g_puppet) > 0x940000) {

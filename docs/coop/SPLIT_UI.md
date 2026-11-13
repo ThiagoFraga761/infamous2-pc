@@ -319,3 +319,57 @@ batido numa parede (andar reto por 6 s com `LY=0`).
 - O mapa (SELECT) não passa pelo menu2 (nenhuma linha); não medido se aparece nas duas metades.
 - A sessão online não foi testada com esta build.
 - CFill, minimapa, vibração, SIGABRT do ImGui: como em 8.5.
+
+---
+
+## 10. Menu de poderes do P2 travando, pulso de eletricidade, "puppet = NPC" (13/11)
+
+### 10.1 Menu de poderes (690) não fechava para o P2
+
+Live (`/tmp/coop_host_live.log` 3809-3834) e harness (`CASES=power`, `runs/coopui_025155`) **[log]**: o
+690 abre com o direcional **ESQUERDA** segurado (bit `0x4` de `pad+0x1C`, lido pela gun em 0x176E30). Para o
+P2, o script do 690 fazia UNTRIGGER (`vf76`, `lr 0x4E0578`) **dentro da abertura**, antes do `vf77`, com
+`joyid 0`. Mesmo assim a ativação seguia e o menu ficava aberto para sempre, segurando o slot 4 do pad 1:
+o P2 lia o pad nulo. Para o P1 (`CASES=power1`, `runs/coopui_025532`) não há UNTRIGGER na abertura: o
+script fecha o menu quando o botão é solto, 2002 ms depois.
+
+Causa: na hora em que é disparado, o script confere o botão no `JOYSTICK_THUNK` do próprio menu
+(`[m+0x318]` via `func_001B8698`). Com `joyid 0`, ele lia o pad do P1 (botão solto) e fechava na hora; a
+vigia de soltar o botão se perdia.
+
+Correção: `on_menu_open` põe `joyid = dono-1` e `[m+0x318]` = pad do dono **antes** do corpo (antes era só
+no `vf77`). Resultado (`runs/coopui_025844`) **[log]**: P2 segura ESQUERDA 2 s → `deactivated ... 2002 ms
+after open` e `closed (game closed it) after 2175 ms`; o P2 anda 1453 cm em seguida. P1 igual.
+
+### 10.2 Pulso de eletricidade (L3) aparecendo nas duas metades
+
+**[code]** L3 → `func_0016356C` (da gun) → `func_0028A8D4(0xA111E0)`: grava a hora num de 4 slots
+(`+8..+0x14`, livre = `0x80000000`) e manda o evento 74. Nenhum herói é passado. Agora cada pulso é
+atribuído ao jogador: `[coop] ping: P1 pulsed (slot 0, ...)` / `P2 pulsed` **[log]**.
+
+Tentei esconder os pulsos do outro jogador durante a chamada do driver de render de cada view. **Não
+mudou nada na tela**: em `runs/coopui_030253` (prints a cada 7 quadros) o brilho nas fontes de eletricidade
+aparece nas duas metades **[measured]**. O efeito é consumido fora do desenho (o evento 74 vai para os
+alvos do ping, que acendem no mundo). A máscara saiu do código; separar por view exige achar os efeitos
+dos alvos do ping e filtrar o desenho deles por view. **Não feito.**
+
+### 10.3 "puppet = NPC" e o SIGSEGV de 12/11 16:53 (STABILITY.md item 3)
+
+A linha era impressa também para o **clone** (o caminho `pick_puppet` só roda com `PS3RECOMP_COOP_PUPPET=1`
+sem `PS3RECOMP_COOP_CLONE=1`; os modos `stream`/`net` ligam o clone). Agora ela diz `clone (hero 2)` ou
+`NPC (PS3RECOMP_COOP_CLONE unset)`. O crash depois dela é o estouro da lista de pares de
+`SITE_SPAWN_CRASH.md`. A guarda `on_pair_push` entrou em c15661d (12/11 17:12). Desde então, 13 sessões
+com spawn pelo site: todas com `pair list count 4 (must stay 4)` e **nenhuma** linha `null-call` /
+`bctr to NULL` **[log: runs/play-20261112-170723 .. play-20261113-004135]**. A sessão de 16:50 era
+anterior à guarda.
+
+### 10.4 Harness
+
+- Segue a regra nova: só não roda com `work/play.sh` (o jogo do Thiago), espera se há 3 jogos abertos,
+  segura `flock -s /tmp/infamous-perf.lock`.
+- `CASES=pause` (padrão), `power` (procura o botão), `power1` (P1 para comparar e procura o botão do
+  ping), `ping` (menu de poderes do P2 + ping de cada um).
+- `KEEP_SHOTS=1` mantém os PPMs; `PS3RECOMP_ENG_SHOT_FROM=quadro,n` e `SHOT_EVERY` ímpar dão prints
+  densos alternando as metades.
+
+Ainda aberto: o mapa pelo SELECT do P1 abre o 703 com pausa global (não passa pelo menu2).

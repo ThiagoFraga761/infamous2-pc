@@ -6,9 +6,11 @@
 # taken), what menu2/hud2/focus said, and a PNG of the screen (PS3RECOMP_ENG_SHOT, top = P1, bottom = P2).
 # Never alongside the player's game. Extra env (PS3RECOMP_COOP_PAUSE_HERO=p1, ...) passes through.
 set -u
-if pgrep -f "work/[p]lay.sh" >/dev/null || pgrep -x MyGameRecomp >/dev/null; then
-    echo "coop_ui_test: the game is running, not starting" >&2; exit 2
-fi
+# Runs beside other agents' test instances (at most 3 games at once), never beside the player's game
+# (work/play.sh), and holds the perf lock shared so FPS measurements wait for it (and it for them).
+if pgrep -f "work/[p]lay.sh" >/dev/null; then echo "coop_ui_test: the player's game is running, not starting" >&2; exit 2; fi
+if [ -z "${COOP_UI_LOCKED:-}" ]; then COOP_UI_LOCKED=1 exec flock -s /tmp/infamous-perf.lock "$0" "$@"; fi
+while [ "$(pgrep -x MyGameRecomp | wc -l)" -ge 3 ]; do sleep 10; done
 WORK=/home/th/Documentos/ps3infamou/work
 SRC=${SRC:-/home/th/Documentos/ps3infamou/gamedata/dev_hdd0/home/00000001/savedata}
 OUT=$WORK/runs/coopui_$(date +%H%M%S); mkdir -p "$OUT/save" "$OUT/shots"
@@ -31,6 +33,43 @@ walk() { echo "LY=0" > "$1"; sleep "$2"; : > "$1"; }
 for _ in $(seq 1 360); do grep -q "view2: start" "$LOG" && break; kill -0 $TPID 2>/dev/null || break; sleep 1; done
 grep -q "view2: start" "$LOG" || { echo "no view2 start" >> "$STEPS"; wait $TPID; exit 1; }
 sleep 12
+if [ "${CASES:-pause}" = ping ]; then
+# P2's power menu (LEFT held) and walk; then a ping by each player with shots 1 s apart (SHOT_EVERY odd: the
+# shots alternate between the halves)
+step "P2 holds LEFT 2 s";                echo "LEFT" > "$P2"; sleep 2; : > "$P2"; sleep 3
+step "P2 walks after own menu";          walk "$P2" 3; sleep 1
+step "P1 pings (L3)";                    press "$P1" L3 0.4; sleep 1
+for i in 1 2 3 4 5 6; do step "after P1 ping $i"; sleep 1; done
+sleep 6
+step "P2 pings (L3)";                    press "$P2" L3 0.4; sleep 1
+for i in 1 2 3 4 5 6; do step "after P2 ping $i"; sleep 1; done
+step "P1 holds LEFT 2 s";                echo "LEFT" > "$P1"; sleep 2; : > "$P1"; sleep 3
+step "P2 walks at the end";              walk "$P2" 3; sleep 1
+elif [ "${CASES:-pause}" = power1 ]; then
+# P1's power menu for comparison, then the ping buttons on P1 (P2 stays free)
+step "P1 holds LEFT 2 s";                echo "LEFT" > "$P1"; sleep 2; : > "$P1"; sleep 3
+step "P2 walks after P1's menu";         walk "$P2" 4; sleep 1
+for b in L3 R3 SELECT L1 R1 L2 R2 TRIANGLE SQUARE; do
+    step "P1 presses $b (ping?)";        press "$P1" "$b" 0.4; sleep 4
+done
+step "P2 presses L3";                    press "$P2" L3 0.4; sleep 4
+step "P2 presses R3";                    press "$P2" R3 0.4; sleep 4
+step "P2 holds LEFT 2 s";                echo "LEFT" > "$P2"; sleep 2; : > "$P2"; sleep 3
+step "P2 walks after own menu";          walk "$P2" 5; sleep 1
+elif [ "${CASES:-pause}" = power ]; then
+# power menu (690 opens on bit 0x4 of the game's pad word, held [code 0x176E30]) and the ping (0x4000 / 0x200
+# pressed [code 0x16356C]): which file-pad button is which is found here
+step "baseline (P2 walks)";              walk "$P2" 4; sleep 1
+for b in UP DOWN LEFT RIGHT L1 R1 L2 R2; do
+    step "P2 holds $b 2 s";              echo "$b" > "$P2"; sleep 2; : > "$P2"; sleep 3
+    step "P2 walks after $b";            walk "$P2" 4; sleep 1
+done
+for b in L3 R3; do
+    step "P2 presses $b (ping?)";        press "$P2" "$b"; sleep 3
+    step "P1 presses $b (ping?)";        press "$P1" "$b"; sleep 3
+done
+step "P2 walks at the end";              walk "$P2" 4; sleep 1
+else
 step "baseline (P2 walks)";              walk "$P2" 6; sleep 2
 step "P2 START";                         press "$P2" START; sleep 4
 step "P2 walks in own menu (stays)";     walk "$P2" 5; sleep 1
@@ -43,6 +82,7 @@ step "P2 walks at the end";              walk "$P2" 6; sleep 2
 step "P2 SELECT (map)";                  press "$P2" SELECT; sleep 6
 step "P2 close map";                     press "$P2" CIRCLE; sleep 5
 step "P2 walks after map";               walk "$P2" 6; sleep 2
+fi
 step "end"
 kill "$(pgrep -P $TPID | head -1)" 2>/dev/null; wait $TPID 2>/dev/null
 # per step: ticks, P2's travel, +2B4, the lines that matter, and the screen
@@ -61,12 +101,12 @@ for i, (t, ln, name) in enumerate(steps):
     moved = max((((x - pos[0][0]) ** 2 + (y - pos[0][1]) ** 2) ** 0.5 for x, y in pos), default=0.0) if pos else -1
     print(f"== {name}: hero1 ticks/2s {ticks} | P2 moved {moved:.0f} cm | P2 reads pad {','.join(pad) or '?'}")
     for s in seg:
-        if re.search(r"menu2:|menu trace|hud2: P2|focus:|P2 stuck|P2 down|P2 respawn|P2 file pad|both players|left the menus", s): print("   ", s[:240])
+        if re.search(r"menu2:|menu trace|hud2: P2|focus:|P2 stuck|ping:|P2 down|P2 respawn|P2 file pad|both players|left the menus", s): print("   ", s[:240])
     pick = [p for p in shots if t0 + 2 <= os.path.getmtime(p) <= t1]
     if pick:
         png = os.path.join(os.path.dirname(sys.argv[3]), f"step{i:02d}.png")
         subprocess.run(["magick", pick[-1], "-resize", "1720x", png], check=False)
         print(f"    shot {png}")
-for p in shots: os.remove(p)
+for p in ([] if os.environ.get("KEEP_SHOTS") else shots): os.remove(p)
 EOF
 echo "log: $LOG"
