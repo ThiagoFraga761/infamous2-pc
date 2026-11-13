@@ -559,3 +559,29 @@ nenhum crash:
 A Kuo tem o braço quase horizontal no bind (-0,17 em z); com 55° de correção em volta do ombro ele ainda
 sai um pouco aberto e com o punho dobrado (a clavícula, 14/42, não gira junto). Ninguém dobra o joelho
 (10.9).
+
+## 11. Segunda fase (13/11 à tarde)
+
+### 11.1 Pernas: os nós do esqueleto além das 89 juntas com nome [medido + testado]
+
+As pernas existem: estão no próprio esqueleto ES03, nos nós que não têm nome de junta.
+
+- O ES03 do NPC tem **174 nós** (`numJoints` em `bloco+0x40`); o do Cole, 198. Os 263 / 286 nomes do
+  modelo são os nós `0..173` + 89 nós intermediários (`174..262`, offsets fixos pendurados em nós do
+  esqueleto: `pai[174] = 1`, `pai[176] = 3`...). Os "89 juntas" de 2.4 e 10.x eram esses intermediários
+  pelo nome, mas o índice que o `func_0030CB80` devolve (`nome - 174`) é usado nos buffers como índice de
+  **nó** 0..88: por isso o mapa funcionava no tronco e nos braços.
+- O buffer de pose (saída do job) e a tabela de bind inverso (`[bloco+0x24]`) têm **uma entrada por nó**
+  (174 x 48 B no NPC). As pernas do NPC são os nós **150..160**: 150 centro do quadril (z 96), 151 coxa,
+  152 joelho (51,8), 153 tornozelo (10,5), 154 pé, 155 ponta (esquerda); 156..160 a direita. Nada as
+  escrevia, então ficavam na pose do próprio job (retas).
+- O Cole também tem a cabeça além dos 88: nós **101/102** pescoço (140), **103/104** cabeça (151) e
+  105..181 rosto.
+
+Mapa novo (`k_npc_to_cole[174]`): pernas 150..160 -> Cole 13..18 / 24..28 (quadril, coxa, joelho,
+tornozelo, pé, ponta); pescoço/cabeça do NPC 69..72 -> Cole 101..104; rosto (89..149, 170) -> cabeça do
+Cole (104); soquetes da mão 163..166 -> mãos (com a correção T->A). A conferência da árvore (10.9) segue
+nos nós 0..88; a contagem de nós (174 / 198) também é conferida.
+
+Resultado: `runs/allyanim_zeke_151455_129391/zeke_legs.png` (vista do P1: o Zeke andando com o joelho
+dobrado e a passada aberta, cabeça no lugar).

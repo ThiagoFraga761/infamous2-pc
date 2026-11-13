@@ -100,7 +100,7 @@ static int g_head_free;
 static uint32_t g_dop;   /* the ally body (CDoppelganger), 0 when none */
 static struct { uint32_t j; uint8_t m[48]; } g_bind_save[64];
 static uint32_t g_nbind, g_bind_tab;
-static struct { uint32_t aj, cj; int own, side; float pb[3]; } g_head[128];   /* own: copy from the body's joint cj; side: arm correction 0 L, 1 R, -1 none */
+static struct { uint32_t aj, cj; int own, side; float pb[3]; } g_head[256];   /* own: copy from the body's joint cj; side: arm correction 0 L, 1 R, -1 none */
 static int g_chain;
 static uint32_t g_nhead;
 static uint32_t g_maptest;   /* PS3RECOMP_COOP_P2_MAPTEST: 1 + the probed map */   /* PS3RECOMP_COOP_P2_JMAP=name: the by-name maps (ALLIES.md 10.3: they crumple the body) */
@@ -549,8 +549,16 @@ static int bind_pos(uint32_t model, uint32_t j, float p[3])
  * the chest (Cole 38; with Cole's clavicles the neck was pulled by the arm swing). */
 static const int8_t k_npc_tree[89] = { -1,0,1,1,3,1,5,1,7,8,9,10,11,12,13,14,15,15,17,18,19,20,17,22,23,24,25,22,27,28,29,22,31,32,33,22,35,36,37,22,15,12,41,42,43,43,45,46,47,48,45,50,51,52,53,50,55,56,57,50,59,60,61,50,63,64,65,50,43,12,69,70,71,72,72,72,72,72,72,72,72,72,72,72,72,72,72,72,72 };
 static const int8_t k_cole_tree[88] = { -1,0,0,0,0,4,4,6,4,8,4,10,11,12,13,14,15,16,17,16,19,15,21,21,13,24,25,26,27,26,29,25,31,31,12,34,12,36,37,38,39,40,41,42,42,41,41,46,47,48,49,46,51,52,53,54,51,56,57,58,51,60,61,62,51,64,65,66,51,41,38,70,71,72,73,73,72,72,77,78,79,80,77,82,83,84,85,82 };
-static const int8_t k_npc_to_cole[89] = { 0,4,5,6,7,8,9,10,11,12,36,37,38,38,40,41,42,46,46,46,46,46,46,46,46,46,46,46,46,46,46,46,46,46,46,46,46,46,46,46,69,38,71,72,73,77,77,77,77,77,77,77,77,77,77,77,77,77,77,77,77,77,77,77,77,77,77,77,76,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1 };
+static const int16_t k_npc_to_cole[174] = { 0,4,5,6,7,8,9,10,11,12,36,37,38,38,40,41,42,46,46,46,46,46,46,46,46,46,46,46,46,46,46,46,46,46,46,46,46,46,46,46,69,38,71,72,73,77,77,77,77,77,77,77,77,77,77,77,77,77,77,77,77,77,77,77,77,77,77,77,76,101,102,103,104,104,104,104,104,104,104,104,104,104,104,104,104,104,104,104,104,104,104,104,104,104,104,104,104,104,104,104,104,104,104,104,104,104,104,104,104,104,104,104,104,104,104,104,104,104,104,104,104,104,104,104,104,104,104,104,104,104,104,104,104,104,104,104,104,104,104,104,104,104,104,104,104,104,104,104,104,104,13,14,15,16,17,18,24,25,26,27,28,38,-1,46,46,77,77,-1,-1,-1,104,38,4,4 };
 #define NPC_HEAD_BASE 12
+static uint32_t g_ally_nodes, g_cole_nodes;
+/* the Edge skeleton's joint count (ES03 at block+0x30, count at +0x10) */
+static uint32_t node_count(uint32_t model)
+{
+    const uint32_t blk = ok(model, 0x18) ? rd32(model + 0x14) : 0;
+    if (!ok(blk, 0x50) || memcmp(vm_base + blk + 0x30, "ES03", 4)) return 0;
+    return rd16(blk + 0x40);
+}
 static int skin_tree(uint32_t model, uint32_t n, int out[])
 {
     const uint32_t blk = rd32(model + 0x14), total = rd16(model);
@@ -622,13 +630,20 @@ static uint32_t map_by_chain(uint32_t d, uint32_t pairs[][2])
      * counterpart) takes the chest's (Cole 38, what the ally's chest 12 takes): it rides the chest rigidly.
      * The arms get the T/A correction P (arm_fix). The doppelganger maps stay (by chain): they keep its
      * own pass sane but are overwritten. */
-    for (uint32_t j = 0; j < 89; j++) {
+    /* all 174 skeleton nodes of the NPC rig (the pose buffer and the bind table hold every node, not only
+     * the 89 named joints: the legs are nodes 150..160, ALLIES.md 11.1); Cole has 198 */
+    const uint32_t an = node_count(ma), cn = node_count(g_cole_model);
+    if (an != 174 || cn < 198) { fprintf(stderr, "[coop ally] jmap chain: %u / %u skeleton nodes (174 / 198 expected)\n", an, cn); return 0; }
+    g_ally_nodes = an; g_cole_nodes = cn;
+    for (uint32_t j = 0; j < 174; j++) {
         const int cj = k_npc_to_cole[j];
-        const int side = (j >= 15 && j <= 40) ? 0 : (j >= 43 && j <= 68) ? 1 : -1;
-        g_head[g_nhead].aj = j; g_head[g_nhead].cj = (uint32_t)(cj < 0 ? k_npc_to_cole[NPC_HEAD_BASE] : cj); g_head[g_nhead].own = 0; g_head[g_nhead].side = side;
-        if (!bind_pos(g_cole_model, g_head[g_nhead].cj, g_head[g_nhead].pb)) g_head[g_nhead].pb[0] = g_head[g_nhead].pb[1] = g_head[g_nhead].pb[2] = 0;
-        g_nhead++;
-        if (cj < 0) continue;
+        const int side = ((j >= 15 && j <= 40) || j == 163 || j == 164) ? 0 : ((j >= 43 && j <= 68) || j == 165 || j == 166) ? 1 : -1;
+        if (cj >= 0) {
+            g_head[g_nhead].aj = j; g_head[g_nhead].cj = (uint32_t)cj; g_head[g_nhead].own = 0; g_head[g_nhead].side = side;
+            if (!bind_pos(g_cole_model, g_head[g_nhead].cj, g_head[g_nhead].pb)) g_head[g_nhead].pb[0] = g_head[g_nhead].pb[1] = g_head[g_nhead].pb[2] = 0;
+            g_nhead++;
+        }
+        if (j >= 89 || cj < 0 || cj >= 88) continue;   /* the doppelganger maps: named joints only */
         g_map_rigid[n] = 0; g_map_aj[n] = j; g_map_cj[n] = (uint32_t)cj;
         pairs[n][0] = g_ally_j[j]; pairs[n][1] = g_cole_j[cj]; n++;
     }
@@ -835,6 +850,20 @@ static uint32_t dop_attach(ppu_context* c, uint32_t cl)
               fwrite(vm_base + mm[w], 1, 0x40, f);   /* model header */
               if (ok(sk, 0x8000)) fwrite(vm_base + sk, 1, 0x8000, f);
               fclose(f);
+              /* the model's parts (+0x8 array, +0xC count): 0x200 B of each record */
+              snprintf(fn, sizeof fn, "%s/parts_%s.bin", dp, w ? "cole" : "ally");
+              f = fopen(fn, "wb");
+              if (f) {
+                  const uint32_t pa = rd32(mm[w] + 8), pn = rd32(mm[w] + 0xC);
+                  for (uint32_t i = 0; i < pn && i < 64 && ok(pa, 4 * pn); i++) {
+                      const uint32_t cell = rd32(pa + 4 * i), rec = ok(cell, 4) ? rd32(cell) : 0;
+                      uint8_t z[0x400]; memset(z, 0, sizeof z);
+                      if (ok(rec, 0x400)) memcpy(z, vm_base + rec, 0x400);
+                      uint32_t hdr[2] = { __builtin_bswap32(cell), __builtin_bswap32(rec) };
+                      fwrite(hdr, 1, 8, f); fwrite(z, 1, sizeof z, f);
+                  }
+                  fclose(f);
+              }
               fprintf(stderr, "[coop ally] skeleton dump %s: model 0x%08X block 0x%08X\n", fn, mm[w], sk);
           }
       } }
@@ -917,7 +946,7 @@ void coop_ally_frame(void)
     const int sd = (int8_t)vm_base[g_dop + 0x11E], sc = (int8_t)vm_base[g_dop_cl + 0x11E];
     if (sd < 0 || sd > 1 || sc < 0 || sc > 1) return;
     const uint32_t bd = rd32(g_dop + 0x238 + 0x60 * (uint32_t)sd), bc = rd32(g_dop_cl + 0x238 + 0x60 * (uint32_t)sc);
-    if (!ok(bd, 48 * g_ally_nj) || !ok(bc, 48 * g_cole_nj)) return;
+    if (!ok(bd, 48 * (g_ally_nodes ? g_ally_nodes : g_ally_nj)) || !ok(bc, 48 * (g_cole_nodes ? g_cole_nodes : g_cole_nj))) return;
     /* Cole's rig carries scale in its binds (38: 0.5 on one axis, the arm joints 1.2..1.5), so his skin
      * matrices are not rigid. Every copied matrix is made rigid about the Cole joint's bind position: the
      * rotation orthonormalized (Gram-Schmidt on the columns) at the object's uniform scale (the root's, 1.11),
