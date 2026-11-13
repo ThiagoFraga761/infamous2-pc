@@ -65,3 +65,9 @@ fs_stop                 # encerra só o jogo desta execução e imprime as fases
   partida rápida.
 EOF
 echo ok
+## Pendência
+
+O `PS3RECOMP_TEST_SKIP_MOVIES` está commitado no fork (`~/tools/ps3recomp-infamous` 4454c12,
+`runtime/ppu/ppu_fs.cpp`), mas **não** foi para `work/patches/ps3recomp.patch`. Regenerar o patch agora
+(`scripts/make_patch.sh`) mudaria trechos de outros agentes que estão no fork sem commit (remaster, vídeo).
+Quem regenerar o patch depois leva isso junto. Sem a variável, nada muda.
