@@ -353,6 +353,25 @@ else()
 endif()
 
 # ---------------------------------------------------------------------------
+# The remaster mod (optional, on by default; docs/REMASTER.md)
+# ---------------------------------------------------------------------------
+# Picture options beyond the PS3's: sharper shadows and reflection, a wider
+# shadow filter, 16x AF, full-resolution particles, a longer draw distance,
+# texture packs and shader patches. All of it is environment variables the
+# renderer reads (and treats as off when unset); this mod is what sets them
+# from [mod.remaster] in settings.ini, plus its Mods-tab block. OFF, nothing
+# sets them and the picture is the PS3's. The define goes on its two hooked
+# sources only (settings.cpp's export, ui.cpp's Mods tab), as for co-op, in
+# the block after ui.cpp's own properties below.
+option(INFAMOUS_MOD_REMASTER "Build the remaster mod (port/mods/remaster)" ON)
+if(INFAMOUS_MOD_REMASTER)
+    target_sources(${PROJECT_NAME} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/mods/remaster/remaster_mod.cpp")
+    message(STATUS "Remaster mod:    ON")
+else()
+    message(STATUS "Remaster mod:    off (-DINFAMOUS_MOD_REMASTER=ON builds it)")
+endif()
+
+# ---------------------------------------------------------------------------
 # The temporal upscaler mod (optional, off by default; docs/UPSCALERS.md)
 # ---------------------------------------------------------------------------
 # Motion vectors from the depth buffer and the game's camera, projection
@@ -540,6 +559,11 @@ if(INFAMOUS_COOP)
         set_property(SOURCE ui.cpp APPEND PROPERTY COMPILE_DEFINITIONS COOP_HAVE_VIDEO=1)
     endif()
 endif()
+if(INFAMOUS_MOD_REMASTER)
+    # The game's target only: the co-op JOIN client builds settings.cpp too, without the mod.
+    set_property(SOURCE settings.cpp ui.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+                 "$<$<STREQUAL:$<TARGET_PROPERTY:NAME>,${PROJECT_NAME}>:INFAMOUS_MOD_REMASTER=1>")
+endif()
 
 if(INFAMOUS_MOD_UPSCALE)
     # As above: the game's target only (the JOIN client builds settings.cpp and ui.cpp too).
@@ -549,6 +573,7 @@ if(INFAMOUS_MOD_UPSCALE)
         set_property(SOURCE settings.cpp ui.cpp APPEND PROPERTY COMPILE_DEFINITIONS
                      "$<$<STREQUAL:$<TARGET_PROPERTY:NAME>,${PROJECT_NAME}>:INFAMOUS_MOD_UPSCALE=1>")
     endif()
+endif()
 
 # The runtime is C++, and on Apple also Objective-C. Letting CMake infer the
 # link language from the generated C would leave the C++ standard library out.

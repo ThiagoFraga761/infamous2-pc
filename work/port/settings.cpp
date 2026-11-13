@@ -1,5 +1,8 @@
 /* user/settings.ini -- see settings.h. */
 #include "settings.h"
+#ifdef INFAMOUS_MOD_REMASTER
+#include "mods/remaster/remaster_mod.h"
+#endif
 
 #include <cerrno>
 #include <cmath>
@@ -10,6 +13,8 @@
 #include <sys/stat.h>
 #include <dirent.h>
 #include <algorithm>
+#include <utility>
+#include <vector>
 #ifdef _WIN32
 #include <direct.h>
 #include <windows.h>
@@ -36,6 +41,54 @@ static int voice_known(const char* v)
 
 static port_settings s_file;    /* as read, for the pinned fields when saving */
 static unsigned s_pinned;
+
+/* What a mod keeps in the file without the base port knowing its keys: the
+ * [mods] switches other than the ones above ("remaster = 1"), and every
+ * [mod.<name>] section whole, in the order read. Written back as read, so a
+ * build without a mod keeps that mod's settings (docs/MODS.md). */
+typedef std::vector<std::pair<std::string, std::string>> mod_kv;
+static std::vector<std::pair<std::string, mod_kv>> s_mod_extra;
+
+static mod_kv* mod_section(const std::string& sec, bool add)
+{
+    for (auto& p : s_mod_extra) if (p.first == sec) return &p.second;
+    if (!add) return nullptr;
+    s_mod_extra.emplace_back(sec, mod_kv());
+    return &s_mod_extra.back().second;
+}
+
+/* A value a mod can keep: no line ends, no comment starts. */
+static bool mod_value_ok(const std::string& v)
+{
+    for (char ch : v) if (ch == '\n' || ch == '\r' || ch == ';' || ch == '#') return false;
+    return true;
+}
+
+const char* port_mod_opt(const char* section, const char* key)
+{
+    const mod_kv* kv = section && key ? mod_section(section, false) : nullptr;
+    if (kv) for (const auto& p : *kv) if (p.first == key) return p.second.c_str();
+    return nullptr;
+}
+
+int port_mod_opt_int(const char* section, const char* key, int def, int lo, int hi)
+{
+    const char* v = port_mod_opt(section, key);
+    if (!v || !*v) return def;
+    char* end = nullptr;
+    errno = 0;
+    const long n = strtol(v, &end, 10);
+    if (errno || end == v || *end || n < lo || n > hi) return def;
+    return (int)n;
+}
+
+void port_mod_opt_set(const char* section, const char* key, const char* value)
+{
+    if (!section || !key || !value || !mod_value_ok(value) || !mod_value_ok(key)) return;
+    mod_kv* kv = mod_section(section, true);
+    for (auto& p : *kv) if (p.first == key) { p.second = value; return; }
+    kv->emplace_back(key, value);
+}
 
 void port_settings_defaults(port_settings* s)
 {
@@ -143,6 +196,7 @@ static void set_int(int* dst, const std::string& v, int lo, int hi)
 int port_settings_load(port_settings* s, const char* path)
 {
     port_settings_defaults(s);
+    s_mod_extra.clear();
     FILE* f = path ? fopen(path, "r") : nullptr;
     if (!f) return 0;
     std::string section;
@@ -165,6 +219,13 @@ int port_settings_load(port_settings* s, const char* path)
         std::string v = trim(l.substr(eq + 1));
         const size_t c = v.find_first_of(";#");
         if (c != std::string::npos) v = trim(v.substr(0, c));
+        /* A mod's: [mod.<name>], and the [mods] switches this file does not know. */
+        if (section.compare(0, 4, "mod.") == 0 ||
+            (section == "mods" && k != "fullres_particles" && k != "aniso" && k != "enabled" &&
+             k != "coop_characters")) {
+            if (!k.empty() && mod_value_ok(v)) port_mod_opt_set(section.c_str(), k.c_str(), v.c_str());
+            continue;
+        }
         if (section == "video") {
             if (k == "scale") set_int(&s->scale, v, 1, 4);
             else if (k == "fullscreen") set_int(&s->fullscreen, v, 0, 1);
@@ -327,6 +388,13 @@ int port_settings_save(const port_settings* in, const char* path)
             s->kbm, s->kbm_sens / 100.0, s->kbm_invert_y, s->kbm_deadzone / 100.0, s->kbm_map,
             s->coop_port, s->coop_peer, s->coop_quality, s->coop_split, s->coop_icon, s->coop_overlay_video,
             s->coop_code, s->coop_peer_code, s->coop_volume, s->coop_mute, s->coop_mouse, s->coop_mouse_sens / 100.0, s->coop_p2_char);
+    /* The mods' keys (s_mod_extra): the [mods] switches again under their
+     * own header, then each [mod.<name>]. */
+    for (const auto& sec : s_mod_extra) {
+        if (sec.second.empty()) continue;
+        fprintf(f, "\n[%s]%s\n", sec.first.c_str(), sec.first == "mods" ? " ; switches of the built-in mods: name = 0|1" : "");
+        for (const auto& kv : sec.second) fprintf(f, "%s = %s\n", kv.first.c_str(), kv.second.c_str());
+    }
     const int ok = fclose(f) == 0;
 #ifdef _WIN32
     /* The CRT's rename() refuses an existing target. */
@@ -337,7 +405,7 @@ int port_settings_save(const port_settings* in, const char* path)
     return 0;
 }
 
-static std::string s_exported[32];
+static std::string s_exported[64];
 static int s_nexported;
 
 static void put(const char* name, const char* value)
@@ -348,8 +416,10 @@ static void put(const char* name, const char* value)
 #else
     setenv(name, value, 1);
 #endif
-    if (s_nexported < 32) s_exported[s_nexported++] = name;
+    if (s_nexported < 64) s_exported[s_nexported++] = name;
 }
+
+void port_settings_put(const char* name, const char* value) { put(name, value); }
 
 /* The backend's reading of a switch: set, not empty, not "0". */
 static int env_on(const char* v) { return v[0] && v[0] != '0'; }
@@ -478,8 +548,8 @@ void port_settings_export(const port_settings* s)
      * replaces was what made turning the camera drop to ~40 fps in the city,
      * where most geometry is rebuilt by the SPUs every frame. */
     put("PS3RECOMP_ENG_VPULL", "1");
-    snprintf(b, sizeof b, "%d", s->aniso);         put("PS3RECOMP_ANISO", b);
-    put("PS3RECOMP_FULLRES_PARTICLES", s->fullres_particles ? "1" : "0");
+    /* aniso and fullres_particles are the remaster mod's now
+     * (mods/remaster/remaster_mod.cpp): without it, the PS3's own picture. */
     if (s->skip_launcher) put("PS3_SKIP_LAUNCHER", "1");
     put("PS3RECOMP_KBM", s->kbm ? "1" : "0");
     snprintf(b, sizeof b, "%.2f", s->kbm_sens / 100.0);     put("PS3RECOMP_KBM_SENS", b);
@@ -508,6 +578,9 @@ void port_settings_export(const port_settings* s)
         keep = mods;
         put("PS3_MODS", keep.c_str());
     }
+#ifdef INFAMOUS_MOD_REMASTER
+    remaster_mod_export(s);
+#endif
 }
 
 const char* port_mods_dir(void)

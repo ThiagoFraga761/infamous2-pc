@@ -128,6 +128,16 @@ const char* port_settings_path(void);
 /* The process-wide settings, loaded once by main(). */
 port_settings* port_settings_get(void);
 
+/* For the built-in mods (docs/MODS.md): their keys in the file, kept as text
+ * whether or not the mod is in the build. `section` is "mods" (the on/off
+ * switches, name = 0|1) or "mod.<name>". NULL when absent. */
+const char* port_mod_opt(const char* section, const char* key);
+int port_mod_opt_int(const char* section, const char* key, int def, int lo, int hi);
+void port_mod_opt_set(const char* section, const char* key, const char* value);
+/* port_settings_export's own setter: below an already-set variable, and
+ * dropped from a restart's environment (port_settings_restart_env). */
+void port_settings_put(const char* name, const char* value);
+
 #ifdef __cplusplus
 }
 #endif

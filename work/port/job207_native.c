@@ -38,6 +38,7 @@
 #include "spu_context.h"
 #include "spu_helpers.h"
 #include "spu_coherency.h"
+#include "lod_scale.h"
 
 extern uint8_t* vm_base;
 int spu_native_register(int image_id, uint32_t addr, int (*fn)(spu_context*));
@@ -408,6 +409,7 @@ static void emit(J* j, uint32_t bucket, uint32_t w2, uint32_t w3)
 }
 static inline int32_t SX4(uint32_t v) { return (int32_t)(v << 28) >> 28; }
 
+static int s_mode;   /* tentative: defined with the stats below */
 /* ---------------- the worker (0x4030) ---------------- */
 static __attribute__((noinline)) void walk(J* j)
 {
@@ -426,6 +428,10 @@ static __attribute__((noinline)) void walk(J* j)
     if (!j->nent) return;                              /* 0x41BC: nothing at all */
     j->cam = LQ(j, H); j->h30 = LQ(j, H + 0x30); j->h40 = LQ(j, H + 0x40);
     if (FBAD(j->cam, 7) || FBAD(j->h30, 12) || FBAD(j->h40, 3)) { j->fallback |= FB_FLOAT; return; }
+    {   /* +0x3C, the size-to-distance ratio: PS3RECOMP_LOD_SCALE (lod_scale.h) */
+        const lod_scale_t* ls = lod_scale_get(s_mode == 2, "j207");
+        if (ls->on) j->h30 = FSET(j->h30, 3, FLANE(FMUL(FSPL(j->h30, 3), F4W(ls->inv_k2, ls->inv_k2, ls->inv_k2, ls->inv_k2)), 0));
+    }
     const uint32_t L3 = j->ls3, T0 = L3 + 8u;
     uint32_t E = j->list;
     for (uint32_t e = 0; e != j->nent; e++, E += 28) {

@@ -5,6 +5,9 @@
  * the others at the next start. */
 #include "settings.h"
 #include "ui.h"
+#ifdef INFAMOUS_MOD_REMASTER
+#include "mods/remaster/remaster_mod.h"
+#endif
 
 #include <cstdio>
 #include <cstdlib>
@@ -449,23 +452,12 @@ void page_performance(port_settings& s)
 
 void page_mods(port_settings& s)
 {
-    ImGui::TextUnformatted("Além do PS3");
-    bool b = s.fullres_particles;
-    pin_begin(PORT_PIN_PARTICLES);
-    if (ImGui::Checkbox("Partículas em resolução cheia", &b)) { s.fullres_particles = b; save(); }
-    pin_end(PORT_PIN_PARTICLES);
-    hint("Fogo, faíscas, fumaça e raios: o jogo os desenha em 512x288 e estica; "
-         "ligado, saem na resolução do resto da imagem.");
-    static const char* const k_aniso_names[] = { "Do jogo", "2x", "4x", "8x", "16x" };
-    static const int k_aniso[] = { 0, 2, 4, 8, 16 };
-    int ai = 0;
-    for (int i = 0; i < 5; i++) if (k_aniso[i] == s.aniso) ai = i;
-    pin_begin(PORT_PIN_ANISO);
-    if (ImGui::Combo("Filtro anisotrópico", &ai, k_aniso_names, 5)) { s.aniso = k_aniso[ai]; save(); }
-    pin_end(PORT_PIN_ANISO);
-    hint("Chão e paredes nítidos à distância e em ângulo. O PS3 quase não usava.");
-
+    /* Partículas em resolução cheia and the anisotropic filter moved into the
+     * remaster mod with the rest of what the PS3 did not draw. */
+#ifdef INFAMOUS_MOD_REMASTER
+    remaster_mod_ui(s, save);
     ImGui::Separator();
+#endif
     ImGui::TextUnformatted("Mods instalados");
     static port_mod mods[64];
     static int nmods = -1;

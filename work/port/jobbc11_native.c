@@ -41,6 +41,7 @@
 #include "spu_context.h"
 #include "spu_helpers.h"
 #include "spu_coherency.h"
+#include "lod_scale.h"
 
 extern uint8_t* vm_base;
 int spu_native_register(int image_id, uint32_t addr, int (*fn)(spu_context*));
@@ -134,6 +135,8 @@ enum { FB_OP = 1, FB_SKIP0 = 2, FB_BUCKET = 4, FB_BSP = 8, FB_GET = 16, FB_EA = 
        FB_MEM = 256, FB_FLOAT = 512 };
 
 typedef struct { F4 x[4]; } X4;
+/* PS3RECOMP_LOD_SCALE (lod_scale.h), set by bc11_worker before the first walk. */
+static const lod_scale_t* s_lod;
 typedef struct { uint32_t ctx0, ctx1, ea; uint16_t size; uint8_t lod; X4 xf; } QE;
 typedef struct { uint32_t n; uint8_t hdr[512]; uint8_t* list; uint32_t list_size; } Batch;
 typedef struct { X4 xf; uint32_t ctx0, ctx1, lsbuf, lscur, size, ea; uint8_t lod; } Slot;
@@ -357,7 +360,8 @@ static int lod_in(J* j, uint32_t b, uint32_t lod, F4 c, const X4* X)
      * the test on its bits keeps it live (a host float is never all ones). */
     if ((tw & 0x7F800000u) >= (191u << 23)) return FLANE(dist, 0) != 0xFFFFFFFFu;
 #endif
-    const F4 t = F4W(tw, tw, tw, tw);
+    F4 t = F4W(tw, tw, tw, tw);
+    if (s_lod->on && lod_scale_radius_ok(tw)) t = FMUL(t, F4W(s_lod->k, s_lod->k, s_lod->k, s_lod->k));
     return GT0(FMUL(t, t), FSPL(dist, 0));
 }
 
@@ -375,7 +379,8 @@ static int sphere_in(J* j, uint32_t rw, F4 c, const X4* X)
 #ifdef BC11_HOST_FLOAT
     if ((rw & 0x7F800000u) >= (191u << 23)) return FLANE(dist, 0) != 0xFFFFFFFFu;   /* as lod_in */
 #endif
-    const F4 t = F4W(rw, rw, rw, rw);
+    F4 t = F4W(rw, rw, rw, rw);
+    if (s_lod->on && lod_scale_radius_ok(rw)) t = FMUL(t, F4W(s_lod->k, s_lod->k, s_lod->k, s_lod->k));
     return GT0(FMUL(t, t), FSPL(dist, 0));
 }
 
@@ -551,6 +556,8 @@ static __attribute__((noinline)) void walk(J* j)
     const uint32_t H = j->hdr;
     j->cam = LQ(j, H); j->h70 = LQ(j, H + 0x70);
     if (FBAD(j->cam, 7) || FBAD(j->h70, 15)) { j->fallback |= FB_FLOAT; return; }
+    if (s_lod->on)      /* hdr+0x78, the size-to-distance ratio: small props k times farther */
+        j->h70 = FSET(j->h70, 2, FLANE(FMUL(FSPL(j->h70, 2), F4W(s_lod->inv_k2, s_lod->inv_k2, s_lod->inv_k2, s_lod->inv_k2)), 0));
     j->nplanes = FW(j, H + 0x30, 0);
     j->cur1 = FW(j, H + 0x40, 4); j->lim1 = FW(j, H + 0x40, 8); j->cur2 = FW(j, H + 0x40, 12); j->lim2 = FW(j, H + 0x50, 0);
     /* the cursors' lines must be guest memory: the MFC refuses an atomic on
@@ -913,6 +920,7 @@ static int bc11_worker(spu_context* ctx)
         fprintf(stderr, "[bc11] native scene walker: %s\n", s_mode == 2 ? "compare with the SPU job" : s_mode ? "on" : "off");
         const char* h = getenv("PS3RECOMP_BC11_OPHIST");
         s_ophist = h && atoi(h) > 0;
+        s_lod = lod_scale_get(s_mode == 2, "bc11");
     }
     if (!s_mode) return 0;
     if (!t_j) { t_j = (J*)calloc(1, sizeof(J)); if (!t_j) return 0; }
