@@ -26,6 +26,9 @@ int port_ui_start_screen(void);
  * have to agree, so this runs in main before any thread that reads the
  * environment starts. */
 void port_resolve_aspect_auto(void);
+/* SDL's pad and audio subsystems up on the main thread, before the rsx and
+ * guest threads exist (ui.cpp says why). main, after the settings. */
+void port_sdl_preinit(void);
 /* Co-op split screen: wait for the window's shape (rsx_window_shape_hook) before the
  * environment is read by anyone else; a no-op without the split. */
 void port_split_wait_shape(void);

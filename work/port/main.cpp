@@ -55,6 +55,7 @@
 #include <pthread.h>
 #include <string>
 #include <spawn.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -381,10 +382,30 @@ static void* stall_watch(void*)
     unsigned last = 0;
     unsigned long long since = ps3_qpc_us();
     int armed = 1, n = 0, late_due = 0;
+    unsigned long long mem_at = since;
+    long mem_first = -1, mem_peak = 0;
     for (;;) {
         usleep(50000);
         const unsigned f = (unsigned)g_frames_presented;
         const unsigned long long now = ps3_qpc_us();
+        /* Every 60 s, the resident set: a leak is a number that only climbs
+         * over a long session, and no log said it before (12/11). One read of
+         * /proc/self/statm a minute. */
+        if (now - mem_at >= 60000000ull) {
+            mem_at = now;
+            long pages_total = 0, pages_res = 0;
+            FILE* sm = fopen("/proc/self/statm", "r");
+            if (sm) {
+                if (fscanf(sm, "%ld %ld", &pages_total, &pages_res) == 2) {
+                    const long mb = pages_res * (sysconf(_SC_PAGESIZE) / 1024) / 1024;
+                    if (mem_first < 0) mem_first = mb;
+                    if (mb > mem_peak) mem_peak = mb;
+                    fprintf(stderr, "[mem] rss %ld MB (first %ld, peak %ld) at frame %u\n",
+                            mb, mem_first, mem_peak, f);
+                }
+                fclose(sm);
+            }
+        }
         if (f != last) { last = f; since = now; armed = 1; late_due = 0; continue; }
         /* Still no frame 15 s in: the second look tells a slow stretch from a
          * freeze, and shows what moved in between. */
@@ -753,6 +774,32 @@ extern "C" void port_log_drain(void)
 }
 /* Before an execve: the log drained, and stdout and stderr back on what they
  * were at start, for the next process to pump again. */
+/* crash_report.cpp, from a fatal signal: port_log_drain without its locks (the
+ * dying thread may hold one, or stdout's). stdout only if its lock is free;
+ * then up to 1 s for the pump threads to empty the pipes and their buffers --
+ * racy reads, of a process that is about to end. */
+extern "C" void port_log_drain_for_crash(void)
+{
+    if (ftrylockfile(stdout) == 0) { fflush_unlocked(stdout); funlockfile(stdout); }
+    for (int t = 0; t < 100; t++) {
+        int pending = 0;
+        for (log_pump& L : s_logs) {
+            if (L.in < 0) continue;
+            int n = 0;
+            if (ioctl(L.in, FIONREAD, &n) == 0 && n > 0) pending = 1;
+            if (!L.buf.empty() || L.writing) pending = 1;
+        }
+        if (!pending) break;
+        struct timespec ts = { 0, 10000000 };
+        nanosleep(&ts, NULL);
+    }
+}
+/* The stderr the process started with (the terminal, or play.sh's tee),
+ * around the pump. */
+extern "C" int port_log_raw_stderr(void)
+{
+    return s_logs[1].out >= 0 ? s_logs[1].out : STDERR_FILENO;
+}
 extern "C" void port_log_restore(void)
 {
     port_log_drain();
@@ -811,11 +858,16 @@ static void env_default(const char* name, const char* value)
 #endif
 }
 
+extern "C" void port_crash_report_install(void);   /* crash_report.cpp */
+extern "C" void port_crash_report_ready(void);
+
 int main(int argc, char** argv)
 {
 #ifndef _WIN32
     log_pump_start();
 #endif
+    /* First of all the signal handlers, so it is the last in their chains. */
+    port_crash_report_install();
 #ifdef INFAMOUS_COOP
     /* JOIN mode (online co-op in the host's world, docs/coop/REMOTE_SESSION.md): a thin client,
      * no ELF, no game. --join ip[:port], --join=..., or PS3RECOMP_COOP_JOIN (the panel's
@@ -853,6 +905,7 @@ int main(int argc, char** argv)
     /* RT_ASPECT=auto and ASPECT=auto (the Ultrawide option, or play.sh) as
      * the monitor's shape, while no thread but the log pump runs. */
     port_resolve_aspect_auto();
+    port_sdl_preinit();      /* pad + audio on this thread, before the rsx and guest threads */
 
     /* inFAMOUS 2: the audio sync the main thread waits on comes from its Wwise
      * jobs' own throw_event, so a job must not also get a synthetic "job done"
@@ -1027,6 +1080,7 @@ int main(int argc, char** argv)
     ppu_fs_register();       /* cellFs over the game directory */
     lv2_init_syscalls();     /* the lv2 syscall table */
     re_trace_init();         /* after every registration, so its hooks win */
+    port_crash_report_ready();   /* the crash report can name guest functions */
 
     /* Install the guest-callback hook, then start the frame clock. It no-ops
      * until the title registers its vblank and flip handlers during init. */

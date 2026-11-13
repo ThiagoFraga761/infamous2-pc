@@ -1,0 +1,195 @@
+# Estabilidade do jogo base — levantamento de 13/11/2026
+
+Escopo: travamentos, congelamentos, engasgos longos, crescimento de memória e
+encerramento do jogo base (não o co-op em si). Fontes: os 84 logs
+`work/runs/play-*.log` (25/10 a 13/11), os dumps de stall
+(`*-stalls/`, `runs/freezes/`), os dois coredumps que o systemd ainda guarda
+(`coredumpctl list MyGameRecomp`) e o código.
+
+Legenda: **[medido]** = visto em log ou core; **[código]** = lido no código,
+com arquivo:linha; **[hipótese]** = plausível, não provado.
+
+## Resumo
+
+| # | Problema | Causa | Ocorrências | Correção | Verificado ao vivo |
+|---|---|---|---|---|---|
+| 1 | Congelamento de 0,6 a 4,4 s em pleno jogo | `vkAcquireNextImageKHR` sem timeout: o compositor (X11/Xwayland) segura todas as imagens do swapchain, a thread que apresenta para, a thread do RSX espera por ela, o FIFO para e a thread principal fica girando em `func_003374BC` esperando o SpuLight | 8 congelamentos ≥ 0,6 s em 12/11 (3 com pilha mostrando o acquire/submit) **[medido]** | acquire com teto de 100 ms; depois de um timeout, poll sem espera até voltar imagem; o frame sem imagem não é apresentado e o jogo segue | não (o jogo estava aberto) |
+| 2 | Abort no boot: `malloc(): unaligned tcache chunk detected` | `SDL_InitSubSystem` (controle e áudio) chamado da thread do jogo (cellPad/cellAudio) enquanto a thread do RSX bombeia eventos SDL e o overlay pede o mouse ao X11 | 8 abortos: 7 em 25/10, 1 em 12/11 09:00 (core) **[medido]** | os dois subsistemas sobem na thread principal antes de qualquer outra thread existir (`port_sdl_preinit`) | não |
+| 3 | SIGSEGV na thread principal em `func_005047F0` (16:53 de 12/11) | memória do guest corrompida depois de chamadas por ponteiro nulo/lixo que começam logo após `[coop] puppet = NPC` — **do mod co-op**, não do jogo base | 1 crash (core) + 8 sessões co-op com rajadas de `[null-call]`/`bctr to NULL` **[medido]** | nenhuma aqui (dono: coop.c / coop_ally.c); o relatório de crash novo registra o próximo | — |
+| 4 | Crash sem rastro útil | não havia handler de sinal fatal; o log em memória (log pump) morria junto e o core aponta para um binário que já foi recompilado | todo crash **[código]** `port/main.cpp` (pump), nenhum handler fatal | `port/crash_report.cpp`: relatório `<log>.crash.txt` | handler testado num harness isolado (SIGSEGV e SIGABRT, core preservado); no jogo não |
+| 5 | Loop de diálogo "Erro ao salvar." | o save termina (`SAVE complete`), o jogo abre um diálogo sem botões, o HLE fecha na hora e o jogo reabre a cada frame | 3 sessões consecutivas, 12/11 11:14–11:19, 5,8k–17k aberturas cada **[medido]**; nunca mais depois | nenhuma (causa do erro de save não identificada; ver abaixo) | — |
+| 6 | Engasgos de 25–100 ms | desempenho, não estabilidade: `ppu_usleep`/`rsx_idle`/`rsx_drain` dominam = CPU do guest ou drenagem do FIFO | ~13,6 mil linhas em ~840 min de mundo, concentradas em 3 sessões de experimento; o resto quase todo no boot/carregamento **[medido]** | nenhuma | — |
+| 7 | `[eng] N texture misses ... page faults on the RSX thread` | rajada única de ~80 MB de texturas novas ao entrar no mundo | 1 linha por sessão (54 sessões), ~4,7 mil faltas de página **[medido]** | nenhuma (custo de carga, uma vez) | — |
+| 8 | Crescimento de memória | sem dado: nenhum log registrava RSS | — | `[mem] rss` a cada 60 s no log (thread stall-watch) | não |
+
+## 1. Congelamento por acquire do swapchain sem timeout
+
+**Sintoma [medido].** Linhas `[vk hitch]` de vários segundos com
+`ppu_usleep` dominando e a thread principal 100% ocupada:
+
+```
+[vk hitch] 3722.6 ms ... ppu_usleep=3666.0/357244 ... main=3642.1
+```
+
+Todos ≥ 0,6 s em 12/11 (sessões co-op, mas o mecanismo é do renderer):
+120915 (3,7 s), 153930 (1,9 s), 160801 (1,5 s), 170723 (2,8 s), 173856
+(4,4 s), 182114 (2,7 s), 192248 (1,3 s + 0,6 s), 195919 (0,7 s). Aconteceram
+50 s a 15 min depois de entrar no mundo, não em carregamento.
+
+**Cadeia [medido + código].**
+- Thread principal: `sys_timer_usleep ← func_003374BC`, que é
+  `while (obj[+0x318] != 4) usleep(10)` — espera o SpuLight
+  (`work/src/recomp/ppu_recomp_001.cpp`, `func_003374BC`).
+- Estado no dump (`freezes/play-20261112-120915/stall-1.state`): GCM
+  `put=0x12058 get=0x11058`, ou seja 4 KB de comandos não drenados, sem park
+  nem acquire pendente; SPUs todos ociosos.
+- Thread do RSX: `bq_wait_for ← t_present ← eng_present ← frame_clock`.
+- Thread de gravação (bq_worker):
+  `wsi_drm_wait_for_explicit_sync_release ← x11_acquire_next_image ←
+  vkAcquireNextImageKHR ← vk_eng_present` (120915 e 173856); em 182114 a
+  mesma thread estava em `vkQueueSubmit` dentro de `vk_eng_present`.
+- `libs/video/rsx_vulkan_backend.c` chamava `pvkAcquireNextImageKHR(...,
+  UINT64_MAX, ...)` em `vk_window_record` e em `vk_present_window`
+  **[código]**.
+
+Ou seja: o compositor não devolve imagem (janela escondida, em outro
+workspace do niri, ou só lenta), o acquire espera para sempre, o RSX não drena,
+o label que o SpuLight espera não é escrito e o jogo inteiro congela até o
+compositor soltar uma imagem. **[hipótese]** o gatilho mais comum é trocar de
+janela/workspace durante a sessão de co-op (Discord etc.); não há registro do
+foco da janela no log para confirmar.
+
+**Correção [código].** `vk_acquire_bounded()` em
+`libs/video/rsx_vulkan_backend.c`: espera no máximo
+`PS3RECOMP_VK_ACQUIRE_MS` (100 ms; `-1` volta ao comportamento antigo). Depois
+de um timeout, os acquires seguintes usam timeout 0 até uma imagem voltar —
+quem esperava 4 s agora tem um engasgo de 100 ms e o jogo segue rodando (e
+gravando o vídeo do P2) sem apresentar. Os dois chamadores tratam
+`VK_TIMEOUT`/`VK_NOT_READY` como "sem imagem neste frame" (nada fica esperando
+o `sem_acquire`). Log: `no swapchain image within 100 ms ...` uma vez e
+`swapchain image back after N unpresented frame(s)` quando volta.
+
+**Não coberto:** o caso 182114 (bloqueio em `vkQueueSubmit`) pode ser o mesmo
+mecanismo visto do lado do kernel (submit esperando o semáforo do acquire) —
+**[hipótese]**. Os ~460 engasgos de 50–100 ms com `rsx_present` dominando
+ficam abaixo do teto e não mudam.
+
+## 2. Corrupção de heap no boot (SDL fora da thread)
+
+**Sintoma [medido].** `malloc(): unaligned tcache chunk detected`, sempre
+logo depois de `[cellPad] Init` / `[cellKb] Init`: 7 boots seguidos em 25/10
+(23:11–23:16) e 1 em 12/11 09:00. O core de 09:00 (PID 602484):
+
+```
+#4 malloc_printerr
+#6 SDL_GetDisplays_REAL
+#7 X11_GetGlobalMouseState
+#9 SDL_GetGlobalMouseState_REAL (libSDL2-2.0.so.0)
+#10 ImGui_ImplSDL2_NewFrame
+#11 rsx_ui_frame
+#12 rsx_vulkan_backend_present
+#13 frame_clock
+```
+
+O ImGui está na thread certa (a do RSX, a mesma que faz `SDL_PollEvent`): ele
+é a vítima, não a causa. A causa: `pad_init_backend` chama
+`SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER)` na thread do jogo
+(`libs/input/cellPad.c:401`) e `audio_backend_init` chama
+`SDL_InitSubSystem(SDL_INIT_AUDIO)` (`libs/audio/cellAudio.c:171`), ao mesmo
+tempo em que a thread do RSX usa vídeo/eventos do SDL **[código]**. O
+`SDL_LockJoysticks` de 25/10 (commit 5b44a49) protege abrir/ler um controle,
+não a subida do subsistema (eventos, hints, watchers). Por isso o caso de
+12/11 voltou.
+
+**Correção [código].** `port_sdl_preinit()` (`work/port/ui.cpp`), chamado em
+`main()` logo depois de `port_resolve_aspect_auto()` e antes de criar a thread
+do RSX e de rodar o guest: sobe `SDL_INIT_GAMECONTROLLER | SDL_INIT_AUDIO` na
+thread principal. cellPad e cellAudio já checam `SDL_WasInit` e pulam a
+inicialização.
+
+## 3. SIGSEGV de 12/11 16:53 (co-op)
+
+Core PID 1243235, thread principal em `func_005047F0` lendo o guest em
+`0xD048FFFC` **[medido]**. Antes disso, no mesmo log
+(`play-20261112-165020.log`), 400 linhas de `bctr to NULL from
+func_00049150+0x554`, `[null-call]` e `unresolved indirect call -> 0x00000002`,
+começando logo depois de `[coop] puppet = NPC 0x4A0A2FD0`. O mesmo padrão
+(`[null-read]`/`bctr to NULL`) só aparece em sessões co-op de 12/11 (8 de 41);
+nenhuma das sessões sem co-op tem. É dano de memória do guest vindo do mod,
+fora do escopo deste trabalho — repassado ao dono de coop.c/coop_ally.c.
+
+## 4. Relatório de crash
+
+`work/port/crash_report.cpp`, instalado como o primeiro handler de sinal
+(logo depois do log pump), então fica por último na cadeia dos handlers do
+runtime (trap de ponteiro do guest, guard page, write tracker, shim de
+exceções Win32), que repassam o que não é deles. Só roda num sinal que
+ninguém tratou: SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT.
+
+Escreve em `<log>.crash.txt` (ao lado do `play-*.log`, via
+`PS3_FREEZE_LOG` que o play.sh já exporta; `PS3_CRASH_FILE` /
+`PS3_CRASH_DIR` sobrescrevem) e no stderr original:
+
+1. sinal, endereço e offset no guest, thread, pc do host e a função do guest
+   correspondente, registradores do guest da thread, backtrace do host com
+   função do guest por frame (só dentro da faixa do código lifted), só com
+   `write()`;
+2. o log pump drenado sem locks (até 1 s) e os últimos 64 KB do log;
+3. o estado do runtime (`ps3_freeze_dump_to`) em `<log>.crash.txt.state` —
+   não depois de SIGABRT, que vem de dentro do malloc.
+
+Um `alarm(4)` garante que um handler travado vira SIGABRT com core em vez de
+um processo pendurado. No fim volta a ação padrão: o core continua sendo
+gerado. `PS3_CRASH_REPORT=0` desliga.
+
+Teste: harness isolado (`crash_report.cpp` + stubs) com SIGSEGV num endereço
+do guest e com `abort()` — relatório completo, estado escrito no SIGSEGV,
+pulado no SIGABRT, core preservado nos dois. Ainda não exercitado dentro do
+jogo.
+
+## 5. "Erro ao salvar." em loop
+
+Três sessões seguidas (11:14, 11:16, 11:19 de 12/11): o HLE registra
+`SAVE complete for 'BCUS98125_INFAMOUS2_0'` e em seguida o jogo abre
+`cellMsgDialogOpen2(type=0, 'Erro ao salvar.')` milhares de vezes
+**[medido]**. O tipo 0 é sem botões; o HLE responde `NONE` e fecha na hora
+(`libs/system/cellMsgDialog.c:233`; manter aberto fica atrás de
+`MSGDIALOG_NOBUTTON_WAITS=1` por causa do VF5) e o jogo reabre a cada frame.
+O que faz o jogo achar que o save falhou não foi identificado; 66 outras
+sessões salvam sem erro. Próximo passo, se voltar: `PS3_SCTRACE=fail` na hora
+do save e comparar o `cbResult` dos callbacks de arquivo.
+
+## 6–8. Engasgos, faltas de página, memória
+
+- Os ~530 `[vk hitch]` por sessão quase todos acontecem antes do primeiro
+  frame de mundo (vídeos e telas de carregamento). Em jogo, 3 sessões
+  (113749, 114954, 214301 de 07/11) concentram a maioria, com mediana
+  27–33 ms: queda de vazão (CPU do guest, drenagem do FIFO), não
+  congelamento.
+- A linha `[eng] ... texture misses` sai uma vez por sessão (~80 MB, ~4,7 mil
+  faltas) na entrada do mundo.
+- Memória: nada no log media RSS. Agora a thread stall-watch escreve
+  `[mem] rss N MB (first F, peak P) at frame X` a cada 60 s (quando
+  `PS3_STALL_MS` está ligado, como no play.sh).
+
+## Sessões que terminam sem "[rsx] window closed"
+
+23 dos 84 logs. Sem core para quase todos (o systemd guarda só os dois
+acima), e boa parte são execuções de teste encerradas pelos próprios scripts.
+Sem como classificar a partir dos dados existentes; com o relatório de crash,
+um crash futuro deixa `<log>.crash.txt`, e a ausência dele indica kill.
+
+## Verificação ao vivo pendente
+
+O jogo estava aberto (sessão co-op do Thiago) durante todo o trabalho, então
+nada foi testado no jogo. Para validar com o jogo fechado:
+
+1. `heavy_bench.sh` / `soak.sh` (cópia do save) e conferir no log
+   `[mem] rss` a cada minuto.
+2. Congelamento: durante o soak com janela, trocar o niri para outro
+   workspace por 10 s — o log deve mostrar `no swapchain image within 100 ms`
+   e `swapchain image back after N`, e nenhum `[vk hitch]` acima de ~150 ms.
+3. Boot: 20 boots seguidos sem `malloc(): unaligned tcache` (antes: 7 de 8
+   em 25/10 antes da trava de joystick, 1 de ~40 em 12/11).
+4. Crash: `kill -SEGV <pid de um teste próprio>` deve deixar
+   `<log>.crash.txt` e o core.

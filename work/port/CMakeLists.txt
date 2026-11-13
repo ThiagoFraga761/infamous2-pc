@@ -223,6 +223,7 @@ endif()
 
 add_executable(${PROJECT_NAME}
     main.cpp
+    crash_report.cpp        # a report for a fatal signal, beside the run's log
     settings.cpp
     ui.cpp
     stubs.cpp

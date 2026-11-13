@@ -1609,6 +1609,27 @@ void port_resolve_aspect_auto(void)
     else fprintf(stderr, "[ui] ultrawide: no monitor to take the shape of; the picture stays 16:9\n");
 }
 
+void port_sdl_preinit(void)
+{
+#ifdef PS3RECOMP_UI
+    /* SDL's game controller and audio subsystems, here, on the main thread
+     * before any other thread exists. cellPad and cellAudio bring them up
+     * themselves when the guest first calls them -- on a guest thread, while
+     * the rsx thread pumps SDL events and the overlay asks X11 for the
+     * mouse. SDL_InitSubSystem is not thread-safe against either, and that
+     * is the heap corruption of 25/10 (7 boots) and 12/11 09:00 (1):
+     * "malloc(): unaligned tcache chunk detected" on the rsx thread inside
+     * SDL_GetGlobalMouseState, one line after "[cellPad] Init". The joystick
+     * lock of 25/10 covers opening a pad, not the subsystem coming up.
+     * With them up already, both find SDL_WasInit set and skip the init. */
+    const Uint32 want = SDL_INIT_GAMECONTROLLER | SDL_INIT_AUDIO;
+    const Uint32 missing = want & ~SDL_WasInit(want);
+    if (missing && SDL_InitSubSystem(missing) != 0)
+        fprintf(stderr, "[ui] SDL pad/audio init on the main thread failed (%s); "
+                        "cellPad and cellAudio will try on their own\n", SDL_GetError());
+#endif
+}
+
 #ifndef PS3RECOMP_UI
 
 void port_ui_init(int, char**) {}
