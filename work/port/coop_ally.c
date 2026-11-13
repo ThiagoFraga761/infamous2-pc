@@ -1022,6 +1022,26 @@ static void nat_attach(ppu_context* c, uint32_t d)
     memset(g_nat, 0, sizeof g_nat); g_nat_on = 0; g_nat_logs = 0;
     if (!g_anim_native) return;
     const uint32_t dict = ally_dict();
+    /* keys missing in this dictionary (other characters): idle = its CAnimIdle (0x327), walk / run = the
+     * CAnimBlendStrafe (0x328) whose set speed (+0x78) is nearest 150 / 650 cm/s */
+    if (!getenv("PS3RECOMP_COOP_P2_NATKEYS")) {
+        const uint32_t ents = ok(dict, 0x30) ? rd32(dict + 0x24) : 0, n = ok(dict, 0x30) ? rd32(dict + 0x28) : 0;
+        float bw = 1e9f, br = 1e9f; uint32_t ki = 0, kw = 0, kr = 0;
+        for (uint32_t i = 0; i < n && i < 8192 && ok(ents, 8 * n); i++) {
+            const uint32_t cell = rd32(ents + 8 * i + 4), r = ok(cell, 4) ? rd32(cell) : 0;
+            if (!ok(r, 0x80)) continue;
+            if (rd32(r) == 0x327u && !ki) ki = rd32(ents + 8 * i);
+            if (rd32(r) == 0x328u) {
+                const float sp = rdf(r + 0x78);
+                if (!(sp > 10.0f && sp < 2000.0f)) continue;
+                if (fabsf(sp - 150.0f) < bw) { bw = fabsf(sp - 150.0f); kw = rd32(ents + 8 * i); }
+                if (fabsf(sp - 650.0f) < br) { br = fabsf(sp - 650.0f); kr = rd32(ents + 8 * i); }
+            }
+        }
+        if (!dict_rec(dict, g_nat_key[0]) && ki) g_nat_key[0] = ki;
+        if (!dict_rec(dict, g_nat_key[1]) && kw) g_nat_key[1] = kw;
+        if (!dict_rec(dict, g_nat_key[2]) && kr) g_nat_key[2] = kr;
+    }
     for (int i = 0; i < 3; i++) {
         const uint32_t r = dict_rec(dict, g_nat_key[i]);
         if (!ok(r, 0x80)) { fprintf(stderr, "[coop ally] native: key 0x%X not in the dictionary 0x%08X\n", g_nat_key[i], dict); continue; }
