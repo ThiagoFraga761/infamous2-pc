@@ -420,7 +420,7 @@ Defeitos que sobram:
   matriz do mapa (`+0x10..+0x4F`, identidade por padrão, translação em `+0x40`) não está decodificada.
 - braços e pernas são aproximados: rig em T (Zeke) contra rig em A (Cole), e não achei joelhos no Zeke [palpite: a tabela pode não ser a única];
   nos quadros os passos aparecem pouco.
-- o Amp do Cole (filho do clone, outro objeto) continua visível nas costas.
+- ~~o Amp do Cole continua visível nas costas~~: resolvido em 10.7.
 - o corpo usa as proporções do Cole (o `ROOT_SCALE` 1,11 vem do clone pai).
 - só Zeke (`zeke_militia`) foi testado; Kuo e Nix usam o mesmo código e o mesmo tipo de rig (2.4).
 
@@ -438,5 +438,23 @@ dois rigs, foi daí que saiu 10.3).
    T contra A nos braços.
 2. Achar a tabela de pais do rig (bloco `[modelo+0x14]`, hwords em `+0x04..+0x14`) e mapear por cadeia
    (coluna, braço, mão) em vez de só posição.
-3. Esconder o Amp: achar o filho do clone com o modelo do Amp e passar no `hide_body`.
+3. ~~Esconder o Amp~~ (10.7).
 4. Testar Kuo e Nix.
+
+### 10.7 O Amp e o resto do kit do Cole [medido + testado]
+
+No contêiner do clone (`[[clone+0x18]+0x1C]`, `+0x24` lista, `+0x28` contagem, 679 objetos), os que
+desenham (glob em `[+0x128]+0x54`) além do próprio `CHero` (17 globs) e do HUD (`CUno`,
+`CDamageMeter`, `CMeleeComboMeter`, `CControlPrompt`, `CTextListWidget`):
+
+| Classe | Pai | Globs / 1ª chave | O quê |
+|---|---|---|---|
+| `CSo` | clone | 3 / `0x8508` (2 objetos, pacote da skin) | kit do Cole |
+| `CSo` | clone | 3, 1, 1 / `0x96C4`, `0x96C7`, `0x96C8` | kit do Cole |
+| `CSo` | um `CSo` sem globs, filho do clone | 4 / `0x8C45` | **o Amp** |
+| `CSwoosh` (`0x8E7870`) | os `CSo` acima | 1..2 | rastros de golpe |
+
+`hide_kit` passa `REMOVE_GEOM` em todo `CSo` puro (vtable `0x8E5730`) do contêiner que tenha o clone
+na cadeia de pais (`+0x1C`, até 8 níveis): 6 objetos. Esconder só os filhos diretos deixava o Amp
+(`runs/allyanim_zeke_131725_446698`). Depois: Zeke sem o Amp nas costas,
+`runs/allyanim_zeke_131945_467233/zeke_no_amp.png`. Os `CSwoosh` ficam (só aparecem com golpe).

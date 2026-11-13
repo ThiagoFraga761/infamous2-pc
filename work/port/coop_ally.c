@@ -492,6 +492,30 @@ static uint32_t map_by_bind(uint32_t d, uint32_t pairs[][2])
     return n;
 }
 
+
+/* Cole's kit on the clone: the plain CSo objects (vtable 0x8E5730) of the clone's container ([[cl+0x18]+0x1C]:
+ * +0x24 list, +0x28 count) that hang under the clone (parent chain +0x1C). Measured on cole_default: five
+ * children of the clone (glob keys 0x8508 x2, 0x96C4, 0x96C7, 0x96C8) and the Amp, one level down (key
+ * 0x8C45, parent 0x...2170, a CSo with no globs): hiding the children alone left the Amp on the back.
+ * CSwoosh trails (also CSo children) stay: they only draw while a power swings. */
+#define VT_CSO 0x8E5730u
+static int under(uint32_t o, uint32_t anc)
+{
+    for (int i = 0; i < 8 && ok(o, 0x20); i++) { o = rd32(o + 0x1C); if (o == anc) return 1; }
+    return 0;
+}
+static void hide_kit(ppu_context* c, uint32_t cl)
+{
+    const uint32_t C = rd32(rd32(cl + 0x18) + 0x1C), L = ok(C, 0x30) ? rd32(C + 0x24) : 0, N = ok(C, 0x30) ? rd32(C + 0x28) : 0;
+    int hid = 0;
+    for (uint32_t i = 0; i < N && i < 4096 && ok(L, 4 * N); i++) {
+        const uint32_t o = rd32(L + 4 * i);
+        if (!ok(o, 0x200) || rd32(o) != VT_CSO || !under(o, cl)) continue;
+        if (hide_body(c, o) > 0) hid++;
+    }
+    fprintf(stderr, "[coop ally] Cole's kit on the clone: %d object(s) hidden (container 0x%08X, %u objects)\n", hid, C, N);
+}
+
 static uint32_t dop_attach(ppu_context* c, uint32_t cl)
 {
     if (!ok(g_ally_rec, REC_SIZE) || rd32(g_ally_rec) != TYPE_NPC) { fprintf(stderr, "[coop ally] dop: the ally record 0x%08X went away\n", g_ally_rec); return 0; }
@@ -569,6 +593,7 @@ static uint32_t dop_attach(ppu_context* c, uint32_t cl)
             d, g_def->pack, cl, nm, g_cole_nj, src_ok, rd32(d + 0x1CD0), rd32(d + 0x190));
     if (rd32(d + 0x1CD0) != cl || !nm) { wr32(d + 0x2B4, 0); wr32(d + 0x2B0, d + 0x2C0); call(c, 0x001B1AC8u, d, 0, 0); fprintf(stderr, "[coop ally] dop: not wrapped, unspawned\n"); return 0; }
     hide_body(c, cl);
+    hide_kit(c, cl);
     return d;
 }
 
