@@ -208,6 +208,11 @@ extern "C" int coop_call_addr(struct ppu_context* c, uint32_t addr)
     case 0x002A2B78u: func_002A2B78(c); break;   /* spawn a proxy file (out, site, file id, 0, -1) */
     case 0x002F6FF8u: func_002F6FF8(c); break;   /* skill of a class (skill manager, class id) -> r3 */
     case 0x0046C884u: func_0046C884(c); break;   /* CXo::set_pos (obj, v2) */
+    case 0x002F6C24u: func_002F6C24(c); break;   /* push a child skill (skill, class id, arg) */
+    case 0x002FBF60u: func_002FBF60(c); break;   /* move skill goal (skill, obj, f1 slack, v2 position) */
+    case 0x00381B88u: func_00381B88(c); break;   /* CCustomStrategy add tactic (strategy, class id) -> r3 */
+    case 0x0006C87Cu: func_0006C87C(c); break;   /* CAngelIceAttackTactic force attack (tactic, id, target, flag) */
+    case 0x001DC2F4u: func_001DC2F4(c); break;   /* CNpc::get_IS_DEAD (npc) -> r3 */
     default: return 0;
     }
     COOP_DRAIN(c);

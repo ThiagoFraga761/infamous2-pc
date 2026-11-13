@@ -1193,11 +1193,83 @@ static void dop_log(uint32_t cl)
 #define VT_CNPC  0x8E0908u
 static int g_poss = -1;
 static uint32_t g_poss_c, g_poss_npc, g_poss_ms, g_poss_logs, g_poss_hero;
+
+/* ---- phase B: the NPC follows the hidden, pad-driven clone (POSSESS.md 6) ----
+ * The clone keeps P2's pad, camera, leash and menus and is hidden; the NPC is told every game frame to walk
+ * to it through its own NPC skill: func_002F6C24(npc skill, 389, 10) makes a CMoveToPointSkill its child
+ * (the way CNpcSkill's mode switch func_001F0FDC does), and func_002FBF60(move skill, 0, slack, goal)
+ * sets the goal. Too far (a climb, a jump the NPC cannot follow): put beside the clone. */
+static uint32_t g_poss_frame, g_poss_tac, g_poss_tac_tried, g_poss_r1, g_poss_hidden, g_poss_tps;
+static void set_v2(ppu_context* c, const float p[4])
+{
+    uint8_t* v = (uint8_t*)&c->vr[2];
+    for (int i = 0; i < 4; i++) { uint32_t u; memcpy(&u, &p[i], 4); v[4*i] = u >> 24; v[4*i+1] = u >> 16; v[4*i+2] = u >> 8; v[4*i+3] = u; }
+}
+static void poss_drive(ppu_context* c, uint32_t hero, uint32_t cl, uint32_t now)
+{
+    (void)hero;
+    const uint32_t fr = rd32(0x9BFC74u);
+    if (fr == g_poss_frame) return;
+    g_poss_frame = fr;
+    const uint32_t npc = g_poss_npc;
+    if (!ok(npc, 0x2070) || rd32(npc) != VT_CNPC) { fprintf(stderr, "[coop possess] the NPC went away: spawn again\n"); g_poss_npc = 0; g_poss_c = 0; g_poss_ms = now; return; }
+    if (!g_poss_hidden) { g_poss_hidden = 1; hide_body(c, cl); hide_kit(c, cl); }
+    /* death: respawn beside P1 (a new spawn of the file; the old body is unspawned) */
+    if ((call(c, 0x001DC2F4u, npc, 0, 0) & 0xFF) == 1) {
+        fprintf(stderr, "[coop possess] %s is dead: unspawn and spawn again\n", g_def->pack);
+        call(c, 0x001B1AC8u, npc, 0, 0);
+        g_poss_npc = 0; g_poss_c = 0; g_poss_ms = now; g_poss_tac = 0; g_poss_tac_tried = 0;
+        return;
+    }
+    const uint32_t mgr = rd32(npc + 0x378), sk = ok(mgr, 0x40) ? call(c, 0x002F6FF8u, mgr, 397, 0) : 0;
+    if (!ok(sk, 0x820)) return;
+    const float dx = rdf(cl + 0x90) - rdf(npc + 0x90), dy = rdf(cl + 0x94) - rdf(npc + 0x94), dz = rdf(cl + 0x98) - rdf(npc + 0x98);
+    if (dx * dx + dy * dy > 1200.0f * 1200.0f || dz * dz > 600.0f * 600.0f) {
+        ppu_context sv = *c; const float p[4] = { rdf(cl + 0x90), rdf(cl + 0x94), rdf(cl + 0x98) + 30.0f, 1.0f };
+        c->gpr[3] = npc; set_v2(c, p); coop_call_addr(c, 0x0046C884u); *c = sv;
+        if (g_poss_tps++ < 20) fprintf(stderr, "[coop possess] %s too far from P2 (%.0f cm): put back\n", g_def->pack, (double)sqrtf(dx * dx + dy * dy + dz * dz));
+        return;
+    }
+    /* the CMoveToPointSkill (389) in the NPC's chain, found by class; pushed when it is not there yet (the
+     * push takes effect on the manager's next tick, so it is asked again only after 500 ms) */
+    static uint32_t push_ms; static int pushes;
+    uint32_t mv = call(c, 0x002F6FF8u, mgr, 389, 0);
+    if (!ok(mv, 0x180) || rd32(mv) != 0x8E4CA8u) {
+        if (now - push_ms > 500u) { push_ms = now; call(c, 0x002F6C24u, sk, 389, 10); if (pushes++ < 6) fprintf(stderr, "[coop possess] move skill pushed (child 0x%08X vt 0x%08X)\n", rd32(sk + 0x24), ok(rd32(sk + 0x24), 4) ? rd32(rd32(sk + 0x24)) : 0); }
+        return;
+    }
+    { static int said; if (!said++) fprintf(stderr, "[coop possess] move skill 0x%08X (CMoveToPointSkill) live; goals from P2's hidden clone\n", mv); }
+    { ppu_context sv = *c; const float p[4] = { rdf(cl + 0x90), rdf(cl + 0x94), rdf(cl + 0x98), 1.0f };
+      c->gpr[3] = mv; c->gpr[4] = 0; c->fpr[1] = 80.0; set_v2(c, p); coop_call_addr(c, 0x002FBF60u); *c = sv; }
+    /* her ice attack tactic: added once to the custom strategy (func_00381B88(strategy, 486), ADD_TACTIC's
+     * body); its attack table (+0x50 vector of 176 B entries, +0x54 count, id in word 0) is filled by the
+     * mission script's SET_ATTACK_PARAMS */
+    if (!g_poss_tac_tried && g_def->sym == 0x78Eu) {
+        g_poss_tac_tried = 1;
+        const uint32_t st = rd32(sk + 0x350);
+        g_poss_tac = ok(st, 0x40) ? call(c, 0x00381B88u, st, 486, 0) : 0;
+        fprintf(stderr, "[coop possess] CAngelIceAttackTactic: 0x%08X vt 0x%08X, attacks %d\n", g_poss_tac, ok(g_poss_tac, 4) ? rd32(g_poss_tac) : 0, ok(g_poss_tac, 0x60) ? (int)rd32(g_poss_tac + 0x54) : -1);
+    }
+    const uint32_t pw = rd32(0xA05F60u + 0x1C);
+    if ((pw & 0x400u) && !(g_poss_r1 & 0x400u) && ok(g_poss_tac, 0x700)) {
+        const int n = (int)rd32(g_poss_tac + 0x54);
+        const uint32_t tab = rd32(g_poss_tac + 0x50);
+        fprintf(stderr, "[coop possess] R1: attacks %d", n);
+        for (int i = 0; i < n && i < 16 && ok(tab, 176 * (uint32_t)n); i++) fprintf(stderr, " %X", rd32(tab + 176 * (uint32_t)i));
+        if (n > 0 && ok(tab, 176)) {
+            call6(c, 0x0006C87Cu, g_poss_tac, rd32(tab), hero, 0, 0, 0);   /* FORCE_ATTACK(first attack, P1 as target for now) */
+            fprintf(stderr, " -> forced 0x%X, current 0x%X", rd32(tab), rd32(g_poss_tac + 0x654));
+        }
+        fprintf(stderr, "\n");
+    }
+    g_poss_r1 = pw;
+}
+
 static void poss_tick(ppu_context* c, uint32_t hero, uint32_t cl)
 {
     if (g_poss < 0) { const char* m = getenv("PS3RECOMP_COOP_P2_MODE"); g_poss = m && !strcasecmp(m, "possess"); }
     if (!g_poss || g_state != A_READY || !cl) return;
-    if (g_poss_hero != hero) { g_poss_hero = hero; g_poss_c = g_poss_npc = 0; g_poss_logs = 0; g_poss_ms = 0; }
+    if (g_poss_hero != hero) { g_poss_hero = hero; g_poss_c = g_poss_npc = 0; g_poss_logs = 0; g_poss_ms = 0; g_poss_hidden = 0; g_poss_tac = 0; g_poss_tac_tried = 0; }
     const uint32_t now = ms_now();
     if (!g_poss_c) {
         if (!g_poss_ms) { g_poss_ms = now; return; }
@@ -1234,6 +1306,7 @@ static void poss_tick(ppu_context* c, uint32_t hero, uint32_t cl)
         g_poss_ms = now;
         return;
     }
+    if (g_poss_npc) poss_drive(c, hero, cl, now);
     if (g_poss_npc && g_poss_logs < 20 && now - g_poss_ms > 1000u) {
         g_poss_ms = now; g_poss_logs++;
         const uint32_t mgr = rd32(g_poss_npc + 0x378);

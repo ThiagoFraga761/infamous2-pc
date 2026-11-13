@@ -91,3 +91,38 @@ arquivo, sem modelo) posto a cada quadro no ponto de mira da câmera do P2, e pa
 3. R1 = `FORCE_ATTACK` da `CAngelIceAttackTactic` contra o marcador no ponto de mira (ids de ataque a
    achar: logar os `FORCE_ATTACK`/`ADD_ATTACK` que o script das missões da Kuo chama).
 4. Nix (`FORCE_FIREBIRD`...) e Zeke (`CBuddyAttackTactic`).
+
+## 6. Fase B, primeiro passo: a Kuo anda sob o P2 [código + medido + testado]
+
+Como ficou (`PS3RECOMP_COOP_P2_MODE=possess`, `coop_ally.c` `poss_drive`):
+
+- O clone continua sendo o que o P2 controla (pad, câmera, leash, menus, pulo/escalada), mas
+  **escondido** (`hide_body` + `hide_kit`), e a Kuo **segue o clone** pela locomoção dela: em vez de colar
+  o clone nela, a meta de movimento dela é a posição do clone. Assim a câmera do P2, o analógico relativo
+  à câmera e todo o co-op seguem funcionando sem mexer no `coop.c`.
+- Movimento: `func_002F6FF8(gerente, 389)` acha o `CMoveToPointSkill` (vtable `0x8E4CA8`) na cadeia do NPC;
+  se não está, `func_002F6C24(npcSkill, 389, 10)` empurra (é o que o `func_001F0FDC`, troca de modo do
+  `CNpcSkill`, faz) e só pede de novo depois de 500 ms (o push vale no próximo tick do gerente). Por
+  quadro do jogo: `func_002FBF60(skill, 0, folga 80 cm, posição do clone)`. Quando ela chega, a skill acaba
+  e é empurrada de novo.
+- Longe demais (> 12 m no plano ou > 6 m na altura: escalada, pulo, corrida do Cole mais rápida que a
+  dela): `CXo::set_pos` ao lado do clone.
+- Morte: `CNpc::get_IS_DEAD` (0x1DC2F4) -> `UNSPAWN` e spawn de novo do arquivo 2 s depois.
+
+Medido (`runs/allyanim_kuo_170307_401217`): o `CMoveToPointSkill` fica vivo e ela anda/corre com a
+animação **dela** atrás do P2 (posições do log seguindo as do clone com 3..9 m de atraso); correndo, o
+Cole é mais rápido e há "put back" a cada poucos segundos. Screenshot:
+`runs/allyanim_kuo_170307_401217/kuo_possess_walk.png` (1º quadro: a Kuo correndo na rua com o próprio
+passo; o Cole que aparece é o P1).
+
+Ataque de gelo: `func_00381B88(estratégia, 486)` (o corpo do `ADD_TACTIC`) cria uma
+`CAngelIceAttackTactic` (vtable `0x8D7A58`) na estratégia dela, mas **a tabela de ataques vem vazia**
+(`+0x54 = 0`). A tabela (`+0x50`, entradas de 176 B, id na palavra 0; procurada por `func_00067C54`) não é
+preenchida pelo `SET_ATTACK_PARAMS` (0x4E58A4 -> `func_00068AC8`: só atualiza um id que já existe; args
+`[0]` id, `[3]` padrão 506, vetores de alcance/ângulo com padrões 15/0,25, 1, 500/1000, 700/800,
+-400/400). **Quem cria as entradas e quais são os ids: não achado ainda** (palpite: dados da tática no
+pacote da missão da Kuo, que não está carregado). Por isso o R1 só loga (`[coop possess] R1: attacks 0`)
+e ainda não dispara.
+
+Ainda não feito: ataques (Kuo/Nix/Zeke), HUD de vida, câmera colada nela em vez do clone, velocidade
+igual à do Cole.
