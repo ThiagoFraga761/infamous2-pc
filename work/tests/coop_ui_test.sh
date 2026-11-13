@@ -6,33 +6,26 @@
 # taken), what menu2/hud2/focus said, and a PNG of the screen (PS3RECOMP_ENG_SHOT, top = P1, bottom = P2).
 # Never alongside the player's game. Extra env (PS3RECOMP_COOP_PAUSE_HERO=p1, ...) passes through.
 set -u
-# Runs beside other agents' test instances (at most 3 games at once), never beside the player's game
+# Runs beside one other test instance at most (tests/lib_fast_start.sh), never beside the player's game
 # (work/play.sh), and holds the perf lock shared so FPS measurements wait for it (and it for them).
-if pgrep -f "work/[p]lay.sh" >/dev/null; then echo "coop_ui_test: the player's game is running, not starting" >&2; exit 2; fi
+. "$(dirname "$(readlink -f "$0")")/lib_fast_start.sh"
+fs_guard || exit 2
 if [ -z "${COOP_UI_LOCKED:-}" ]; then COOP_UI_LOCKED=1 exec flock -s /tmp/infamous-perf.lock "$0" "$@"; fi
-while [ "$(pgrep -x MyGameRecomp | wc -l)" -ge 2 ]; do sleep 10; done   # at most 2 games on the machine, one per agent
-WORK=/home/th/Documentos/ps3infamou/work
-SRC=${SRC:-/home/th/Documentos/ps3infamou/gamedata/dev_hdd0/home/00000001/savedata}
-OUT=$WORK/runs/coopui_${CASES:-pause}_$(date +%H%M%S)_$$; mkdir -p "$OUT/save" "$OUT/shots"
-cp -a "$SRC/." "$OUT/save/"
-P1=$OUT/p1.txt; P2=$OUT/p2.txt; : > "$P1"; : > "$P2"
-LOG=$OUT/game.log; STEPS=$OUT/steps.txt; : > "$STEPS"
-cd "$WORK/.."
-PS3_SKIP_LAUNCHER=1 PS3_SAVEDATA_ROOT="$OUT/save" PS3_SYS_LANG=pt PS3_VERBOSE=0 SDL_NO_SIGNAL_HANDLERS=1 SDL_AUDIODRIVER=dummy \
-PS3RECOMP_VK_GUEST_PROGRAMS=1 PS3RECOMP_VK_WINDOW=1 PS3RECOMP_ENG_FPSLOG=1 \
-PS3RECOMP_ENG_SHOT="$OUT/shots" PS3RECOMP_ENG_SHOT_EVERY=${SHOT_EVERY:-400} \
-PS3RECOMP_COOP_MODE=stream PS3RECOMP_COOP_VIEW2=1 PS3RECOMP_COOP_SPLIT=1 \
-PS3_PAD_FILE="$P1" PS3RECOMP_COOP_P2_FILE="$P2" \
-PAD_SCRIPT="45:0x4000,55:0x4000,65:0x4000,75:0x4000,85:0x4000" \
-    timeout -k 5 ${TMAX:-480} "${BIN:-$WORK/port/build-vk/MyGameRecomp}" disc/PS3_GAME/USRDIR/EBOOT.elf > "$LOG" 2>&1 &
-TPID=$!
+fs_guard || exit 2
+fs_new_run "coopui_${CASES:-pause}"
+fs_env
+OUT=$FS_OUT; LOG=$FS_LOG; P1=$FS_PAD1; P2=$FS_PAD2; STEPS=$OUT/steps.txt; : > "$STEPS"
+fs_launch PS3RECOMP_ENG_SHOT="$OUT/shots" PS3RECOMP_ENG_SHOT_EVERY="${SHOT_EVERY:-400}" \
+          PS3RECOMP_COOP_MODE=stream PS3RECOMP_COOP_VIEW2=1 PS3RECOMP_COOP_SPLIT=1
+TPID=$FS_PID
 step() { echo "$(date +%s) $(grep -c . "$LOG") $*" >> "$STEPS"; }
 press() { echo "$2" > "$1"; sleep "${3:-0.3}"; : > "$1"; }
 walk() { echo "LY=0" > "$1"; sleep "$2"; : > "$1"; }
-# wait for P2's view (or give up)
-for _ in $(seq 1 360); do grep -q "view2: start" "$LOG" && break; kill -0 $TPID 2>/dev/null || break; sleep 1; done
-grep -q "view2: start" "$LOG" || { echo "no view2 start" >> "$STEPS"; wait $TPID; exit 1; }
-sleep 12
+# readiness, not sleeps: the world, P2's view, then the first split frames
+fs_wait_world 240 && fs_wait 'view2: start' 120 && fs_wait 'split: frames/5s|split: on' 30 \
+    || { echo "not ready: $(tr '\n' ' ' < "$FS_MARKS")" >> "$STEPS"; fs_stop; exit 1; }
+sleep 2
+echo "fast_start: first step at $(echo "$(fs_now) - $FS_T0" | bc | cut -d. -f1) s | $(tr '\n' ' ' < "$FS_MARKS")"
 if [ "${CASES:-pause}" = map ]; then
 # P1's SELECT map (menu 703, a global pause before): P1's own now, P2 keeps playing; then P2's
 step "P1 SELECT (map)";                  press "$P1" SELECT 0.4; sleep 4
@@ -91,7 +84,7 @@ step "P2 close map";                     press "$P2" CIRCLE; sleep 5
 step "P2 walks after map";               walk "$P2" 6; sleep 2
 fi
 step "end"
-kill "$(pgrep -P $TPID | head -1)" 2>/dev/null; wait $TPID 2>/dev/null
+fs_stop
 # per step: ticks, P2's travel, +2B4, the lines that matter, and the screen
 python3 - "$LOG" "$STEPS" "$OUT/shots" <<'EOF'
 import sys, re, os, glob, subprocess

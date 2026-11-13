@@ -423,3 +423,12 @@ com caminhadas de 6 s ou menos o destrava não dispara mais nesse ponto **[log: 
 - os dois pausam → mundo para (0 ticks); P1 fecha → volta (134).
 
 `runs/coopui_ping_*` **[log]**: menu de poderes do P2 e do P1 fecham ao soltar (2184 / 2160 ms).
+
+---
+
+## 12. Partida rápida dos testes (13/11)
+
+O harness passou a usar `work/tests/lib_fast_start.sh` (ver `docs/TESTING.md`). O primeiro passo agora
+sai aos **23 s** depois do launch; antes eram 70 s. Os casos `pause`, `map` e `ping` passam iguais com a
+partida rápida **[log: runs/coopui_{pause,map,ping}_04*]**. O `PAD_SCRIPT` fixo (CROSS no P1 dos 45 aos
+85 s) saiu.

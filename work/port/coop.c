@@ -2024,6 +2024,9 @@ static void p2_file_feed(void)
     cellPad_remote_set(1, b, (uint8_t)a[0], (uint8_t)a[1], (uint8_t)a[2], (uint8_t)a[3], ms_now_c());
 }
 
+/* the waits before P2 spawns and before its skills, pad and view: the player's defaults; the env values are
+ * for tests (docs/TESTING.md) */
+static uint32_t g_spawn_delay_ms = 30000u, g_skills_delay_ms = 5000u;
 static int puppet_tick(ppu_context* c)
 {
     if (t_in_puppet) return 0;
@@ -2035,10 +2038,10 @@ static int puppet_tick(ppu_context* c)
     if (!g_puppet_on) return 0;
     /* the hero is built while the save still loads; set_pos on an NPC the world has not
      * taken yet hangs the game. Wait until the world has been running a while. */
-    if (ms_now_c() - g_hero_ms < 30000u) return 0;
+    if (ms_now_c() - g_hero_ms < g_spawn_delay_ms) return 0;   /* 30 s; PS3RECOMP_COOP_SPAWN_DELAY_MS for tests (docs/TESTING.md) */
     static int first = 1;
     if (first) { first = 0; fprintf(stderr, "[coop] get_pos(hero) hook live\n"); }
-    if (g_skills_log_ms && ms_now_c() - g_skills_log_ms > 5000u) { g_skills_log_ms = 0; if (g_skills_mode) { give_clone_skills(c, hero, g_puppet); if (g_mode == 1 || coop_netplay_on()) claim_pad1(c, g_puppet); if (g_view2_on && !g_view2_done) { if (g_mode == 1) { t_in_puppet = 1; view2_setup(c, hero, g_puppet); t_in_puppet = 0; } else { g_view2_done = 1; fprintf(stderr, "[coop] view2: needs PS3RECOMP_COOP_MODE=stream: skip\n"); } } g_skills_log_ms = ms_now_c() - 3000u; g_skills_mode = 0; } log_skills(hero, g_puppet); }
+    if (g_skills_log_ms && ms_now_c() - g_skills_log_ms > g_skills_delay_ms) { g_skills_log_ms = 0; if (g_skills_mode) { give_clone_skills(c, hero, g_puppet); if (g_mode == 1 || coop_netplay_on()) claim_pad1(c, g_puppet); if (g_view2_on && !g_view2_done) { if (g_mode == 1) { t_in_puppet = 1; view2_setup(c, hero, g_puppet); t_in_puppet = 0; } else { g_view2_done = 1; fprintf(stderr, "[coop] view2: needs PS3RECOMP_COOP_MODE=stream: skip\n"); } } g_skills_log_ms = ms_now_c() - 3000u; g_skills_mode = 0; } log_skills(hero, g_puppet); }
     if (g_puppet && g_puppet_ref && (g_skills_log_ms == 0)) clone_wake_if_moving(c, g_puppet);
     if (g_v2) view2_log(g_puppet_ref);
     if (g_puppet_ref && g_clone_mode) { clone_down_tick(c, hero, g_puppet_ref); clone_unstick_tick(c, hero, g_puppet_ref); }
@@ -2190,6 +2193,8 @@ __attribute__((constructor)) static void coop_register(void)
     /* BUG_HUNT.md H1: P2 goes down and comes back beside P1 instead of dying the hero's death */
     { const char* rs = getenv("PS3RECOMP_COOP_RESPAWN_MS"); if (rs && atoi(rs) >= 0) g_respawn_ms = atoi(rs); }
     { const char* us = getenv("PS3RECOMP_COOP_UNSTICK_MS"); if (us) g_unstick_ms = atoi(us); }
+    { const char* sd = getenv("PS3RECOMP_COOP_SPAWN_DELAY_MS"); if (sd && atoi(sd) >= 0) { g_spawn_delay_ms = (uint32_t)atoi(sd); fprintf(stderr, "[coop] test: P2 spawns %u ms after the hero (PS3RECOMP_COOP_SPAWN_DELAY_MS)\n", g_spawn_delay_ms); } }
+    { const char* kd = getenv("PS3RECOMP_COOP_SKILLS_DELAY_MS"); if (kd && atoi(kd) >= 0) { g_skills_delay_ms = (uint32_t)atoi(kd); fprintf(stderr, "[coop] test: P2's skills/pad/view %u ms after the spawn (PS3RECOMP_COOP_SKILLS_DELAY_MS)\n", g_skills_delay_ms); } }
     { const char* ph = getenv("PS3RECOMP_COOP_PAUSE_HERO"); g_pause_hero_p1 = ph && !strcmp(ph, "p1"); }
     ppu_native_register(0x0014BB94u, on_hero_damage);
     ppu_native_register(0x0016D36Cu, on_gun_state);
