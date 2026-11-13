@@ -102,6 +102,7 @@
 
 /work/tests/*
 !/work/tests/*.sh
+!/work/tests/autoplay.py
 
 /work/patches/*
 !/work/patches/ps3recomp.patch
