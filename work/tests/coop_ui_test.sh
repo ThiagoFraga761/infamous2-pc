@@ -32,6 +32,13 @@ step "P1 SELECT (map)";                  press "$P1" SELECT 0.4; sleep 4
 step "P2 walks while P1 is in the map";  walk "$P2" 5; sleep 1
 step "P1 CIRCLE (close map)";            press "$P1" CIRCLE 0.4; sleep 4
 step "P1 SELECT again / SELECT closes?"; press "$P1" SELECT 0.4; sleep 3; press "$P1" SELECT 0.4; sleep 3
+step "P2 walks after P1's map";          walk "$P2" 5; sleep 1
+step "P1 SELECT while P2 holds SQUARE";  echo SQUARE > "$P2"; sleep 0.3; press "$P1" SELECT 0.4; sleep 1; : > "$P2"; sleep 3
+step "P2 walks while P1 is in the map";  walk "$P2" 4; sleep 1
+step "P1 CIRCLE (close)";                press "$P1" CIRCLE 0.4; sleep 3
+step "P2 SELECT (P2's map)";             press "$P2" SELECT 0.4; sleep 4
+step "P1 walks? (world runs)";           sleep 3
+step "P2 CIRCLE (close)";                press "$P2" CIRCLE 0.4; sleep 3
 step "P2 walks at the end";              walk "$P2" 5; sleep 1
 elif [ "${CASES:-pause}" = ping ]; then
 # P2's power menu (LEFT held) and walk; then a ping by each player with shots 1 s apart (SHOT_EVERY odd: the

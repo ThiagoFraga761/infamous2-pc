@@ -1114,6 +1114,60 @@ static int on_ping_measure(ppu_context* x)
     return 1;
 }
 
+/* docs/AUTOPLAY_FINDINGS.md 1: the host stack overflowed 14 s after P2 died in water: the gun tick went
+ * func_0016C38C -> 0x21D5B4 -> 0x257D78 -> 0x257068 -> func_00254ACC, and 0x254ACC called itself ~47 500
+ * times [core]. 0x254ACC is a relax step over a node graph [code]: a node whose best edge is the one that
+ * came in takes the cheapest edge ([e+0]+0x28 + [e+0xC]), stores cost (+0x28) and edge (+0x2C), and then
+ * relaxes every node on its out list (+0x44, link +0x14). A cycle whose costs keep dropping (or a NaN
+ * cost) never ends. Guard: the depth is measured from the guest stack (0x90 bytes a level); past 2048
+ * levels the call returns at once (the node keeps the values it had) and one line names the node. */
+static uint32_t g_relax_top, g_relax_cut;
+static int on_relax(ppu_context* x)
+{
+    if (coop_tid() != g_game_tid) return 0;
+    const uint32_t sp = (uint32_t)x->gpr[1];
+    if (!g_relax_top || sp >= g_relax_top) { g_relax_top = sp; return 0; }
+    if (g_relax_top - sp < 2048u * 0x90u) return 0;
+    if (g_relax_cut++ < 8) {
+        const uint32_t e = (uint32_t)x->gpr[4], n = ok(e, 8) ? rd32(e + 4) : 0;
+        fprintf(stderr, "[coop] relax 0x00254ACC deeper than 2048 levels (a cycle in its graph): cut | edge 0x%08X node 0x%08X cost %.3f best 0x%08X | P2 hp %.1f\n",
+                e, n, ok(n, 0x30) ? rdf(n + 0x28) : 0.0f, ok(n, 0x30) ? rd32(n + 0x2C) : 0,
+                g_puppet_ref && ok(g_puppet_ref, 0x7C4) ? rdf(g_puppet_ref + 0x7C0) : 0.0f);
+    }
+    return 1;                                         /* void: the level returns as if nothing changed */
+}
+
+/* docs/AUTOPLAY_FINDINGS.md 3: the main thread looped for good in func_002D2150 (pad rumble patterns, from
+ * the pad update 0x18B724) right after P1 closed the map, and with both players shooting. Its catch-up
+ * loop [code 0x2D226C]: while (next <= now) { step = (step + 1) % count; next += (int)(len[step] * 1440 +
+ * 0.5); } never ends when every step of the pattern is shorter than 1/2880 (or NaN). Such a pattern is
+ * ended (its end time put in the past, which the same function then removes) before the loop sees it. */
+static uint32_t g_rumble_cut;
+static int on_rumble(ppu_context* x)
+{
+    const uint32_t o = (uint32_t)x->gpr[3];
+    if (!g_puppet_ref || !ok(o, 0x10) || rd32(o + 4) != 1) return 0;
+    const int32_t now = (int32_t)rd32(0x9BFC74u);
+    uint32_t node = rd32(o + 12);
+    for (int k = 0; k < 64 && ok(node, 0x1C); k++, node = rd32(node + 24)) {
+        if ((int32_t)rd32(node + 8) < now) continue;  /* already over: removed by the function */
+        const uint32_t tab = rd32(node);
+        const int32_t cnt = ok(tab, 4) ? (int32_t)rd32(tab) : 0;
+        int64_t sum = 0; int bad = cnt <= 0 || cnt > 512;
+        for (int32_t i = 0; !bad && i < cnt; i++) {
+            const float d = rdf(tab + 4 + 12u * (uint32_t)i + 8);
+            if (d != d) { bad = 1; break; }
+            sum += (int32_t)(d * 1440.0f + 0.5f);
+        }
+        if (!bad && sum > 0) continue;
+        wr32(node + 8, (uint32_t)(now - 1));
+        if (g_rumble_cut++ < 8)
+            fprintf(stderr, "[coop] rumble pattern 0x%08X (%d steps, cycle %lld ticks) on 0x%08X would loop forever: ended\n",
+                    tab, cnt, (long long)sum, o);
+    }
+    return 0;
+}
+
 /* M1 + M4: CHeroGunSkill::vf8 (0x1768B8), r3 = gun, [gun+0x1C] = its hero */
 static int on_gun_tick(ppu_context* x)
 {
@@ -1202,9 +1256,11 @@ static void m2_pause_eval(ppu_context* c)
 /* the player who asked for a menu: from the gun wrap, CHero::vf83 (r31 = the hero at 0x14DA38),
  * vt_008DED60::vf1 (its pad, seen by on_pad_start), or a script of an owned menu */
 static __thread uint32_t t_pad_open;
+static __thread int t_force_opener;   /* a menu menu2 opens itself for a player (P2's SELECT map) */
 static int on_pad_start(ppu_context* x) { const uint32_t o = (uint32_t)x->gpr[3]; t_pad_open = ok(o, 8) ? rd32(o + 4) : 0; return 0; }
 static int m2_opener(ppu_context* x)
 {
+    if (t_force_opener) return t_force_opener;
     if (t_gun_owner) return player_of(t_gun_owner);
     const uint32_t lr = (uint32_t)x->lr;
     if (lr == 0x0014DA3Cu) return player_of((uint32_t)x->gpr[31]);
@@ -1289,7 +1345,7 @@ static int on_menu_open(ppu_context* x)
  * an entry of the same owner. */
 /* every CMenu activation (vf77) and deactivation (vf78) while a clone exists, 160 lines: which menu is
  * the visible pause page, who opens and closes it, on which pad */
-static uint32_t g_mtrace_n; static uint32_t g_m2_pad_unsure;
+static uint32_t g_mtrace_n; static uint32_t g_pad_select = 0x2000u;   /* SELECT in the game's pad word +0x1C (PS3RECOMP_COOP_PAD_SELECT) */ static uint32_t g_m2_pad_unsure;
 static void menu_trace(const char* what, ppu_context* x, uint32_t m)
 {
     if (!g_puppet_ref || g_mtrace_n >= 160 || !is_cmenu(m)) return;
@@ -1318,8 +1374,11 @@ static int on_cmenu_activate(ppu_context* x)
          * [measured: runs/coopui_025532]): the player whose pad has a button down owns it */
         int pad_owner = 0;
         if (!owner && j < 0 && g_pause2_on && g_puppet_ref && vm_base[m + 0x350]) {
+            /* SELECT itself, not "any button": with P2 holding anything when P1 opened the map, the map was
+             * left to the game, a global pause [AUTOPLAY_FINDINGS.md 6: 3 of 20] */
             const uint32_t b0 = rd32(PAD0 + 0x1C), b1 = rd32(PAD1 + 0x1C);
-            pad_owner = b0 && !b1 ? 1 : b1 && !b0 ? 2 : 0;
+            const uint32_t s0 = b0 & g_pad_select, s1 = b1 & g_pad_select;
+            pad_owner = s0 && !s1 ? 1 : s1 && !s0 ? 2 : t_force_opener ? t_force_opener : 0;
             if (!pad_owner && g_m2_pad_unsure++ < 8)
                 fprintf(stderr, "[coop] menu2: pausing CMenu %d 0x%08X opened outside menu2, pads +1C 0x%08X / 0x%08X: owner unclear, left to the game\n", menu_record(m), m, b0, b1);
         }
@@ -1327,8 +1386,8 @@ static int on_cmenu_activate(ppu_context* x)
             if ((i = m2_new(m, pad_owner, menu_record(m))) < 0) return 0;
             g_m2[i].adopted = 1;
             m2_unpause(&g_m2[i]);
-            fprintf(stderr, "[coop] menu2: pausing CMenu %d 0x%08X opened outside menu2 with P%d's pad down: P%d's (IS_PAUSE_MENU %u, cleared)\n",
-                    g_m2[i].rec, m, pad_owner, pad_owner, g_m2[i].pause_saved);
+            fprintf(stderr, "[coop] menu2: pausing CMenu %d 0x%08X opened outside menu2 by P%d (pads +1C 0x%08X / 0x%08X): P%d's (IS_PAUSE_MENU %u, cleared)\n",
+                    g_m2[i].rec, m, pad_owner, rd32(PAD0 + 0x1C), rd32(PAD1 + 0x1C), pad_owner, g_m2[i].pause_saved);
         } else if (owner) {
             const int from = g_m2[j].rec;
             if ((i = m2_new(m, owner, menu_record(m))) < 0) return 0;
@@ -1442,6 +1501,28 @@ static void focus_sweep(ppu_context* c)
     }
 }
 
+/* AUTOPLAY_FINDINGS.md 5: P2's SELECT never opened the map (0 of 19): the map is opened from pad 0 only.
+ * SELECT let go on pad 1, with nothing of P2's open, opens record 703 for P2 the way the gun opens the
+ * power menus (func_001BADB8(703, -1) through on_menu_open, P2 the opener). */
+static uint32_t g_p2_sel_prev, g_p2_maps;
+static void p2_select_tick(ppu_context* c)
+{
+    if (!g_pause2_on || !g_puppet_ref || g_m2_frozen) return;
+    /* on the release: opened on the press, the map's own script saw SELECT still pressed on its pad and
+     * closed it 11 ms later [measured: runs/coopui_map_*, vf76 from lr 0x1BB448 with pad1 +1C 0x2000] */
+    const uint32_t b = rd32(PAD1 + 0x1C) & g_pad_select, edge = g_p2_sel_prev & ~b;
+    g_p2_sel_prev = b;
+    if (!edge || rd32(g_puppet_ref + 0x2B4) != PAD1) return;   /* P2's hero reads pad 1: no menu has it */
+    for (int i = 0; i < M2_MAX; i++) if (g_m2[i].menu && g_m2[i].owner == 2) return;
+    ppu_context sv = *c;
+    c->gpr[2] = GAME_TOC; c->gpr[3] = 703; c->gpr[4] = (uint64_t)(int64_t)-1;
+    t_force_opener = 2;
+    const int ran = coop_call_addr(c, 0x001BADB8u);
+    t_force_opener = 0;
+    *c = sv;
+    if (g_p2_maps++ < 8) fprintf(stderr, "[coop] menu2: P2's SELECT: map 703 opened for P2%s\n", ran ? "" : " (NOT: 0x001BADB8 not callable)");
+}
+
 /* once a frame: the open menus still open (closing is the game's: the owner's pad, the script); the
  * world pause when both are in; the clock slots back to the game's own values after the last menu */
 static void menu2_tick(ppu_context* c)
@@ -1454,6 +1535,7 @@ static void menu2_tick(ppu_context* c)
     }
     if (!c || coop_tid() != g_game_tid) return;
     focus_sweep(c);
+    p2_select_tick(c);
     m2_pause_eval(c);
     if (g_clk_reapply && !m2_any_open()) {
         for (uint32_t s = 0; s < 19; s++)
@@ -1931,27 +2013,30 @@ static void clone_down_tick(ppu_context* c, uint32_t hero, uint32_t cl)
             g_down_why ? g_down_why : "?", rdpos(cl, 0), rdpos(cl, 1), rdpos(cl, 2), rdf(cl + 0x7C0));
     g_down_ms = 0;
 }
-/* P2 pushes the stick and goes nowhere: PS3RECOMP_COOP_UNSTICK_MS (6000; half that with no ground under it, +0x390 = 0; 0 = off) of a pushed stick
+/* P2 pushes the stick and goes nowhere: PS3RECOMP_COOP_UNSTICK_MS (6000; 0 = off) of a pushed stick
  * (gaps under 1 s forgiven) with the clone within 50 cm of where it was -> beside P1. The log names
  * the pad the clone reads (+2B4) and pad 1's focus, so a stolen focus (focus_sweep's case) shows apart
  * from a body stuck in the ground (z -23 below a z 16 floor, /tmp/coop_host_live.log 12/11). */
 static int g_unstick_ms = 6000;
-static uint32_t g_us_t0, g_us_last; static float g_us_x, g_us_y; static uint32_t g_unsticks;
+static uint32_t g_us_t0, g_us_last; static float g_us_x, g_us_y, g_us_z; static uint32_t g_unsticks;
 static void clone_unstick_tick(ppu_context* c, uint32_t hero, uint32_t cl)
 {
     if (g_unstick_ms <= 0 || !cl || !ok(cl, 0x2B8) || g_down_ms || g_m2_frozen) { g_us_t0 = 0; return; }   /* not while the world is paused */
     for (int i = 0; i < M2_MAX; i++) if (g_m2[i].menu && g_m2[i].owner == 2) { g_us_t0 = 0; return; }   /* the stick drives a menu */
     const uint32_t now = ms_now_c();
-    const float sx = rdf(PAD1 + 4), sy = rdf(PAD1 + 8), x = rdpos(cl, 0), y = rdpos(cl, 1);
+    const float sx = rdf(PAD1 + 4), sy = rdf(PAD1 + 8), x = rdpos(cl, 0), y = rdpos(cl, 1), zz = rdpos(cl, 2);
     if (sx * sx + sy * sy < 0.25f) { if (g_us_t0 && now - g_us_last > 1000u) g_us_t0 = 0; return; }
-    if (!g_us_t0 || (x - g_us_x) * (x - g_us_x) + (y - g_us_y) * (y - g_us_y) > 50.0f * 50.0f) {
-        g_us_t0 = now; g_us_last = now; g_us_x = x; g_us_y = y; return;
+    /* 3D: climbing a wall moves z, not x/y [AUTOPLAY_FINDINGS.md 4: 16 "no ground" teleports while
+     * climbing, repro docs/autoplay/repro_p2_unstick_climbing.jsonl] */
+    if (!g_us_t0 || (x - g_us_x) * (x - g_us_x) + (y - g_us_y) * (y - g_us_y) + (zz - g_us_z) * (zz - g_us_z) > 50.0f * 50.0f) {
+        g_us_t0 = now; g_us_last = now; g_us_x = x; g_us_y = y; g_us_z = zz; return;
     }
     g_us_last = now;
-    /* 4 s let the harness's straight walk into a wall teleport P2 [measured: runs/coopui_000858]; a body in
-     * the ground (the 12/11 z -23 case) has no ground object: that one goes after half the time */
+    /* 4 s let the harness's straight walk into a wall teleport P2 [measured: runs/coopui_000858]. The half
+     * time with no ground object (+0x390) meant for the body in the ground also caught P2 hanging on a wall
+     * with the stick pushed (no ground either): one time for all now */
     const int grounded = rd32(cl + 0x390) != 0;
-    if (now - g_us_t0 < (uint32_t)(grounded ? g_unstick_ms : g_unstick_ms / 2)) return;
+    if (now - g_us_t0 < (uint32_t)g_unstick_ms) return;
     const float z = rdpos(cl, 2);
     const uint32_t held = now - g_us_t0;
     place_clone(c, hero, cl, 250.0f);
@@ -2196,6 +2281,7 @@ __attribute__((constructor)) static void coop_register(void)
     { const char* sd = getenv("PS3RECOMP_COOP_SPAWN_DELAY_MS"); if (sd && atoi(sd) >= 0) { g_spawn_delay_ms = (uint32_t)atoi(sd); fprintf(stderr, "[coop] test: P2 spawns %u ms after the hero (PS3RECOMP_COOP_SPAWN_DELAY_MS)\n", g_spawn_delay_ms); } }
     { const char* kd = getenv("PS3RECOMP_COOP_SKILLS_DELAY_MS"); if (kd && atoi(kd) >= 0) { g_skills_delay_ms = (uint32_t)atoi(kd); fprintf(stderr, "[coop] test: P2's skills/pad/view %u ms after the spawn (PS3RECOMP_COOP_SKILLS_DELAY_MS)\n", g_skills_delay_ms); } }
     { const char* ph = getenv("PS3RECOMP_COOP_PAUSE_HERO"); g_pause_hero_p1 = ph && !strcmp(ph, "p1"); }
+    { const char* ps = getenv("PS3RECOMP_COOP_PAD_SELECT"); if (ps) g_pad_select = (uint32_t)strtoul(ps, NULL, 0); }
     ppu_native_register(0x0014BB94u, on_hero_damage);
     ppu_native_register(0x0016D36Cu, on_gun_state);
     ppu_native_register(0x003454E8u, on_die_immediate);
@@ -2254,6 +2340,8 @@ __attribute__((constructor)) static void coop_register(void)
           ppu_native_register(0x001BABD0u, on_cmenu_deactivate);
           ppu_native_register(0x001BAE80u, on_cmenu_deact78);
           ppu_native_register(0x0028A380u, on_ping_measure);
+          ppu_native_register(0x00254ACCu, on_relax);
+          ppu_native_register(0x002D2150u, on_rumble);
           if (g_pause2_on) ppu_native_register(0x00189F74u, on_pad_start);
           fprintf(stderr, "[coop] menu2: on (power menus 690/691%s per player: owner's pad, the owner's menu clock writes get the game's value (slots 0x%05X), own loadout %s, skipped in the other view %s)\n",
                   g_pause2_on ? ", pause 688 and what they open" : "", g_m2_slot_mask, g_m2_loadout_on ? "on" : "off", g_m2_hide_on ? "on" : "off");

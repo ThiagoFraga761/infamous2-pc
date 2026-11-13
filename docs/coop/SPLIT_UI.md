@@ -432,3 +432,17 @@ O harness passou a usar `work/tests/lib_fast_start.sh` (ver `docs/TESTING.md`). 
 sai aos **23 s** depois do launch; antes eram 70 s. Os casos `pause`, `map` e `ping` passam iguais com a
 partida rápida **[log: runs/coopui_{pause,map,ping}_04*]**. O `PAD_SCRIPT` fixo (CROSS no P1 dos 45 aos
 85 s) saiu.
+
+---
+
+## 13. Achados do bot de autoplay (`docs/AUTOPLAY_FINDINGS.md` 1, 3-6), 13/11 de madrugada
+
+| Achado | Causa | Mudança (`coop.c`) | Resultado |
+|---|---|---|---|
+| 1. SIGSEGV: pilha do host estourada (47 551 quadros) em `func_00254ACC`, vindo do tick da arma do P2 depois da morte na água | **[code]** `0x254ACC` é um passo de relaxamento num grafo de nós: escolhe a aresta mais barata (custo `+0x28`, aresta `+0x2C`) e chama a si mesma para cada nó da lista de saída (`+0x44`, elo `+0x14`). Um ciclo com custo caindo, ou um custo NaN, nunca termina. O que criou o ciclo depois da morte recusada **não foi achado** | PROBE `0x254ACC`, guarda de profundidade medida pela pilha do guest (0x90 por nível): passou de 2048 níveis, a chamada volta na hora e sai uma linha `[coop] relax ... cut` com o nó, o custo e o HP do P2 | não reproduzido (o replay do bot não reproduz, a física diverge). A guarda impede o estouro; a linha vai dizer qual nó cicla |
+| 3. Travamento em `func_002D2150` depois do mapa do P1 e com os dois atirando | **[code]** `0x2D2150` toca os padrões de vibração do pad (chamado pelo update do pad, 0x18B724). Laço de alcance: `while (next <= now) { passo++; next += (int)(dur[passo]*1440 + 0.5) }`. Se o ciclo do padrão soma 0 (todos os passos < 1/2880) ou tem NaN, o laço nunca acaba | PROBE `0x2D2150`: antes do corpo, um padrão assim tem o fim posto no passado, e a própria função o remove. Linha `[coop] rumble pattern ... would loop forever: ended` | não reproduzido; a guarda corta o laço infinito |
+| 4. Destrava teleporta quem está escalando | a regra de metade do tempo (3 s) "sem chão" pegava parede (sem chão também) | movimento medido em 3D (escalar muda z); um tempo só, 6 s | **[repro]** replay `repro_p2_unstick_climbing.jsonl` (`runs/autoplay_coop_20261113_064604`): o P2 fica pendurado em (-54752,-11695,316), mesmo ponto do original, e **nenhum** `P2 stuck` |
+| 5. SELECT do P2 não abre o mapa | o mapa só é aberto pelo pad 0 | SELECT **solto** no pad 1, sem menu do P2 aberto → `func_001BADB8(703, -1)` com o P2 como dono. Na descida, o script do próprio mapa ainda via SELECT apertado e fechava em 11 ms **[log]** | **[log: runs/coopui_map_*]** `P2's SELECT: map 703 opened for P2`; o mapa fica 7 s, sai da metade do P1 (963 desenhos pulados), o mundo segue (167-184 ticks), CIRCLE fecha |
+| 6. Mapa do P1 vira pausa global se o P2 aperta algo | o dono era "quem tem algum botão" | dono = quem tem **SELECT** (`0x2000` no `+0x1C` do jogo, medido: `pads +1C 0x00002000 / 0x00000000`); `PS3RECOMP_COOP_PAD_SELECT` muda | **[log]** P2 segurando QUADRADO (`0x40`): `by P1 (pads +1C 0x00002000 / 0x00000040): P1's` |
+
+O achado 2 do bot (relatório de crash sem `sigaltstack`) é do `crash_report.cpp`, não do co-op.

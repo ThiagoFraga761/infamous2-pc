@@ -107,6 +107,8 @@ PROBES = [
     0x001BABD0,     # CMenu::vf76 deactivate (co-op menu2: who closes an owned menu, docs/coop/SPLIT_UI.md)
     0x001BAE80,     # CMenu::vf78 deactivated (co-op menu2: the pause page's lifetime, docs/coop/SPLIT_UI.md)
     0x0028A380,     # ping targets' distances from pad 0's Po (co-op: P2's ping measured from P2, docs/coop/SPLIT_UI.md)
+    0x00254ACC,     # graph relax the gun tick reaches (co-op: depth guard, docs/AUTOPLAY_FINDINGS.md 1)
+    0x002D2150,     # pad rumble patterns (co-op: a zero-length pattern looped forever, AUTOPLAY_FINDINGS.md 3)
 ]
 
 # func_00314BC8's inner loop, ~85% of the function and ~5% of the main thread
