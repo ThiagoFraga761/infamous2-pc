@@ -19,6 +19,13 @@ OUT=$FS_OUT; LOG=$FS_LOG; P1=$FS_PAD1; P2=$FS_PAD2; STEPS=$OUT/steps.txt; : > "$
 # runs the rule before ce9dea7 to see what the case catches. ping: shots every 3 frames (the halves alternate)
 [ "${CASES:-pause}" = putback ] && export PS3RECOMP_COOP_TEST_PUTBACK="${PUTBACK_RULE:-1}"
 [ "${CASES:-pause}" = ping ] && SHOT_EVERY=${SHOT_EVERY:-3}
+# p2powers (docs/coop/P2_POWERS.md): P2's own power set. P2_POWERS=ice|fire|cole|auto (default fire, the side
+# the harness save never had); one autosave is asked while P2's power menu holds S, and the save copy's P1
+# fields (karma, power flags, loadout) are compared before/after
+if [ "${CASES:-pause}" = p2powers ]; then
+    export PS3RECOMP_COOP_P2_POWERS="${P2_POWERS:-fire}" PS3RECOMP_COOP_TEST_SAVE=1
+    SHOT_EVERY=${SHOT_EVERY:-30}; mkdir -p "$OUT/save_before"; cp -a "$OUT/save/." "$OUT/save_before/"
+fi
 fs_launch PS3RECOMP_ENG_SHOT="$OUT/shots" PS3RECOMP_ENG_SHOT_EVERY="${SHOT_EVERY:-400}" \
           PS3RECOMP_COOP_MODE=stream PS3RECOMP_COOP_VIEW2=1 PS3RECOMP_COOP_SPLIT=1
 TPID=$FS_PID
@@ -30,7 +37,22 @@ fs_wait_world 240 && fs_wait 'view2: start' 120 && fs_wait 'split: frames/5s|spl
     || { echo "not ready: $(tr '\n' ' ' < "$FS_MARKS")" >> "$STEPS"; fs_stop; exit 1; }
 sleep 2
 echo "fast_start: first step at $(echo "$(fs_now) - $FS_T0" | bc | cut -d. -f1) s | $(tr '\n' ' ' < "$FS_MARKS")"
-if [ "${CASES:-pause}" = powerspage ]; then
+if [ "${CASES:-pause}" = p2powers ]; then
+# grab: the newest shots now (both halves alternate frame by frame) into $OUT/<name>/ as PNGs
+grab() { local d=$OUT/$1; mkdir -p "$d"; for f in $(ls -t "$OUT"/shots/*.ppm 2>/dev/null | head -4); do magick "$f" -resize 1280x "$d/$(basename "${f%.ppm}").png"; done; }
+step "P2 walks (baseline)";              walk "$P2" 2; sleep 1
+step "P2 holds LEFT (P2's power menu)";  echo "LEFT" > "$P2"; sleep 3; grab menu_p2; sleep 1; : > "$P2"; sleep 2
+step "P1 holds LEFT (P1's power menu)";  echo "LEFT" > "$P1"; sleep 3; grab menu_p1; sleep 1; : > "$P1"; sleep 2
+for b in R1 R2 L2 TRIANGLE "L1 R1" "L1 R2" "L1 L2" "L1 TRIANGLE"; do
+    step "P2 holds $b";                  echo "$b" > "$P2"; sleep 1.5; : > "$P2"; sleep 2
+done
+for b in "L1 R1" R2 "L1 R2"; do
+    step "P1 holds $b";                  echo "$b" > "$P1"; sleep 1.5; : > "$P1"; sleep 2
+done
+step "P2 R2 while P1 L1 R1 (same time)"; echo R2 > "$P2"; echo "L1 R1" > "$P1"; sleep 0.8; grab both_fire; sleep 0.7; : > "$P2"; : > "$P1"; sleep 2
+step "P2 holds LEFT again";              echo "LEFT" > "$P2"; sleep 4; : > "$P2"; sleep 3
+step "P2 walks at the end";              walk "$P2" 3; sleep 1
+elif [ "${CASES:-pause}" = powerspage ]; then
 # the powers/XP page (691) opened from inside P2's pause menu (688), then closed back out; and P1 shooting
 # and jumping (vibration: no "rumble pattern ... ended" may show)
 step "P2 START (pause)";                 press "$P2" START 0.4; sleep 3
@@ -137,7 +159,7 @@ for i, (t, ln, name) in enumerate(steps):
     moved = max((((x - pos[0][0]) ** 2 + (y - pos[0][1]) ** 2) ** 0.5 for x, y in pos), default=0.0) if pos else -1
     print(f"== {name}: hero1 ticks/2s {ticks} | P2 moved {moved:.0f} cm | P2 reads pad {','.join(pad) or '?'}")
     for s in seg:
-        if re.search(r"menu2:|menu trace|hud2: P2|focus:|P2 stuck|ping:|rumble|relax|put back|putback test|ping glow|P2 down|P2 respawn|P2 file pad|both players|left the menus", s): print("   ", s[:240])
+        if re.search(r"p2powers|menu2:|menu trace|hud2: P2|focus:|P2 stuck|ping:|rumble|relax|put back|putback test|ping glow|P2 down|P2 respawn|P2 file pad|both players|left the menus", s): print("   ", s[:240])
     pick = [p for p in shots if t0 + 2 <= os.path.getmtime(p) <= t1]
     if pick:
         png = os.path.join(os.path.dirname(sys.argv[3]), f"step{i:02d}.png")
@@ -156,4 +178,22 @@ for k in ("ping_p1", "ping_p2"):
 pb = [s for s in log if "putback test: episode" in s]
 if pb: print(f"putback: {len(pb)} episodes, {sum('-> ok' in s for s in pb)} ok, {sum('FAIL' in s for s in pb)} FAIL")
 EOF
+if [ "${CASES:-pause}" = p2powers ]; then
+# the save copy: P1's fields as the serializer writes them (func_0012591C: S+0x20 at file 0x4, the 96 flag words
+# S+0x40 at 0x24 masked 0x27, the 15+1 loadout words S+0x1C0 at 0x1A4)
+python3 - "$OUT/save_before" "$OUT/save" <<'EOF'
+import sys, os, struct, glob, hashlib
+def p1(d):
+    k = struct.unpack('>fff', d[4:16]); f = struct.unpack('>96I', d[0x24:0x1A4]); lo = struct.unpack('>16i', d[0x1A4:0x1E4])
+    return k, f, lo
+for a in sorted(glob.glob(os.path.join(sys.argv[1], '*', 'STATE'))):
+    b = os.path.join(sys.argv[2], os.path.relpath(a, sys.argv[1]))
+    da, db = open(a, 'rb').read(), open(b, 'rb').read()
+    ka, fa, la = p1(da); kb, fb, lb = p1(db)
+    diff = [(i, fa[i], fb[i]) for i in range(96) if fa[i] != fb[i]]
+    print(f"save {os.path.relpath(a, sys.argv[1])}: file {'unchanged' if da == db else 'REWRITTEN'} "
+          f"(md5 {hashlib.md5(da).hexdigest()[:8]} -> {hashlib.md5(db).hexdigest()[:8]}) | karma {'same' if ka == kb else f'{ka} -> {kb}'} "
+          f"| flags {'same' if not diff else 'DIFF ' + str(diff)} | loadout {'same' if la == lb else f'DIFF {la} -> {lb}'}")
+EOF
+fi
 echo "log: $LOG"

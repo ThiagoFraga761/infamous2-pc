@@ -61,7 +61,7 @@ fs_stop                 # encerra só o jogo desta execução e imprime as fases
 ## Scripts
 
 - `work/tests/fast_start_probe.sh`: só mede launch → pronto (co-op em tela dividida) e encerra.
-- `work/tests/coop_ui_test.sh`: casos de co-op (`CASES=pause|map|power|power1|ping`), já com a
+- `work/tests/coop_ui_test.sh`: casos de co-op (`CASES=pause|map|power|power1|ping|p2powers`; `p2powers` com `P2_POWERS=fire|ice|cole`, docs/coop/P2_POWERS.md), já com a
   partida rápida.
 EOF
 echo ok

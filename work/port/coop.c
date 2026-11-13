@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <pthread.h>
 #include <time.h>
 #include <math.h>
@@ -1049,18 +1050,152 @@ static void lo_dump(char* b, size_t n, const uint8_t* p)
         o += (size_t)snprintf(b + o, n - o, "%d%s", v, i + 1 < LOADOUT_N ? " " : "");
     }
 }
+/* docs/coop/P2_POWERS.md: P2's own power set (PS3RECOMP_COOP_P2_POWERS = auto|cole|ice|fire).
+ * S+0x40+4p is power p's flag word [code: func_00124B38]: bits 0x1/0x2/0x4 all set = owned (saved, masked
+ * with 0x27 by the serializer func_0012591C), 0x8 = on whatever the rest says, 0x10 = off (both runtime only:
+ * the serializer drops them). The karma side of a power is the static table 0x6EDAF8[p]: 4..6 the hero side
+ * (Kuo's ice), 0..2 the infamous side (Nix's fire), 3 either. While S holds P2's loadout (lo_use), it also
+ * holds P2's flags: the package forced on (0x8), the other side forced off (0x10), the rest as P1's. */
+#define PFLAGS_OFF  0x40u
+#define PFLAGS_N    48u           /* powerk 0..47: bolts, blasts, grenades, rockets, the R2 group; 48+ have no side */
+#define KARMA_REQ   0x6EDAF8u     /* ELF rodata: int per powerk */
+#define AMMO_NAMES  0x9833FCu     /* char* per powerk */
+static int g_p2pow;               /* 0 = P1's set, 1 = ice, 2 = fire */
+static uint8_t g_pf_p1[PFLAGS_N * 4], g_pf_w[PFLAGS_N * 4];
+static int g_pf_in;               /* S's flags are P2's (g_pf_p1 holds P1's, g_pf_w what was written) */
+static uint32_t g_pf_merged;      /* flag bits the game set or cleared while P2's were in, handed to P1's */
+static const char* powerk_name(int p)
+{
+    static char b[24];
+    const uint32_t a = p >= 0 && p < 96 ? rd32(AMMO_NAMES + 4u * (uint32_t)p) : 0;
+    if (!ok(a, 1)) { snprintf(b, sizeof b, "#%d", p); return b; }
+    size_t n = 0; while (n + 1 < sizeof b && ok(a + n, 1) && vm_base[a + n] >= 0x20 && vm_base[a + n] < 0x7F) { b[n] = (char)vm_base[a + n]; n++; }
+    b[n] = 0;
+    return b;
+}
+/* 1 = P2's package (on), -1 = the other side (off), 0 = no side */
+static int p2pow_side(int p)
+{
+    const int32_t r = (int32_t)rd32(KARMA_REQ + 4u * (uint32_t)p);
+    if (!g_p2pow || r < 0 || r > 6 || r == 3) return 0;
+    return (r > 3) == (g_p2pow == 1) ? 1 : -1;
+}
+/* P2's flag word from P1's */
+static uint32_t p2pow_flags(int p, uint32_t f)
+{
+    const int s = p2pow_side(p);
+    return s > 0 ? (f & ~0x10u) | 0xFu : s < 0 ? (f & ~0xFu) | 0x10u : f;
+}
+/* the karma range S+0x24/+0x28 (floats; S+0x20, the karma now, is kept and only watched): func_00124B38
+ * reports bit 0x1 off for a side outside the range, so P2's range reaches P2's side's end. P2's karma now at
+ * the end of its side was tried and dropped: the power menu's script then swapped Firepool/Firebird out of
+ * P2's loadout for the class defaults (P2_POWERS.md 5) */
+static uint32_t g_kr_p1[3], g_kr_w[3];
+static void pf_in(void)
+{
+    uint8_t* s = vm_base + SAVE_S + PFLAGS_OFF;
+    memcpy(g_pf_p1, s, sizeof g_pf_p1);
+    for (uint32_t p = 0; p < PFLAGS_N; p++) wr32(SAVE_S + PFLAGS_OFF + 4 * p, p2pow_flags((int)p, rd32(SAVE_S + PFLAGS_OFF + 4 * p)));
+    memcpy(g_pf_w, s, sizeof g_pf_w);
+    for (int i = 0; i < 3; i++) {
+        g_kr_p1[i] = rd32(SAVE_S + 0x20u + 4u * (uint32_t)i);
+        float f; memcpy(&f, &g_kr_p1[i], 4);
+        if (i == 1 && g_p2pow == 2 && f > -3200.0f) f = -3200.0f;
+        if (i == 2 && g_p2pow == 1 && f < 3200.0f) f = 3200.0f;
+        memcpy(&g_kr_w[i], &f, 4); wr32(SAVE_S + 0x20u + 4u * (uint32_t)i, g_kr_w[i]);
+    }
+    g_pf_in = 1;
+}
+/* P1's flags back; a bit the game itself changed meanwhile (a story unlock, the "new" mark) goes to P1's */
+static void pf_out(void)
+{
+    for (uint32_t p = 0; p < PFLAGS_N; p++) {
+        uint32_t p1, w; memcpy(&p1, g_pf_p1 + 4 * p, 4); memcpy(&w, g_pf_w + 4 * p, 4);
+        p1 = __builtin_bswap32(p1); w = __builtin_bswap32(w);
+        const uint32_t cur = rd32(SAVE_S + PFLAGS_OFF + 4 * p), chg = cur ^ w;   /* against what we wrote: only the game's */
+        if (chg && g_pf_merged++ < 16) fprintf(stderr, "[coop] p2powers: the game changed %s's flags 0x%02X -> 0x%02X while P2's were in: kept for P1 (0x%02X -> 0x%02X)\n",
+                                                powerk_name((int)p), w, cur, p1, (p1 & ~chg) | (cur & chg));
+        wr32(SAVE_S + PFLAGS_OFF + 4 * p, (p1 & ~chg) | (cur & chg));
+    }
+    for (int i = 0; i < 3; i++) {   /* the game's own change of the karma meanwhile goes to P1's */
+        const uint32_t cur = rd32(SAVE_S + 0x20u + 4u * (uint32_t)i);
+        if (cur != g_kr_w[i] && g_pf_merged++ < 16) fprintf(stderr, "[coop] p2powers: the game changed karma S+0x%02X while P2's was in: kept for P1\n", 0x20 + 4 * i);
+        wr32(SAVE_S + 0x20u + 4u * (uint32_t)i, cur != g_kr_w[i] ? cur : g_kr_p1[i]);
+    }
+    g_pf_in = 0;
+}
+/* the button class of power p on hero h's gun: [gun+0x91C+4p]+0x14, what func_001624E4 returns; -1 = no handler */
+static int power_class(uint32_t h, int p)
+{
+    const uint32_t m = ok(h, 0x380) ? rd32(h + 0x378) : 0, gun = ok(m, 0x38) ? rd32(m + 0x34) : 0;
+    const uint32_t hd = ok(gun, 0x91C + 4u * 96u) ? rd32(gun + 0x91C + 4u * (uint32_t)p) : 0;
+    return ok(hd, 0x18) ? (int)rd32(hd + 0x14) : -1;
+}
+/* P2's first loadout from P1's. A slot keeps its button: a power is only swapped for one of the same button
+ * class (the power menu shows a slot empty when the class does not match, measured). A neutral power gives way
+ * to the package's named elemental power of its class; a power of the other side to any package power of its
+ * class, else to a neutral power P1 owns of that class. */
+static void p2pow_loadout(uint8_t* lo)
+{
+    static const int ice[] = { 16, 26, 37, 43, 44, 13, 24, 33, 2, 3, 40 }, fire[] = { 27, 45, 47, 46, 15, 18, 36, 35, 22, 4, 6 };
+    const int* pk = g_p2pow == 1 ? ice : fire; const int npk = g_p2pow == 1 ? 11 : 11, named = g_p2pow == 1 ? 5 : 2;
+    char cls[200]; size_t o = 0;
+    for (int p = 0; p < (int)PFLAGS_N + 12 && o + 12 < sizeof cls; p++) { const int c = power_class(g_hero, p); if (c >= 0) o += (size_t)snprintf(cls + o, sizeof cls - o, "%d:%d ", p, c); }
+    fprintf(stderr, "[coop] p2powers: button class per power (P1's gun) %s\n", cls);
+    for (uint32_t i = 0; i < LOADOUT_N; i++) {
+        uint32_t v; memcpy(&v, lo + 4 * i, 4); const int32_t p = (int32_t)__builtin_bswap32(v);
+        if (p < 0 || p >= (int32_t)PFLAGS_N) continue;
+        const int c = power_class(g_hero, p), s = p2pow_side(p);
+        if (c < 0 || s > 0) continue;
+        int to = -1;
+        for (int k = 0; k < (s < 0 ? npk : named) && to < 0; k++) if (pk[k] != p && power_class(g_hero, pk[k]) == c) to = pk[k];
+        for (int q = 0; s < 0 && to < 0 && q < (int)PFLAGS_N; q++)
+            if (!p2pow_side(q) && power_class(g_hero, q) == c && (rd32(SAVE_S + PFLAGS_OFF + 4u * (uint32_t)q) & 7u) == 7u) to = q;
+        if (to < 0) continue;
+        v = __builtin_bswap32((uint32_t)to); memcpy(lo + 4 * i, &v, 4);
+    }
+}
 /* S holds player p's loadout after this; P1's is the one the game owns and saves */
 static void lo_use(int p)
 {
     if (!g_m2_loadout_on || p == g_lo_in || !g_puppet_ref) return;
     uint8_t* s = vm_base + SAVE_S + LOADOUT_OFF;
-    if (!g_lo_p2_have) { memcpy(g_lo_p2, s, sizeof g_lo_p2); g_lo_p2_have = 1; }
+    if (!g_lo_p2_have) {
+        memcpy(g_lo_p2, s, sizeof g_lo_p2); g_lo_p2_have = 1;
+        if (g_p2pow) {
+            char a[160], b[160]; lo_dump(a, sizeof a, g_lo_p2); p2pow_loadout(g_lo_p2); lo_dump(b, sizeof b, g_lo_p2);
+            fprintf(stderr, "[coop] p2powers: P2's loadout %s (P1's %s)\n", b, a);
+        }
+    }
+    if (g_lo_in == 2 && g_pf_in) pf_out();
     uint8_t t[LOADOUT_N * 4];
     memcpy(t, s, sizeof t); memcpy(s, g_lo_p2, sizeof t); memcpy(g_lo_p2, t, sizeof t);   /* swap: the copy now holds the other one */
     g_lo_in = p;
+    if (p == 2 && g_p2pow) pf_in();
 }
 /* S back to its resting holder: P2's while P2 has a power menu open, else P1's */
-static void lo_rest(void) { lo_use(m2_power_owner() == 2 ? 2 : 1); }
+static int g_test_hold; static uint32_t g_test_hold_ms;   /* P2_POWERS.md test: S rests on P2's until the asked save is serialized */
+static void lo_rest(void) { lo_use(m2_power_owner() == 2 || g_test_hold ? 2 : 1); }
+/* CHeroGunSkill::get_CURRENT_POWERK (0x162154): the handler at +0x908, else +0x90C, gives it (+0x10), else +0x910 */
+static int gun_powerk(uint32_t gun)
+{
+    if (!ok(gun, 0x914)) return -1;
+    const uint32_t a = rd32(gun + 0x908), b = rd32(gun + 0x90C);
+    if (a) return ok(a, 0x14) ? (int)rd32(a + 0x10) : -1;
+    if (b) return ok(b, 0x14) ? (int)rd32(b + 0x10) : -1;
+    return (int)rd32(gun + 0x910);
+}
+/* each player's power as it changes, after their gun's tick (the test reads these) */
+static int g_pk_last[3] = { -1, -1, -1 }; static uint32_t g_pk_said;
+static void p2pow_fired(uint32_t gun, int p)
+{
+    const int k = gun_powerk(gun);
+    if (k == g_pk_last[p]) return;
+    g_pk_last[p] = k;
+    if (k >= 0 && g_pk_said++ < 200)
+        fprintf(stderr, "[coop] p2powers: P%d power %d %s (side %s)\n", p, k, powerk_name(k),
+                k >= (int)PFLAGS_N ? "-" : (int32_t)rd32(KARMA_REQ + 4u * (uint32_t)k) > 3 ? "ice/hero" : (int32_t)rd32(KARMA_REQ + 4u * (uint32_t)k) < 3 ? "fire/infamous" : "either");
+}
 
 /* The electricity ping (func_0016356C from the gun, [code]): func_0028A8D4(0xA111E0) writes the clock
  * time into the first of 4 pulse slots at +8 holding 0x80000000 (free) and broadcasts event 74; nothing
@@ -1290,6 +1425,33 @@ static int on_rumble(ppu_context* x)
     return 0;
 }
 
+static int g_test_save;   /* PS3RECOMP_COOP_TEST_SAVE=1: one autosave asked while S holds P2's (P2_POWERS.md) */
+/* the test's direct proof: with S on P2's, func_001261A8(T, S+0x20) fills the save thread's buffer (T+8, the
+ * STATE file's bytes) as the next save would; its P1 fields are compared with P1's and P2's. Only while no save
+ * op runs (T+0 == 0): the next real save fills the buffer again. */
+#define SAVE_T 0x9F7F80u
+static void p2pow_test_serialize(ppu_context* x)
+{
+    if (vm_base[SAVE_T] != 0 || g_lo_in != 2) { fprintf(stderr, "[coop] p2powers test: direct serialize skipped (save op state %u, S on P%d)\n", vm_base[SAVE_T], g_lo_in); return; }
+    const uint32_t b = SAVE_T + 8;
+    memset(vm_base + b, 0, 0x200);
+    v2_call(x, 0x001261A8u, SAVE_T, SAVE_S + 0x20u, 0);
+    int fl_p1 = 0, fl_p2 = 0, lo_p1 = 0, lo_p2 = 0;
+    for (uint32_t p = 0; p < PFLAGS_N; p++) {
+        uint32_t a; memcpy(&a, g_pf_p1 + 4 * p, 4); a = __builtin_bswap32(a) & 0x27u;
+        const uint32_t f = rd32(b + 0x24 + 4 * p), w = rd32(SAVE_S + PFLAGS_OFF + 4 * p) & 0x27u;
+        fl_p1 += f == a; fl_p2 += f == w && a != w;
+    }
+    for (uint32_t i = 0; i < LOADOUT_N; i++) {
+        uint32_t a; memcpy(&a, g_lo_p2 + 4 * i, 4);   /* the copy holds P1's while S holds P2's */
+        const uint32_t f = rd32(b + 0x1A4 + 4 * i), w = rd32(SAVE_S + LOADOUT_OFF + 4 * i);
+        lo_p1 += f == __builtin_bswap32(a); lo_p2 += f == w && w != __builtin_bswap32(a);
+    }
+    const int kr_p1 = rd32(b + 4) == g_kr_p1[0] && rd32(b + 8) == g_kr_p1[1] && rd32(b + 12) == g_kr_p1[2];
+    fprintf(stderr, "[coop] p2powers test: direct serialize with S on P2's -> karma %s (buffer %08X, P2's in S: %08X %08X) | buffer version %u | flags equal to P1's %d/%u (to P2's where they differ %d) | loadout equal to P1's %d/%u (to P2's where they differ %d) | %s\n",
+            kr_p1 ? "P1's" : "NOT P1's", rd32(b + 4), rd32(SAVE_S + 0x20), rd32(SAVE_S + 0x24), rd32(b), fl_p1, PFLAGS_N, fl_p2, lo_p1, LOADOUT_N, lo_p2,
+            kr_p1 && fl_p1 == (int)PFLAGS_N && lo_p1 == (int)LOADOUT_N ? "P1's: ok" : "NOT P1's: FAIL");
+}
 /* M1 + M4: CHeroGunSkill::vf8 (0x1768B8), r3 = gun, [gun+0x1C] = its hero */
 static int on_gun_tick(ppu_context* x)
 {
@@ -1306,10 +1468,48 @@ static int on_gun_tick(ppu_context* x)
     const int ran = coop_call_addr(x, 0x001768B8u);
     t_in_gun = 0; t_gun_owner = 0;
     ping_claim(pg, p);
+    if (g_p2pow) p2pow_fired(gun, p);
     lo_rest();
+    if (g_test_save == 1 && p == 2 && g_lo_in == 2) {   /* P2_POWERS.md test: an autosave asked while S rests on P2's */
+        g_test_save = 2;
+        const uint32_t may = v2_call(x, 0x00125804u, SAVE_S, 0, 0);
+        v2_call(x, 0x00127EDCu, SAVE_S, 1, 0);
+        g_test_hold = 1; g_test_hold_ms = ms_now_c();
+        p2pow_test_serialize(x);
+        fprintf(stderr, "[coop] p2powers test: autosave asked (func_00127EDC(S, 1), may save now %u) while P2's power menu holds S; S stays P2's until it is serialized (30 s at most)\n", may & 0xFF);
+    }
+    if (g_test_hold && ms_now_c() - g_test_hold_ms > 30000u) { g_test_hold = 0; fprintf(stderr, "[coop] p2powers test: no save serialized in 30 s: S back to its holder\n"); lo_rest(); }
     if (!ran) { fprintf(stderr, "[coop] menu2: 0x001768B8 is not in coop_call_addr: menu2 off\n"); g_m2_on = 0; return 0; }
     x->lr = lr;
     return 1;
+}
+
+/* P2_POWERS.md: the save's serializer (func_0012591C, r3 = S+0x20, r4 = the writer; run by the save update
+ * 0x12B9F4 on the game thread before the save thread starts) always reads P1's loadout and flags */
+static uint32_t g_save_n;
+static uint32_t p1_state_sum(void)
+{
+    uint32_t h = 2166136261u;
+    for (uint32_t i = 0; i < PFLAGS_N * 4; i++) h = (h ^ vm_base[SAVE_S + PFLAGS_OFF + i]) * 16777619u;
+    for (uint32_t i = 0; i < LOADOUT_N * 4; i++) h = (h ^ vm_base[SAVE_S + LOADOUT_OFF + i]) * 16777619u;
+    return h;
+}
+static __thread int t_in_ser;     /* the body run below enters this hook again: that entry lets it run */
+static int on_save_serialize(ppu_context* x)
+{
+    if (t_in_ser || (uint32_t)x->gpr[3] != SAVE_S + 0x20u) return 0;
+    const int was = g_lo_in;
+    if (was == 2) lo_use(1);
+    const uint32_t sum = p1_state_sum();
+    const uint64_t lr = x->lr;
+    t_in_ser = 1;
+    const int ran = was == 2 ? coop_call_addr(x, 0x0012591Cu) : 0;
+    t_in_ser = 0;
+    if (was == 2) { x->lr = lr; if (g_test_hold) { g_test_hold = 0; fprintf(stderr, "[coop] p2powers test: the asked save serialized %u ms after the ask, with S on P2's\n", ms_now_c() - g_test_hold_ms); } lo_rest(); }
+    if (g_save_n++ < 32)
+        fprintf(stderr, "[coop] p2powers: save serialized from P1's loadout and flags (sum 0x%08X)%s\n", sum,
+                was == 2 ? (ran ? " | S held P2's: swapped out for it" : " | S held P2's but 0x0012591C is not in coop_call_addr: swapped out, left as P1's") : "");
+    return ran;
 }
 
 static void m2_close(int i, const char* why)
@@ -2535,6 +2735,17 @@ __attribute__((constructor)) static void coop_register(void)
           const char* sm = getenv("PS3RECOMP_COOP_MENU2_SLOTS");   if (sm) g_m2_slot_mask = (uint32_t)strtoul(sm, NULL, 0) & 0x7FFFFu;
           const char* pz = getenv("PS3RECOMP_COOP_PAUSE");         g_pause2_on = !(pz && !strcmp(pz, "global"));
           ppu_native_register(0x001768B8u, on_gun_tick);
+          if (g_m2_loadout_on) {   /* P2_POWERS.md: P2's power set rides on P2's loadout */
+              const char* pw = getenv("PS3RECOMP_COOP_P2_POWERS"); const char* ch = getenv("PS3RECOMP_COOP_P2_CHAR");
+              if (!pw || !pw[0] || !strcasecmp(pw, "auto")) g_p2pow = ch && !strncasecmp(ch, "kuo", 3) ? 1 : ch && !strncasecmp(ch, "nix", 3) ? 2 : 0;
+              else g_p2pow = !strcasecmp(pw, "ice") ? 1 : !strcasecmp(pw, "fire") ? 2 : 0;
+              if (pw && pw[0] && strcasecmp(pw, "auto") && strcasecmp(pw, "ice") && strcasecmp(pw, "fire") && strcasecmp(pw, "cole"))
+                  fprintf(stderr, "[coop] p2powers: PS3RECOMP_COOP_P2_POWERS=%s unknown (auto, cole, ice, fire): P1's set\n", pw);
+              const int r = ppu_native_register(0x0012591Cu, on_save_serialize);
+              { const char* ts = getenv("PS3RECOMP_COOP_TEST_SAVE"); if (ts && ts[0] == '1') { g_test_save = 1; fprintf(stderr, "[coop] test: PS3RECOMP_COOP_TEST_SAVE=1\n"); } }
+              fprintf(stderr, "[coop] p2powers: %s (%s%s%s)%s\n", g_p2pow == 1 ? "ice: Kuo's package on for P2, the fire side off" : g_p2pow == 2 ? "fire: Nix's package on for P2, the ice side off" : "P1's set",
+                      pw && pw[0] ? pw : "auto", ch && ch[0] ? ", p2_char " : "", ch && ch[0] ? ch : "", r ? " | save guard NOT registered" : " | save guard on");
+          } else if (getenv("PS3RECOMP_COOP_P2_POWERS")) fprintf(stderr, "[coop] p2powers: needs the per-player loadout (PS3RECOMP_COOP_MENU2_LOADOUT=0 turns it off): P1's set\n");
           ppu_native_register(0x001BADB8u, on_menu_open);
           ppu_native_register(0x00084A90u, on_clock_slot);
           ppu_native_register(0x002C4A20u, on_radial_open);

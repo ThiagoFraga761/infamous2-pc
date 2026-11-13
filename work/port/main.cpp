@@ -198,6 +198,11 @@ extern "C" int coop_call_addr(struct ppu_context* c, uint32_t addr)
     case 0x0030BAA4u: func_0030BAA4(c); break;   /* ADD_GEOM (obj, group) */
     case 0x0030BF40u: func_0030BF40(c); break;   /* make an animation (owner, 0x324, key, dictionary) -> r3 */
     case 0x006AC0A4u: func_006AC0A4(c); break;   /* CAnimation::set_ALPHA (anim, f1) */
+    /* P2's own power set (docs/coop/P2_POWERS.md) */
+    case 0x0012591Cu: func_0012591C(c); break;   /* save serializer (S+0x20, writer) */
+    case 0x00127EDCu: func_00127EDC(c); break;   /* ask for an autosave (S, 1), the test's */
+    case 0x00125804u: func_00125804(c); break;   /* may a save start now (S) -> r3 */
+    case 0x001261A8u: func_001261A8(c); break;   /* serialize S into the save thread's buffer (T, S+0x20) */
     case 0x0001FE34u: func_0001FE34(c); break;   /* CAnimation::set_MASTER_SPEED (anim, f1) */
     default: return 0;
     }

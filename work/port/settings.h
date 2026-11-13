@@ -65,6 +65,7 @@ typedef struct port_settings {
     char coop_p2_skin[24];  /* P2's Cole skin: default, kessler, gold_amp, jbintro (PS3RECOMP_COOP_P2_SKIN) */
     char coop_p1_skin[24];  /* P1's, through the game's own skin change (PS3RECOMP_COOP_P1_SKIN) */
     char coop_p2_char[24];  /* who P2 plays: cole, zeke, kuo, nix, ... (PS3RECOMP_COOP_P2_CHAR, coop_ally.c's table, docs/coop/ALLIES.md 11.3) */
+    char coop_p2_powers[8]; /* P2's power set: auto (Kuo ice, Nix fire, else P1's), cole, ice, fire (PS3RECOMP_COOP_P2_POWERS, docs/coop/P2_POWERS.md) */
 } port_settings;
 
 /* The defaults: today's play.sh -- 720p, a window, mailbox, black bars,

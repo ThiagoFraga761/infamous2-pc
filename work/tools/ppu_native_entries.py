@@ -112,6 +112,7 @@ PROBES = [
     0x000F1934,     # an electricity source lit by the ping (co-op: the glow only in the pulser's view, docs/coop/SPLIT_UI.md)
     0x002A5BBC,     # CParticleSystem::vf43 draw for a view (co-op: the lit source's emitters)
     0x002B91F4,     # CLightningEmitter::vf13 draw for a view (co-op: the ping's glow skipped in the other view)
+    0x0012591C,     # save serializer (co-op: always P1's loadout and power flags, docs/coop/P2_POWERS.md)
 ]
 
 # func_00314BC8's inner loop, ~85% of the function and ~5% of the main thread
