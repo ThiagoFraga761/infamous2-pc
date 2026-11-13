@@ -1183,8 +1183,71 @@ static void dop_log(uint32_t cl)
     }
 }
 
+
+/* ---- PS3RECOMP_COOP_P2_MODE=possess (docs/coop/POSSESS.md): phase A spike ----
+ * The ally's whole proxy file spawned as the game spawns it for a mission (func_002A2B78(out, site, file id,
+ * 0, -1); the file id is the character symbol, ALLIES.md 2.3), put beside the clone, and its brain logged:
+ * the CNpc (vtable 0x8E0908), its CNpcSkill (class 397, func_002F6FF8(skill manager, 397)), the strategy
+ * at skill +0x350. Nothing drives it yet. */
+#define POSS_OUT 0x5A00B800u
+#define VT_CNPC  0x8E0908u
+static int g_poss = -1;
+static uint32_t g_poss_c, g_poss_npc, g_poss_ms, g_poss_logs, g_poss_hero;
+static void poss_tick(ppu_context* c, uint32_t hero, uint32_t cl)
+{
+    if (g_poss < 0) { const char* m = getenv("PS3RECOMP_COOP_P2_MODE"); g_poss = m && !strcasecmp(m, "possess"); }
+    if (!g_poss || g_state != A_READY || !cl) return;
+    if (g_poss_hero != hero) { g_poss_hero = hero; g_poss_c = g_poss_npc = 0; g_poss_logs = 0; g_poss_ms = 0; }
+    const uint32_t now = ms_now();
+    if (!g_poss_c) {
+        if (!g_poss_ms) { g_poss_ms = now; return; }
+        if (now - g_poss_ms < 2000u) return;
+        g_poss_c = 1;   /* one try a world */
+        const uint32_t site = hero_site(hero);
+        if (!site) { fprintf(stderr, "[coop possess] no hero site\n"); return; }
+        wr32(POSS_OUT, 0);
+        call6(c, 0x002A2B78u, POSS_OUT, site, g_def->sym, 0, 0xFFFFFFFFu, 0);
+        const uint32_t C = rd32(POSS_OUT);
+        if (!ok(C, 0x30)) { fprintf(stderr, "[coop possess] spawn of file 0x%X gave no container\n", g_def->sym); return; }
+        g_poss_c = C;
+        const uint32_t L = rd32(C + 0x24), N = rd32(C + 0x28);
+        fprintf(stderr, "[coop possess] %s: container 0x%08X, %u objects:", g_def->pack, C, N);
+        for (uint32_t i = 0; i < N && i < 200 && ok(L, 4 * N); i++) {
+            const uint32_t o = rd32(L + 4 * i);
+            if (!ok(o, 0x20)) continue;
+            fprintf(stderr, " %u:%08X", i, rd32(o));
+            if (rd32(o) == VT_CNPC && !g_poss_npc) g_poss_npc = o;
+        }
+        fprintf(stderr, "\n");
+        if (!g_poss_npc) { fprintf(stderr, "[coop possess] no CNpc in the container\n"); return; }
+        /* beside the clone */
+        { ppu_context sv = *c; float p[4] = { rdf(cl + 0x90) + 200.0f, rdf(cl + 0x94), rdf(cl + 0x98) + 50.0f, 1.0f };
+          c->gpr[3] = g_poss_npc; uint8_t* v = (uint8_t*)&c->vr[2];
+          for (int i = 0; i < 4; i++) { uint32_t u; memcpy(&u, &p[i], 4); v[4*i] = u >> 24; v[4*i+1] = u >> 16; v[4*i+2] = u >> 8; v[4*i+3] = u; }
+          coop_call_addr(c, 0x0046C884u); *c = sv; }
+        const uint32_t mgr = rd32(g_poss_npc + 0x378), sk = ok(mgr, 0x40) ? call(c, 0x002F6FF8u, mgr, 397, 0) : 0;
+        const uint32_t st = ok(sk, 0x360) ? rd32(sk + 0x350) : 0;
+        fprintf(stderr, "[coop possess] CNpc 0x%08X record 0x%08X skill mgr 0x%08X npc skill 0x%08X strategy 0x%08X vt 0x%08X | strategy words:",
+                g_poss_npc, rd32(g_poss_npc + 0x14), mgr, sk, st, ok(st, 4) ? rd32(st) : 0);
+        for (uint32_t k = 0; k < 0x60 && ok(st, 0x60); k += 4) fprintf(stderr, " %08X", rd32(st + k));
+        fprintf(stderr, "\n");
+        g_poss_ms = now;
+        return;
+    }
+    if (g_poss_npc && g_poss_logs < 20 && now - g_poss_ms > 1000u) {
+        g_poss_ms = now; g_poss_logs++;
+        const uint32_t mgr = rd32(g_poss_npc + 0x378);
+        fprintf(stderr, "[coop possess] npc vt 0x%08X at (%.0f,%.0f,%.0f), clone (%.0f,%.0f,%.0f), hero (%.0f,%.0f) | skills root 0x%08X vt 0x%08X\n", rd32(g_poss_npc),
+                (double)rdf(g_poss_npc + 0x90), (double)rdf(g_poss_npc + 0x94), (double)rdf(g_poss_npc + 0x98),
+                (double)rdf(cl + 0x90), (double)rdf(cl + 0x94), (double)rdf(cl + 0x98), (double)rdf(hero + 0x90), (double)rdf(hero + 0x94),
+                ok(mgr, 0x40) ? rd32(mgr + 0x34) : 0, ok(mgr, 0x40) && ok(rd32(mgr + 0x34), 4) ? rd32(rd32(mgr + 0x34)) : 0);
+    }
+}
+
 void coop_ally_tick(struct ppu_context* c, uint32_t hero, uint32_t cl)
 {
+    poss_tick(c, hero, cl);
+    if (g_poss > 0) return;   /* possess: no doppelganger body (the clone stays Cole for now) */
     if (g_state != A_READY || g_body_full != BODY_DOP) return;
     if (g_dop && hero != g_dop_hero) { g_dop = 0; g_dop_cl = 0; g_dop_tried = 0; }   /* a new world took the old objects */
     if (g_dop && (cl != g_dop_cl || !ok(g_dop, 0x1CF0) || rd32(g_dop) != VT_DOP)) dop_drop(c, cl ? "the clone changed" : "the clone goes");

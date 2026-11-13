@@ -204,6 +204,10 @@ extern "C" int coop_call_addr(struct ppu_context* c, uint32_t addr)
     case 0x00125804u: func_00125804(c); break;   /* may a save start now (S) -> r3 */
     case 0x001261A8u: func_001261A8(c); break;   /* serialize S into the save thread's buffer (T, S+0x20) */
     case 0x0001FE34u: func_0001FE34(c); break;   /* CAnimation::set_MASTER_SPEED (anim, f1) */
+    /* P2 possessing an ally NPC (coop_ally.c, docs/coop/POSSESS.md) */
+    case 0x002A2B78u: func_002A2B78(c); break;   /* spawn a proxy file (out, site, file id, 0, -1) */
+    case 0x002F6FF8u: func_002F6FF8(c); break;   /* skill of a class (skill manager, class id) -> r3 */
+    case 0x0046C884u: func_0046C884(c); break;   /* CXo::set_pos (obj, v2) */
     default: return 0;
     }
     COOP_DRAIN(c);
