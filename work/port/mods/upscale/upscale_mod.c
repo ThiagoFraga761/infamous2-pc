@@ -50,7 +50,7 @@ typedef struct {
     double   z_a, z_b, z_s;   /* clip z = z_a * depth + z_b, w = z_s * depth (column form) */
     float    tan_y;
     double   eye[3];
-    float    axis2[3];    /* the third axis row (+0x90): where the view looks, for the log */
+    float    axis[3][3];  /* the axis rows as the guest stores them, for the log */
     uint32_t view;
 } ups_cam;
 
@@ -60,6 +60,30 @@ static volatile uint32_t s_cam_pub;     /* last seq published (release) */
 static volatile uint32_t s_drain_tag = 0xFFFFFFFFu;
 static volatile int s_said_layout;
 
+/* Which axis row of the CView frame is the projection's x, y and z, and
+ * with which sign: "s0,s1,s2" with each entry an optionally negated row
+ * index (PS3RECOMP_TU_VIEW_AXES). Measured in the city, the camera orbiting
+ * Cole: row 0 points from the eye at what it orbits (forward), row 2 is the
+ * world's up (z), row 1 the other horizontal, to the left -- and the
+ * projection at +0xF0 takes (right, up, forward) with w = forward. So
+ * x = -row 1, y = row 2, z = row 0: "-1,2,0". */
+static int s_axes_src[3] = { 1, 2, 0 }, s_axes_sign[3] = { -1, 1, 1 };
+static void ups_view_axes(const char* e)
+{
+    int src[3], sign[3], used = 0;
+    for (int i = 0; i < 3; i++) {
+        while (e && (*e == ',' || *e == ' ')) e++;
+        if (!e || !*e) return;
+        sign[i] = 1;
+        if (*e == '-') { sign[i] = -1; e++; } else if (*e == '+') e++;
+        if (*e < '0' || *e > '2') return;
+        src[i] = *e++ - '0';
+        used |= 1 << src[i];
+    }
+    if (used != 7) return;
+    for (int i = 0; i < 3; i++) { s_axes_src[i] = src[i]; s_axes_sign[i] = sign[i]; }
+}
+
 static uint32_t ups_guest_flip(void)
 {
     const uint32_t seq = ++s_cam_seq;
@@ -68,14 +92,23 @@ static uint32_t ups_guest_flip(void)
     c->seq = seq;
     const uint32_t v = g_ok(UPS_DEF_VIEW, 4) ? g_rd32(UPS_DEF_VIEW) : 0;
     if (v && g_ok(v, 0x300) && g_rd32(v) == UPS_VT_CVIEW) {
-        float rows[16], pm[16];
-        for (int i = 0; i < 16; i++) { rows[i] = g_rdf(v + 0x70 + 4u * i); pm[i] = g_rdf(v + 0xF0 + 4u * i); }
+        float raw[16], rows[16], pm[16];
+        for (int i = 0; i < 16; i++) { raw[i] = g_rdf(v + 0x70 + 4u * i); pm[i] = g_rdf(v + 0xF0 + 4u * i); }
+        /* The frame's axis rows in the order (and sign) the projection takes
+         * them (PS3RECOMP_TU_VIEW_AXES, ups_view_axes). */
+        memcpy(rows, raw, sizeof rows);
+        for (int r = 0; r < 3; r++)
+            for (int col = 0; col < 4; col++)
+                rows[r * 4 + col] = (float)s_axes_sign[r] * raw[s_axes_src[r] * 4 + col];
         double z[3];
         int k = -1;
         if (ups_camera_from_cview(rows, pm, &c->world_to_clip, z, &k)) {
             c->z_a = z[0]; c->z_b = z[1]; c->z_s = z[2];
             c->tan_y = g_rdf(v + 0x2AC);
-            for (int i = 0; i < 3; i++) { c->eye[i] = rows[12 + i]; c->axis2[i] = rows[8 + i]; }
+            for (int i = 0; i < 3; i++) {
+                c->eye[i] = rows[12 + i];
+                for (int k = 0; k < 3; k++) c->axis[k][i] = raw[k * 4 + i];
+            }
             c->view = v;
             c->ok = 1;
             if (!s_said_layout) {
@@ -173,6 +206,7 @@ static struct {
     uint32_t scene_draws;          /* draws that went to a candidate scene depth */
     int      snap_asked;           /* the HUD's snapshot was asked for this frame */
     uint32_t snap_surface, snap_tex;
+    uint32_t presented[2];         /* the last two presented surfaces: the display buffers in use */
     int      have_prev;
     m4       prev_world_to_clip;
     double   prev_eye[3];
@@ -201,19 +235,26 @@ static void ups_next_jitter(void)
  * buffer as it stands then is the picture without the HUD; the Vulkan side
  * upscales that and lays the HUD back over it (upscale_hud.comp), so the
  * upscaler's history never holds the HUD. */
+static int ups_is_presented(uint32_t color)
+{
+    return color && (color == D.presented[0] || color == D.presented[1]);
+}
+
 static uint32_t ups_hud_start(const rsx_ups_draw* d)
 {
     /* PS3RECOMP_TU_LOG: the display buffer's draws of one 3D frame, to see
      * what the HUD's first draw looks like. */
     static int said_frames;
-    if (g_ups_cfg.log && d->display_target && D.scene_draws >= 16u && said_frames < 2 && D.frame > 2000u) {
+    const int disp = d->display_target || ups_is_presented(d->color);
+    if (g_ups_cfg.log && disp && D.scene_draws >= 16u && said_frames < 2 && D.frame > 2000u) {
         static uint32_t last_frame, n;
         if (last_frame != D.frame) { if (n) said_frames++; last_frame = D.frame; n = 0; }
         if (said_frames < 2 && n++ < 24)
-            fprintf(stderr, "[upscale] frame %u display draw %u: targets %u zeta %u test %u write %u samples-target %u verts %u\n",
-                    D.frame, n, d->n_targets, d->zeta, d->depth_test, d->depth_write, d->samples_target, d->n_draw);
+            fprintf(stderr, "[upscale] frame %u display draw %u: registered %u targets %u zeta %u test %u write %u "
+                    "samples-target %u verts %u clip %ux%u\n", D.frame, n, d->display_target, d->n_targets, d->zeta,
+                    d->depth_test, d->depth_write, d->samples_target, d->n_draw, d->clip_w, d->clip_h);
     }
-    if (D.snap_asked || D.scene_draws < 16u || !d->display_target || d->n_targets != 1) return 0;
+    if (D.snap_asked || D.scene_draws < 16u || !disp || d->n_targets != 1) return 0;
     if (d->depth_test || d->depth_write || d->samples_target) return 0;
     D.snap_asked = 1;
     D.snap_surface = d->color;
@@ -307,9 +348,11 @@ static void ups_present(uint32_t surface, uint32_t w, uint32_t h)
     if (g_ups_cfg.log && f.scene && (D.frame % 120u) == 0u) {
         ups_cam c2;
         if (ups_cam_for_frame(&c2))
-            fprintf(stderr, "[upscale] camera at frame %u: view 0x%08X eye (%.2f, %.2f, %.2f) axis2 (%.3f, %.3f, %.3f), "
-                    "reproj t (%.4f, %.4f, %.4f)\n", D.frame, c2.view, c2.eye[0], c2.eye[1], c2.eye[2],
-                    c2.axis2[0], c2.axis2[1], c2.axis2[2], f.reproj[12], f.reproj[13], f.reproj[14]);
+            fprintf(stderr, "[upscale] camera at frame %u: view 0x%08X eye (%.2f, %.2f, %.2f) rows (%.3f %.3f %.3f) "
+                    "(%.3f %.3f %.3f) (%.3f %.3f %.3f), reproj t (%.4f, %.4f, %.4f)\n", D.frame, c2.view,
+                    c2.eye[0], c2.eye[1], c2.eye[2], c2.axis[0][0], c2.axis[0][1], c2.axis[0][2],
+                    c2.axis[1][0], c2.axis[1][1], c2.axis[1][2], c2.axis[2][0], c2.axis[2][1], c2.axis[2][2],
+                    f.reproj[12], f.reproj[13], f.reproj[14]);
         else
             fprintf(stderr, "[upscale] camera at frame %u: no snapshot\n", D.frame);
     }
@@ -325,6 +368,7 @@ static void ups_present(uint32_t surface, uint32_t w, uint32_t h)
     }
 
     /* The next frame. */
+    if (surface != D.presented[0]) { D.presented[1] = D.presented[0]; D.presented[0] = surface; }
     D.scene_w = w; D.scene_h = h;
     D.jit_zeta = f.scene ? f.zeta : 0u;
     memset(D.cand_n, 0, sizeof D.cand_n);
@@ -419,6 +463,7 @@ void upscale_mod_init(void)
     c->sharpness = env_float("PS3RECOMP_TU_SHARPNESS", 0.5f, 0.0f, 1.0f);
     e = getenv("PS3RECOMP_TU_LOG");
     c->log = e && e[0] && e[0] != '0';
+    ups_view_axes(getenv("PS3RECOMP_TU_VIEW_AXES"));
     const char* q = getenv("PS3RECOMP_TU_QUALITY");
     c->ratio = 1.5f;
     if (q && *q) {
@@ -432,6 +477,8 @@ void upscale_mod_init(void)
     }
     ups_apply_quality(q ? q : "quality");
     rsx_upscale_install(&k_hooks);
-    fprintf(stderr, "[upscale] mod on: %s, jitter %s, sharpness %.2f, debug view %d, camera lag %d\n",
-            k_method_names[c->method], c->jitter ? "on" : "off", c->sharpness, c->debug, c->cam_lag);
+    fprintf(stderr, "[upscale] mod on: %s, jitter %s, sharpness %.2f, debug view %d, camera lag %d, view axes %s%d,%s%d,%s%d\n",
+            k_method_names[c->method], c->jitter ? "on" : "off", c->sharpness, c->debug, c->cam_lag,
+            s_axes_sign[0] < 0 ? "-" : "", s_axes_src[0], s_axes_sign[1] < 0 ? "-" : "", s_axes_src[1],
+            s_axes_sign[2] < 0 ? "-" : "", s_axes_src[2]);
 }

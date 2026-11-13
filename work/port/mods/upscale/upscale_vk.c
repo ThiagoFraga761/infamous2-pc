@@ -82,7 +82,7 @@ static struct {
     int last_ok;                  /* out holds the last frame's result */
     double last_ns;
     /* PS3RECOMP_VK_MV_DEBUG=2 totals, logged every 120 frames that had them */
-    double s_err_mv, s_err_still, s_len, s_moving, s_n;
+    double s_err_mv, s_err_still, s_err_neg, s_len, s_moving, s_n;
     uint32_t s_frames;
     unsigned long frames, scaled;
 } V;
@@ -382,14 +382,14 @@ static void ups_collect(ups_slot* sl)
     const uint32_t* s = (const uint32_t*)sl->stats.ptr;
     if (!s[2]) return;
     V.s_err_mv += s[0] / 255.0; V.s_err_still += s[1] / 255.0;
-    V.s_len += s[3] / 16.0; V.s_moving += s[4]; V.s_n += s[2];
+    V.s_len += s[3] / 16.0; V.s_moving += s[4]; V.s_n += s[2]; V.s_err_neg += s[5] / 255.0;
     if (++V.s_frames == 120u) {
         fprintf(stderr, "[upscale] mv debug, 120 frames: luma error through the vectors %.4f, without them %.4f "
-                "(%.1f%% less); mean vector %.2f px, %.1f%% of pixels moving\n",
+                "(%.1f%% less), through the vectors reversed %.4f; mean vector %.2f px, %.1f%% of pixels moving\n",
                 V.s_err_mv / V.s_n, V.s_err_still / V.s_n,
                 V.s_err_still > 0.0 ? 100.0 * (1.0 - V.s_err_mv / V.s_err_still) : 0.0,
-                V.s_len / V.s_n, 100.0 * V.s_moving / V.s_n);
-        V.s_err_mv = V.s_err_still = V.s_len = V.s_moving = V.s_n = 0.0;
+                V.s_err_neg / V.s_n, V.s_len / V.s_n, 100.0 * V.s_moving / V.s_n);
+        V.s_err_mv = V.s_err_still = V.s_err_neg = V.s_len = V.s_moving = V.s_n = 0.0;
         V.s_frames = 0;
     }
 }

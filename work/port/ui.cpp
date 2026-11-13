@@ -8,6 +8,9 @@
 #ifdef INFAMOUS_MOD_REMASTER
 #include "mods/remaster/remaster_mod.h"
 #endif
+#ifdef INFAMOUS_MOD_UPSCALE
+#include "mods/upscale/upscale_mod.h"
+#endif
 
 #include <cstdio>
 #include <cstdlib>
@@ -456,6 +459,10 @@ void page_mods(port_settings& s)
      * remaster mod with the rest of what the PS3 did not draw. */
 #ifdef INFAMOUS_MOD_REMASTER
     remaster_mod_ui(s, save);
+    ImGui::Separator();
+#endif
+#ifdef INFAMOUS_MOD_UPSCALE
+    upscale_mod_ui(s, save);
     ImGui::Separator();
 #endif
     ImGui::TextUnformatted("Mods instalados");

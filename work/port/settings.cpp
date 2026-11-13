@@ -3,6 +3,9 @@
 #ifdef INFAMOUS_MOD_REMASTER
 #include "mods/remaster/remaster_mod.h"
 #endif
+#ifdef INFAMOUS_MOD_UPSCALE
+#include "mods/upscale/upscale_mod.h"
+#endif
 
 #include <cerrno>
 #include <cmath>
@@ -580,6 +583,9 @@ void port_settings_export(const port_settings* s)
     }
 #ifdef INFAMOUS_MOD_REMASTER
     remaster_mod_export(s);
+#endif
+#ifdef INFAMOUS_MOD_UPSCALE
+    upscale_mod_export(s);
 #endif
 }
 
