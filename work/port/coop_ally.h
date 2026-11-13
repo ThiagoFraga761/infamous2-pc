@@ -1,0 +1,59 @@
+/*
+ * coop_ally.h - P2 as one of Cole's allies (Zeke, Kuo, Nix) instead of a second Cole
+ * (docs/coop/ALLIES.md). Off unless PS3RECOMP_COOP_P2_CHAR (or settings.ini [coop]
+ * p2_char) names an ally; "cole" or unset leaves the clone exactly as before.
+ *
+ * Path (a) of ALLIES.md: the clone stays the CHero the hero site spawns (pad, powers,
+ * camera, skills untouched); only its body comes from the ally. The ally's character
+ * pack is asked for through the game's own slot-spec queue (0xA250F8), and the clone
+ * is spawned from a copy of the hero record whose model (+0x110) and ROOT_SCALE
+ * (+0x250) are the ally's. Every NPC rig, the allies' included, is Cole's 88 joints
+ * plus one (measured on the packs), so Cole's clips find every joint they name.
+ *
+ * EXPERIMENTAL: the pack and the spawn work, but the game then hangs in func_00314BC8
+ * (ALLIES.md 7); keep it off for play.
+ *
+ * All of it runs on the game thread, from puppet_tick and make_site_clone.
+ */
+#ifndef COOP_ALLY_H
+#define COOP_ALLY_H
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+struct ppu_context;
+
+/* ---- pure (no guest memory) ---- */
+
+typedef struct coop_ally_def {
+    const char* name;     /* what PS3RECOMP_COOP_P2_CHAR takes */
+    const char* pack;     /* the character pack (<pack>.xpps), for the log */
+    uint32_t    sym;      /* the character's symbol: catalog key and proxy-file id */
+} coop_ally_def;
+
+/* The ally a P2_CHAR value names, or NULL for "cole", empty, NULL or unknown. */
+const coop_ally_def* coop_ally_lookup(const char* name);
+
+/* 1 when every joint symbol of `want` (n_want) is among `have` (n_have). */
+int coop_ally_joints_cover(const uint32_t* have, uint32_t n_have, const uint32_t* want, uint32_t n_want);
+
+/* ---- game side ---- */
+
+/* Once a frame, before the clone is made. Returns 1 when the clone may be spawned now:
+ * the feature is off, the ally's pack is in and its record checked, or it gave up (the
+ * clone is then Cole). Returns 0 while the pack is still loading. */
+int coop_ally_ready(struct ppu_context* c, uint32_t hero);
+
+/* Around make_site_clone's func_00158998: point the hero file's entry 0 at the ally copy
+ * of the hero record, then put it back. swap_in returns 1 when it swapped. */
+int  coop_ally_swap_in(struct ppu_context* c, uint32_t site, uint32_t hero);
+void coop_ally_swap_out(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

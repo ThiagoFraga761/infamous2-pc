@@ -4,6 +4,7 @@
  * which offsets are the position. Nothing is written to the guest. */
 #include "coop_compat.h"   /* first: winsock2.h before anything pulls in windows.h */
 #include "coop_remote.h"   /* cv_host_alternate: online co-op streams P2's view (docs/coop/REMOTE_VIDEO.md) */
+#include "coop_ally.h"     /* P2 as Zeke/Kuo/Nix: PS3RECOMP_COOP_P2_CHAR (docs/coop/ALLIES.md) */
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -283,7 +284,9 @@ static uint32_t make_site_clone(ppu_context* c, uint32_t h1)
     { uint32_t z = 0; memcpy(vm_base + SITE_OUT, &z, 4); }
     ppu_context saved = *c;
     c->gpr[3] = SITE_OUT; c->gpr[4] = site;
+    coop_ally_swap_in(c, site, h1);   /* ALLIES.md: entry 0 -> the ally copy of the hero record, if P2_CHAR asks */
     t_in_spawn = 1; coop_call_addr(c, 0x00158998u); t_in_spawn = 0;
+    coop_ally_swap_out();
     *c = saved;
     uint32_t C2 = rd32(SITE_OUT);
     if (!ok(C2, 0x30)) { fprintf(stderr, "[coop] site: spawn gave no container (0x%08X)\n", C2); return 0; }
@@ -1930,6 +1933,7 @@ static int puppet_tick(ppu_context* c)
     if (t - g_last_ns < g_puppet_gap_ns) return 0;
     g_last_ns = t;
     if (!g_puppet) {
+        if (g_clone_mode && !coop_ally_ready(c, hero)) return 0;   /* the ally's character pack still loading */
         if (g_clone_mode) { g_puppet = g_site_mode ? make_site_clone(c, hero) : 0; if (!g_puppet) g_puppet = make_clone(c, hero); }
         else g_puppet = pick_puppet(hero);
         if (g_clone_mode && !g_puppet) g_puppet_on = 0;   /* one try */

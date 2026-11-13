@@ -255,7 +255,7 @@ set(COOP_SOURCES "")
 set(COOP_HOOKED_SOURCES main.cpp ui.cpp)
 if(INFAMOUS_COOP)
     foreach(src IN ITEMS coop.c coop_net.c coop_follow.c coop_netplay.c coop_video.c coop_session.c
-                         coop_audio.c coop_auth.c coop_netui.cpp coop_join.cpp)
+                         coop_audio.c coop_auth.c coop_netui.cpp coop_join.cpp coop_ally.c)
         if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${src}")
             list(APPEND COOP_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/${src}")
         endif()

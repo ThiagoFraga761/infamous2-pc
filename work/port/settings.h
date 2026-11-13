@@ -60,6 +60,7 @@ typedef struct port_settings {
     int coop_mute;          /* friend: the host's sound off */
     int coop_mouse;         /* friend: the mouse turns P2's camera (JOIN window) */
     int coop_mouse_sens;    /* friend: that mouse's sensitivity in hundredths, 10..500 */
+    char coop_p2_char[16];  /* who P2 plays: cole, zeke, kuo, nix (PS3RECOMP_COOP_P2_CHAR, docs/coop/ALLIES.md) */
 } port_settings;
 
 /* The defaults: today's play.sh -- 720p, a window, mailbox, black bars,

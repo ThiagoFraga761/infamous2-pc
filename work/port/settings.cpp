@@ -71,6 +71,7 @@ void port_settings_defaults(port_settings* s)
     s->coop_mute = 0;
     s->coop_mouse = 1;
     s->coop_mouse_sens = 100;
+    snprintf(s->coop_p2_char, sizeof s->coop_p2_char, "cole");
 }
 
 /* a pairing code as typed ("K7QX-M2PD"): letters, digits, dashes; nothing that ends a field */
@@ -214,6 +215,12 @@ int port_settings_load(port_settings* s, const char* path)
             else if (k == "mute") set_int(&s->coop_mute, v, 0, 1);
             else if (k == "mouse") set_int(&s->coop_mouse, v, 0, 1);
             else if (k == "mouse_sensitivity") set_hundredths(&s->coop_mouse_sens, v, 10, 500);
+            else if (k == "p2_char") {
+                /* a name from coop_ally.c's table: lower-case letters and '_' only */
+                bool ok = !v.empty() && v.size() < sizeof s->coop_p2_char;
+                for (char ch : v) if (!((ch >= 'a' && ch <= 'z') || ch == '_')) ok = false;
+                if (ok) snprintf(s->coop_p2_char, sizeof s->coop_p2_char, "%s", v.c_str());
+            }
         }
     }
     fclose(f);
@@ -310,7 +317,8 @@ int port_settings_save(const port_settings* in, const char* path)
             "volume = %d        ; friend: the host's sound, 0..100\n"
             "mute = %d\n"
             "mouse = %d         ; friend: the mouse turns the camera in the co-op window\n"
-            "mouse_sensitivity = %.2f\n",
+            "mouse_sensitivity = %.2f\n"
+            "p2_char = %s      ; who P2 plays: cole, zeke, kuo, nix (zeke_classic, kuo_fbi, kuo_prisoner, nix_militia)\n",
             s->scale, s->fullscreen, s->vsync, s->stretch, s->display,
             k_aa_names[s->post_aa], k_up_names[s->upscale], k_down_names[s->downscale],
             sharpen_text(s->sharpen).c_str(), s->fov, s->ultrawide,
@@ -318,7 +326,7 @@ int port_settings_save(const port_settings* in, const char* path)
             s->skip_launcher, s->fullres_particles, s->aniso, s->mods_on,
             s->kbm, s->kbm_sens / 100.0, s->kbm_invert_y, s->kbm_deadzone / 100.0, s->kbm_map,
             s->coop_port, s->coop_peer, s->coop_quality, s->coop_split, s->coop_icon, s->coop_overlay_video,
-            s->coop_code, s->coop_peer_code, s->coop_volume, s->coop_mute, s->coop_mouse, s->coop_mouse_sens / 100.0);
+            s->coop_code, s->coop_peer_code, s->coop_volume, s->coop_mute, s->coop_mouse, s->coop_mouse_sens / 100.0, s->coop_p2_char);
     const int ok = fclose(f) == 0;
 #ifdef _WIN32
     /* The CRT's rename() refuses an existing target. */
@@ -478,6 +486,7 @@ void port_settings_export(const port_settings* s)
     put("PS3RECOMP_KBM_INVERT_Y", s->kbm_invert_y ? "1" : "0");
     snprintf(b, sizeof b, "%.2f", s->kbm_deadzone / 100.0); put("PS3RECOMP_KBM_DEADZONE", b);
     if (s->kbm_map[0]) put("PS3RECOMP_KBM_MAP", s->kbm_map);
+    if (s->coop_p2_char[0] && strcmp(s->coop_p2_char, "cole")) put("PS3RECOMP_COOP_P2_CHAR", s->coop_p2_char);
     /* The enabled mods that are there, as the paths the filesystem overlays
      * (runtime/ppu/ppu_fs.cpp, mod_overlay). */
     std::string mods;

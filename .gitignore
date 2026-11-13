@@ -51,6 +51,8 @@
 !/work/port/coop_netui.cpp
 !/work/port/coop_netui.h
 !/work/port/coop_join.cpp
+!/work/port/coop_ally.c
+!/work/port/coop_ally.h
 !/work/port/join/
 !/work/port/liftless/
 !/work/port/ppu_native.cpp

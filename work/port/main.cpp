@@ -175,6 +175,14 @@ extern "C" int coop_call_addr(struct ppu_context* c, uint32_t addr)
     case 0x0014BB94u: func_0014BB94(c); break;   /* CHero::vf49 damage taken */
     /* a stale menu focus on a pad (coop.c focus_sweep) */
     case 0x0018A1C0u: func_0018A1C0(c); break;   /* pad focus slot (pad, priority, holder) + recompute */
+    /* P2 as an ally (coop_ally.c, docs/coop/ALLIES.md): the character-pack slot queue and the proxy registry */
+    case 0x0007F154u: func_0007F154(c); break;   /* catalog index (char mgr 0x9BF8B0, symbol) -> r3 */
+    case 0x00307D6Cu: func_00307D6C(c); break;   /* slot spec ctor (spec, kind) */
+    case 0x00307FFCu: func_00307FFC(c); break;   /* slot spec character list (spec, n, int* idx) */
+    case 0x003087CCu: func_003087CC(c); break;   /* submit (queue 0xA250F8, spec) */
+    case 0x003086C4u: func_003086C4(c); break;   /* withdraw (queue, spec) */
+    case 0x003082A4u: func_003082A4(c); break;   /* spec fully loaded (spec) -> r3 */
+    case 0x000AAFB4u: func_000AAFB4(c); break;   /* proxy file by id (0x9C0100, preferred pack, id) -> holder */
     default: return 0;
     }
     COOP_DRAIN(c);
