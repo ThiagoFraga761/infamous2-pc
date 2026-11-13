@@ -52359,7 +52359,7 @@ index 00000000..20976900
 +#endif
 diff --git a/runtime/memory/guest_wtrack.c b/runtime/memory/guest_wtrack.c
 new file mode 100644
-index 00000000..1e29dc79
+index 00000000..8b9900a9
 --- /dev/null
 +++ b/runtime/memory/guest_wtrack.c
 @@ -0,0 +1,257 @@
@@ -52488,7 +52488,7 @@ index 00000000..1e29dc79
 +            struct sigaction sa;
 +            memset(&sa, 0, sizeof sa);
 +            sa.sa_sigaction = gwt_handler;
-+            sa.sa_flags = SA_SIGINFO | SA_RESTART;
++            sa.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK;
 +            sigemptyset(&sa.sa_mask);
 +            if (sigaction(SIGSEGV, &sa, &s_prev) == 0) {
 +                s_base = vm_base + GWT_EA;
@@ -53516,6 +53516,73 @@ index 00000000..67a70939
 +int ps3_hot_pin_lend(int tid) { (void)tid; return -1; }
 +void ps3_hot_pin_unlend(int tid) { (void)tid; }
 +#endif
+diff --git a/runtime/platform/win32_compat.c b/runtime/platform/win32_compat.c
+index 11a74804..b9260ade 100644
+--- a/runtime/platform/win32_compat.c
++++ b/runtime/platform/win32_compat.c
+@@ -487,9 +487,47 @@ static void thread_publish_self_locked(ps3_obj* t)
+ #endif
+ }
+ 
++/* An alternate signal stack for the calling thread, so a fatal-signal
++ * handler (work/port/crash_report.cpp registers with SA_ONSTACK) still runs
++ * when the fault IS the stack running out: without one the kernel has nowhere
++ * to put the handler's frame and kills the process with no report -- a
++ * 47,551-frame guest recursion did exactly that (docs/AUTOPLAY_FINDINGS.md 2).
++ * 256 KB plus a guard page below, freed when the thread ends; the POSIX twin
++ * of the SetThreadStackGuarantee the Windows build makes. Idempotent. */
++#define PS3_ALTSTACK_BYTES (256u * 1024u)
++static pthread_key_t s_altstack_key;
++static pthread_once_t s_altstack_once = PTHREAD_ONCE_INIT;
++static void altstack_free(void* base)
++{
++    stack_t off;
++    memset(&off, 0, sizeof off);
++    off.ss_flags = SS_DISABLE;
++    sigaltstack(&off, NULL);
++    munmap(base, PS3_ALTSTACK_BYTES + (size_t)getpagesize());
++}
++static void altstack_key_make(void) { pthread_key_create(&s_altstack_key, altstack_free); }
++void ps3_signal_altstack_thread(void)
++{
++    stack_t cur;
++    if (sigaltstack(NULL, &cur) == 0 && !(cur.ss_flags & SS_DISABLE)) return;   /* has one */
++    const size_t pg = (size_t)getpagesize();
++    void* base = mmap(NULL, PS3_ALTSTACK_BYTES + pg, PROT_READ | PROT_WRITE,
++                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
++    if (base == MAP_FAILED) return;
++    mprotect(base, pg, PROT_NONE);              /* the guard: stacks grow down */
++    stack_t ss;
++    memset(&ss, 0, sizeof ss);
++    ss.ss_sp = (char*)base + pg;
++    ss.ss_size = PS3_ALTSTACK_BYTES;
++    if (sigaltstack(&ss, NULL) != 0) { munmap(base, PS3_ALTSTACK_BYTES + pg); return; }
++    pthread_once(&s_altstack_once, altstack_key_make);
++    pthread_setspecific(s_altstack_key, base);
++}
++
+ static void* thread_trampoline(void* p)
+ {
+     ps3_obj* t = (ps3_obj*)p;
++    ps3_signal_altstack_thread();
+     t_current_thread = t;
+ 
+     pthread_mutex_lock(&s_lock);
+diff --git a/runtime/platform/win32_compat.h b/runtime/platform/win32_compat.h
+index 30538f14..aa653ea2 100644
+--- a/runtime/platform/win32_compat.h
++++ b/runtime/platform/win32_compat.h
+@@ -812,6 +812,10 @@ int    GetThreadPriority(HANDLE h);
+ DWORD_PTR SetThreadAffinityMask(HANDLE h, DWORD_PTR mask);
+ DWORD  SetThreadIdealProcessor(HANDLE h, DWORD ideal);
+ LONG   SetThreadDescription(HANDLE h, PCWSTR description);   /* HRESULT */
++/* An alternate signal stack for the calling thread (win32_compat.c): a crash
++ * handler then still runs on a stack overflow. Every CreateThread thread gets
++ * one; call it on threads made otherwise. */
++void   ps3_signal_altstack_thread(void);
+ BOOL   SetPriorityClass(HANDLE process, DWORD cls);
+ DWORD  GetPriorityClass(HANDLE process);
+ 
 diff --git a/runtime/ppu/ppu_context.h b/runtime/ppu/ppu_context.h
 index cf7f206a..34ca4b85 100644
 --- a/runtime/ppu/ppu_context.h
@@ -53547,7 +53614,7 @@ index cf7f206a..34ca4b85 100644
  }
  
 diff --git a/runtime/ppu/ppu_fs.cpp b/runtime/ppu/ppu_fs.cpp
-index e8f6c2bd..9fb33d75 100644
+index e8f6c2bd..2bfa887f 100644
 --- a/runtime/ppu/ppu_fs.cpp
 +++ b/runtime/ppu/ppu_fs.cpp
 @@ -13,6 +13,12 @@
@@ -53692,7 +53759,32 @@ index e8f6c2bd..9fb33d75 100644
      if (!hdd0_init) { hdd0_root = getenv("PS3_HDD0_ROOT"); hdd0_init = 1; }
      if (hdd0_root && strncmp(guest, "/dev_hdd0/", 10) == 0) {
          snprintf(out, cap, "%s/%s", hdd0_root, guest + 10);
-@@ -370,6 +481,17 @@ static inline void fs_prefault(uint32_t buf, uint64_t len)
+@@ -175,6 +286,24 @@ static void cellFsOpen(ppu_context* ctx)
+     uint32_t fd_ptr = (uint32_t)ctx->gpr[5];
+     host_path(hpath, sizeof hpath, gpath);
+ 
++    /* PS3RECOMP_TEST_SKIP_MOVIES=<substring>[,<substring>...]: test runs only. A file whose guest path holds
++     * one of the substrings is reported missing (ENOENT), so an intro movie the title treats as optional
++     * is skipped (e.g. "splash_" for inFAMOUS 2's boot logo movie). */
++    { static const char* skip = (const char*)-1;
++      if (skip == (const char*)-1) skip = getenv("PS3RECOMP_TEST_SKIP_MOVIES");
++      for (const char* p = skip && *skip ? skip : nullptr; p && *p; ) {
++          const char* e = strchr(p, ','); size_t n = e ? (size_t)(e - p) : strlen(p);
++          char pat[128];
++          if (n && n < sizeof pat) {
++              memcpy(pat, p, n); pat[n] = 0;
++              if (strstr(gpath, pat)) {
++                  fprintf(stderr, "[fs] test: '%s' hidden (PS3RECOMP_TEST_SKIP_MOVIES)\n", gpath);
++                  ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_ENOENT; return;
++              }
++          }
++          p = e ? e + 1 : nullptr;
++      } }
++
+     /* NPDRM: see the note in sys_fs.c -- an EDAT is decrypted once into a cache
+      * file and that is opened in its place. */
+     { char dec_path[1200];
+@@ -370,6 +499,17 @@ static inline void fs_prefault(uint32_t buf, uint64_t len)
      for (uint64_t o = 0; o < len; o += 0x1000) p[o] = p[o];
      p[len - 1] = p[len - 1];
  }
@@ -53710,7 +53802,7 @@ index e8f6c2bd..9fb33d75 100644
  
  static void cellFsRead(ppu_context* ctx)
  {
-@@ -381,34 +503,36 @@ static void cellFsRead(ppu_context* ctx)
+@@ -381,34 +521,36 @@ static void cellFsRead(ppu_context* ctx)
      uint64_t raw_nbytes = ctx->gpr[5];
      long fpos_before = ftell(g_files[fd]);
      if (ppu_vm_size && (uint64_t)buf + nbytes > ppu_vm_size) nbytes = ppu_vm_size - buf;
@@ -53752,7 +53844,7 @@ index e8f6c2bd..9fb33d75 100644
  #endif
      /* Per-fd totals, not just the first 50 lines. The flat cap made "this file is
       * opened and never read" unfalsifiable: reads on a later-opened fd fall off
-@@ -420,19 +544,32 @@ static void cellFsRead(ppu_context* ctx)
+@@ -420,19 +562,32 @@ static void cellFsRead(ppu_context* ctx)
        tot+=n;
        if (fd>=0 && fd<64) { per_fd[fd]+=n; cnt_fd[fd]++; }
        int first_for_fd = (fd>=0 && fd<64 && cnt_fd[fd]==1);
@@ -53787,7 +53879,7 @@ index e8f6c2bd..9fb33d75 100644
              uint32_t a = sp + i*4; uint32_t w = (vm_base[a]<<24)|(vm_base[a+1]<<16)|(vm_base[a+2]<<8)|vm_base[a+3];
              if (w >= 0x10000u && w < 0x600000u) fprintf(stderr, "[TOC]   ra 0x%08X (@sp+0x%X)\n", w, i*4);
          }
-@@ -448,7 +585,7 @@ static void cellFsWrite(ppu_context* ctx)
+@@ -448,7 +603,7 @@ static void cellFsWrite(ppu_context* ctx)
      uint64_t nbytes = ctx->gpr[5];
      uint32_t nwr_ptr = (uint32_t)ctx->gpr[6];
      if (fd < 0 || fd >= FS_MAX || !g_files[fd]) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
@@ -53796,7 +53888,7 @@ index e8f6c2bd..9fb33d75 100644
      size_t n = fwrite(vm_base + buf, 1, (size_t)nbytes, g_files[fd]);
      /* DIAGNOSTIC (PS3_FSLOG_BT=1): dump the guest back-chain when the game logs the
       * render-config failure, to locate setScreenRenderTargetInternal & the config obj. */
-@@ -493,7 +630,7 @@ static void cellFsWrite(ppu_context* ctx)
+@@ -493,7 +648,7 @@ static void cellFsWrite(ppu_context* ctx)
   * granularity. */
  static void fs_report_block_size(ppu_context* ctx, uint32_t sec_ptr, uint32_t blk_ptr)
  {
@@ -53805,7 +53897,7 @@ index e8f6c2bd..9fb33d75 100644
      if (!bs) {
          const char* e = getenv("PS3_FS_BLOCK_SIZE");
          bs = (e && *e) ? (uint64_t)strtoull(e, nullptr, 0) : 4096ull;
-@@ -545,14 +682,18 @@ static void cellFsLseek(ppu_context* ctx)
+@@ -545,14 +700,18 @@ static void cellFsLseek(ppu_context* ctx)
   * DLFileDeviceStream, stat@obj+0xD8) then have the trailing blksize clobber the
   * field right after the stat (the fd at obj+0x10c), which later fails lseek.
   * Layout: mode@0 uid@4 gid@8 atime@0x0C mtime@0x14 ctime@0x1C size@0x24 blksize@0x2C. */
@@ -53828,7 +53920,7 @@ index e8f6c2bd..9fb33d75 100644
      vm_write64(sb + 0x24, size);         /* size */
      vm_write64(sb + 0x2C, 0x200);        /* blksize */
  }
-@@ -571,7 +712,7 @@ static void cellFsStat(ppu_context* ctx)
+@@ -571,7 +730,7 @@ static void cellFsStat(ppu_context* ctx)
      if (getenv("PS3_FSLOG")) fprintf(stderr, "[fs] stat '%s' -> OK (size=%lld)\n", gpath, (long long)st.st_size);
      uint32_t mode = (st.st_mode & S_IFDIR) ? (CELL_FS_S_IFDIR | 0x1FF)
                                             : (CELL_FS_S_IFREG | 0x1B6);
@@ -53837,7 +53929,7 @@ index e8f6c2bd..9fb33d75 100644
      if (getenv("PS3_FSLOG") && strstr(gpath,".toc")) fprintf(stderr,"[FSDBG] cellFsStat('%s') -> size=0x%llX\n",gpath,(unsigned long long)st.st_size);
      ctx->gpr[3] = CELL_OK;
  }
-@@ -599,8 +740,9 @@ static void cellFsFstat(ppu_context* ctx)
+@@ -599,8 +758,9 @@ static void cellFsFstat(ppu_context* ctx)
            if (c > 0 && sz > c) {
                fprintf(stderr, "[fs] fstat fd=%d size %ld -> capped %ld (FS_FSTAT_CAP)\n", fd, sz, c);
                sz = c; } } }
@@ -53849,7 +53941,7 @@ index e8f6c2bd..9fb33d75 100644
      ctx->gpr[3] = CELL_OK;
  }
  
-@@ -755,11 +897,13 @@ static void cellFsAioRead(ppu_context* ctx)
+@@ -755,11 +915,13 @@ static void cellFsAioRead(ppu_context* ctx)
      int32_t err = CELL_FS_ENOENT;
      if (fd >= 0 && fd < FS_MAX && g_files[fd]) {
          if (ppu_vm_size && (uint64_t)buf + size > ppu_vm_size) size = ppu_vm_size - buf;
@@ -54433,7 +54525,7 @@ index acbaf126..03159da6 100644
  }
  
 diff --git a/runtime/ppu/ppu_loader.cpp b/runtime/ppu/ppu_loader.cpp
-index e73a1512..ddcbd2ff 100644
+index e73a1512..96d8a07b 100644
 --- a/runtime/ppu/ppu_loader.cpp
 +++ b/runtime/ppu/ppu_loader.cpp
 @@ -20,6 +20,11 @@
@@ -54471,6 +54563,15 @@ index e73a1512..ddcbd2ff 100644
  
  /* Resolve the GUEST function on the host stack (closest lifted entry below
   * each frame) -- the same trick the [BLOCK] profiler uses. */
+@@ -249,7 +258,7 @@ extern "C" void ps3_install_guest_ptr_trap(void)
+     struct sigaction sa;
+     memset(&sa, 0, sizeof sa);
+     sa.sa_sigaction = ps3_guest_ptr_fault;
+-    sa.sa_flags     = SA_SIGINFO;
++    sa.sa_flags     = SA_SIGINFO | SA_ONSTACK;   /* a stack overflow too (sigaltstack) */
+     sigemptyset(&sa.sa_mask);
+     if (sigaction(SIGSEGV, &sa, &s_prev_fault[PS3_FAULT_SEGV]) == 0)
+         s_prev_fault_valid[PS3_FAULT_SEGV] = 1;
 @@ -273,7 +282,7 @@ extern "C" void ps3_install_guest_ptr_trap(void)
  static void sc_trace(uint64_t num, ppu_context* ctx, uint64_t a3, uint64_t a4,
                       uint64_t a5, uint64_t a6)
@@ -54783,7 +54884,7 @@ index e73a1512..ddcbd2ff 100644
 +    struct sigaction sa;
 +    memset(&sa, 0, sizeof sa);
 +    sa.sa_sigaction = ppu_guard_fault;
-+    sa.sa_flags = SA_SIGINFO;
++    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
 +    sigemptyset(&sa.sa_mask);
 +    sigaction(SIGSEGV, &sa, &s_guard_prev[0]);
 +    sigaction(SIGBUS, &sa, &s_guard_prev[1]);
@@ -78505,7 +78606,7 @@ index 2e760ea5..a8906eb1 100644
  
  #ifdef _WIN32
 diff --git a/runtime/syscalls/sys_ppu_thread.c b/runtime/syscalls/sys_ppu_thread.c
-index fb3906ae..33741e2f 100644
+index fb3906ae..f0f56442 100644
 --- a/runtime/syscalls/sys_ppu_thread.c
 +++ b/runtime/syscalls/sys_ppu_thread.c
 @@ -16,6 +16,11 @@
@@ -78572,11 +78673,12 @@ index fb3906ae..33741e2f 100644
  
  #ifdef _WIN32
      /* Reserve stack for the STACK_OVERFLOW handler, same as main() does for the
-@@ -120,6 +149,14 @@ static void* ppu_host_thread_proc(void* param)
+@@ -120,6 +149,15 @@ static void* ppu_host_thread_proc(void* param)
       * reservation and prevents ABA corruption of the guest's lock-free lists. */
      { extern void ppu_resv_register(ppu_context*); ppu_resv_register(&info->ctx); }
  
 +#ifndef _WIN32
++    ps3_signal_altstack_thread();   /* the crash report survives a stack overflow */
 +    /* A thread made by _sys_ppu_thread_create runs only once
 +     * sys_ppu_thread_start says so (on Windows it is created suspended). */
 +    pthread_mutex_lock(&info->finish_mutex);
@@ -78587,7 +78689,7 @@ index fb3906ae..33741e2f 100644
      fprintf(stderr, "[THREAD %llu] host thread started, entry=0x%08llX hosttid=%lu\n",
              (unsigned long long)info->ctx.thread_id,
              (unsigned long long)info->entry_addr, (unsigned long)GetCurrentThreadId());
-@@ -161,6 +198,18 @@ static void* ppu_host_thread_proc(void* param)
+@@ -161,6 +199,18 @@ static void* ppu_host_thread_proc(void* param)
                  (unsigned long long)info->ctx.thread_id);
      }
  
@@ -78606,7 +78708,7 @@ index fb3906ae..33741e2f 100644
      /* Mark as finished */
      table_lock();
      info->exit_status = (int64_t)info->ctx.gpr[3];
-@@ -196,7 +245,7 @@ static void* ppu_host_thread_proc(void* param)
+@@ -196,7 +246,7 @@ static void* ppu_host_thread_proc(void* param)
  #ifdef _WIN32
  static HANDLE g_gate_pending[256];
  static int    g_gate_n = 0;
@@ -78615,7 +78717,7 @@ index fb3906ae..33741e2f 100644
  void ydkj_release_pending_threads(void)
  {
      if (g_gate_on <= 0) return;
-@@ -222,6 +271,10 @@ void ydkj_release_pending_threads(void) {}
+@@ -222,6 +272,10 @@ void ydkj_release_pending_threads(void) {}
   * for main before any sys_ppu_thread_create so every thread has a unique
   * nonzero id and the special cases die.
   * -----------------------------------------------------------------------*/
@@ -78626,7 +78728,7 @@ index fb3906ae..33741e2f 100644
  uint64_t ppu_thread_register_main(void)
  {
      table_lock();
-@@ -231,6 +284,7 @@ uint64_t ppu_thread_register_main(void)
+@@ -231,6 +285,7 @@ uint64_t ppu_thread_register_main(void)
          t->ctx.thread_id = 1;
          t->state    = PPU_THREAD_STATE_RUNNING;
          t->joinable = 0;                    /* nobody joins the main thread */
@@ -78634,7 +78736,7 @@ index fb3906ae..33741e2f 100644
          strncpy(t->name, "main", sizeof(t->name) - 1);
  #ifdef _WIN32
          t->finish_event = CreateEventA(NULL, TRUE, FALSE, NULL);
-@@ -275,19 +329,35 @@ unsigned long long ppu_thread_cpu_us(unsigned tid)
+@@ -275,19 +330,35 @@ unsigned long long ppu_thread_cpu_us(unsigned tid)
      (void)tid; return 0;
  #endif
  }
@@ -78673,7 +78775,7 @@ index fb3906ae..33741e2f 100644
  
  int ppu_prof_snapshot(int idx, unsigned* tid, unsigned* cia, const char** name)
  {
-@@ -296,31 +366,39 @@ int ppu_prof_snapshot(int idx, unsigned* tid, unsigned* cia, const char** name)
+@@ -296,31 +367,39 @@ int ppu_prof_snapshot(int idx, unsigned* tid, unsigned* cia, const char** name)
      if (idx == 0 && t->state == PPU_THREAD_STATE_FREE) {
          /* slot 0 stays FREE (the main thread never registers) -- serve its
           * dispatcher breadcrumb here so the profiler sees tid 1. */
@@ -78724,7 +78826,7 @@ index fb3906ae..33741e2f 100644
  int64_t sys_ppu_thread_create(ppu_context* ctx)
  {
      uint32_t tid_out_addr = LV2_ARG_PTR(ctx, 0);
-@@ -362,6 +440,8 @@ int64_t sys_ppu_thread_create(ppu_context* ctx)
+@@ -362,6 +441,8 @@ int64_t sys_ppu_thread_create(ppu_context* ctx)
  
      uint64_t thread_id = (uint64_t)(slot + 1);
      t->ctx.thread_id = thread_id;
@@ -78733,7 +78835,7 @@ index fb3906ae..33741e2f 100644
  
      t->state      = PPU_THREAD_STATE_RUNNING;
      t->priority   = priority;
-@@ -407,6 +487,17 @@ int64_t sys_ppu_thread_create(ppu_context* ctx)
+@@ -407,6 +488,17 @@ int64_t sys_ppu_thread_create(ppu_context* ctx)
      fprintf(stderr, "[SYS] sys_ppu_thread_create tid=%llu name=\"%s\" entry=0x%08llX arg=0x%llX stack=0x%X prio=%d\n",
              (unsigned long long)thread_id, t->name, (unsigned long long)entry, (unsigned long long)arg,
              stack_size, priority);
@@ -78751,7 +78853,7 @@ index fb3906ae..33741e2f 100644
      /* YDKJ: dump the worker arg-object: func_000750A8 (thread body) does
       * this=[arg+0x8], vtable=[arg+0xC], method=[vtable+0]. If this(+0x8) is null
       * the worker dispatches its job on a null object -> construction never runs. */
-@@ -418,19 +509,6 @@ int64_t sys_ppu_thread_create(ppu_context* ctx)
+@@ -418,19 +510,6 @@ int64_t sys_ppu_thread_create(ppu_context* ctx)
          #undef RB
        } }
  
@@ -78771,7 +78873,7 @@ index fb3906ae..33741e2f 100644
      /* Create the host thread. Give it a large RESERVED stack: each recompiled
       * guest call is a real host call, so deep guest call chains nest deeply on
       * the host stack and overflow the 1 MB default. Reserve 256 MB (committed
-@@ -440,7 +518,7 @@ int64_t sys_ppu_thread_create(ppu_context* ctx)
+@@ -440,7 +519,7 @@ int64_t sys_ppu_thread_create(ppu_context* ctx)
      /* Gate only guest worker threads (game .text entry), never libsre/system threads. */
      unsigned _initflag = STACK_SIZE_PARAM_IS_A_RESERVATION;
      int _gate_this = (g_gate_on > 0 && entry >= 0x10000 && entry < 0x10000000);
@@ -78780,7 +78882,7 @@ index fb3906ae..33741e2f 100644
      t->host_thread = (HANDLE)_beginthreadex(NULL, 256u * 1024 * 1024,
                                    (unsigned (__stdcall*)(void*))ppu_host_thread_proc, t,
                                    _initflag, (unsigned*)&t->host_tid);
-@@ -450,7 +528,7 @@ int64_t sys_ppu_thread_create(ppu_context* ctx)
+@@ -450,7 +529,7 @@ int64_t sys_ppu_thread_create(ppu_context* ctx)
          table_unlock();
          return (int64_t)(int32_t)CELL_EAGAIN;
      }
@@ -78789,7 +78891,7 @@ index fb3906ae..33741e2f 100644
      /* The guest's top priorities (0 is highest, 3071 lowest) are its audio and
       * I/O pollers. At normal host priority they wake late under a busy frame:
       * The Simpsons Arcade Game's music thread (prio 0) polls the audio read
-@@ -502,6 +580,62 @@ int64_t sys_ppu_thread_create(ppu_context* ctx)
+@@ -502,6 +581,62 @@ int64_t sys_ppu_thread_create(ppu_context* ctx)
      return CELL_OK;
  }
  
@@ -78852,7 +78954,7 @@ index fb3906ae..33741e2f 100644
  /* ---------------------------------------------------------------------------
   * sys_ppu_thread_exit
   *
-@@ -532,13 +666,14 @@ int64_t sys_ppu_thread_exit(ppu_context* ctx)
+@@ -532,13 +667,14 @@ int64_t sys_ppu_thread_exit(ppu_context* ctx)
          pthread_cond_signal(&t->finish_cond);
          pthread_mutex_unlock(&t->finish_mutex);
  #endif
@@ -78868,7 +78970,7 @@ index fb3906ae..33741e2f 100644
          if (allow < 0) allow = getenv("PS3_NO_THREAD_EXIT_UNWIND") ? 0 : 1;
          if (allow && s_exit_armed) { s_exit_armed = 0; longjmp(s_exit_jmp, 1); }
      }
-@@ -555,7 +690,7 @@ int64_t sys_ppu_thread_join(ppu_context* ctx)
+@@ -555,7 +691,7 @@ int64_t sys_ppu_thread_join(ppu_context* ctx)
  {
      uint64_t tid          = LV2_ARG_U64(ctx, 0);
      uint32_t status_addr  = LV2_ARG_PTR(ctx, 1);
@@ -78877,7 +78979,7 @@ index fb3906ae..33741e2f 100644
  
      table_lock();
      ppu_thread_info* t = find_thread(tid);
-@@ -704,7 +839,7 @@ int64_t sys_ppu_thread_yield(ppu_context* ctx)
+@@ -704,7 +840,7 @@ int64_t sys_ppu_thread_yield(ppu_context* ctx)
       * derivation is wrong or the struct is never initialised. Read r30 out of
       * the live context instead of deriving it: no TOC arithmetic, no
       * assumption about which callback is running. */
@@ -78886,7 +78988,7 @@ index fb3906ae..33741e2f 100644
        if (sw < 0) sw = getenv("PS1_SPINWAIT") ? 1 : 0;
        if (sw) {
            static unsigned long n;
-@@ -734,7 +869,7 @@ int64_t sys_ppu_thread_yield(ppu_context* ctx)
+@@ -734,7 +870,7 @@ int64_t sys_ppu_thread_yield(ppu_context* ctx)
       * emulator retires over a billion R3000 instructions while emitting no GP0
       * drawing commands, and nothing else distinguishes "running the game" from
       * "spinning in a wait loop". */
@@ -78895,7 +78997,7 @@ index fb3906ae..33741e2f 100644
        if (pc_on < 0) pc_on = getenv("PS1_R3000_PC") ? 1 : 0;
        if (pc_on) {
            const uint32_t lr = (uint32_t)ctx->lr;
-@@ -875,7 +1010,7 @@ int64_t sys_ppu_thread_yield(ppu_context* ctx)
+@@ -875,7 +1011,7 @@ int64_t sys_ppu_thread_yield(ppu_context* ctx)
                   * forever; if it changes, the input is moving and the fault is
                   * in the extraction or the table lookup. Sampling at yields is
                   * enough because this window already takes 15,213 of them. */
@@ -78904,7 +79006,7 @@ index fb3906ae..33741e2f 100644
                    if (lw == -2) { const char* e = getenv("PS1_LOOPWATCH");
                                    lw = e ? 1 : 0;
                                    lwb = e ? (uint32_t)strtoul(e, 0, 16) : 0u; }
-@@ -914,7 +1049,7 @@ int64_t sys_ppu_thread_yield(ppu_context* ctx)
+@@ -914,7 +1050,7 @@ int64_t sys_ppu_thread_yield(ppu_context* ctx)
                 * This measures it instead: a flag per 64-byte bucket across the
                 * BIOS, reported once, so "CdInit was entered" becomes an
                 * observation rather than a deduction. */
@@ -78913,7 +79015,7 @@ index fb3906ae..33741e2f 100644
                  if (cen < 0) cen = getenv("PS1_PC_CENSUS") ? 1 : 0;
                  if (cen) {
                      /* 0xBFC00000..0xBFC80000 in 64-byte buckets = 8192 flags */
-@@ -1277,6 +1412,79 @@ int64_t sys_ppu_thread_get_stack_information(ppu_context* ctx)
+@@ -1277,6 +1413,79 @@ int64_t sys_ppu_thread_get_stack_information(ppu_context* ctx)
  /* ---------------------------------------------------------------------------
   * Registration
   * -----------------------------------------------------------------------*/
@@ -78993,7 +79095,7 @@ index fb3906ae..33741e2f 100644
  void sys_ppu_thread_init(lv2_syscall_table* tbl)
  {
      /* Initialize stack allocator */
-@@ -1284,6 +1492,13 @@ void sys_ppu_thread_init(lv2_syscall_table* tbl)
+@@ -1284,6 +1493,13 @@ void sys_ppu_thread_init(lv2_syscall_table* tbl)
  
      /* Clear thread table */
      memset(g_ppu_threads, 0, sizeof(g_ppu_threads));
@@ -79007,7 +79109,7 @@ index fb3906ae..33741e2f 100644
  
  #ifdef _WIN32
      if (!s_table_lock_init) {
-@@ -1292,7 +1507,8 @@ void sys_ppu_thread_init(lv2_syscall_table* tbl)
+@@ -1292,7 +1508,8 @@ void sys_ppu_thread_init(lv2_syscall_table* tbl)
      }
  #endif
  

@@ -60,6 +60,8 @@ extern "C" PPU_THREAD_LOCAL ppu_context* g_active_ctx;
 /* main.cpp, beside the log pump. */
 extern "C" void port_log_drain_for_crash(void);
 extern "C" int port_log_raw_stderr(void);
+/* win32_compat.c in the toolkit: this thread's alternate signal stack. */
+extern "C" void ps3_signal_altstack_thread(void);
 
 namespace {
 
@@ -208,6 +210,12 @@ void crash_handler(int sig, siginfo_t* si, void* uctx)
         pc = (uintptr_t)uc->uc_mcontext.gregs[REG_RIP];
         puts_(o, "\n[crash] host pc "); hex(o, pc); guest_of(o, pc);
         puts_(o, " sp "); hex(o, (uintptr_t)uc->uc_mcontext.gregs[REG_RSP]);
+        /* A fault just below the stack pointer: the stack ran out (deep or
+         * runaway recursion); the backtrace shows its innermost frames. */
+        if (si && si->si_code > 0 && sig == SIGSEGV) {
+            const uintptr_t fa = (uintptr_t)si->si_addr, sp = (uintptr_t)uc->uc_mcontext.gregs[REG_RSP];
+            if (fa < sp + 4096 && sp - fa < (1u << 20)) puts_(o, "\n[crash] STACK OVERFLOW: the fault is at the stack pointer");
+        }
     }
 #endif
     puts_(o, "\n[crash] binary "); puts_(o, s_exe); puts_(o, " mtime "); dec(o, s_exe_mtime);
@@ -286,6 +294,11 @@ extern "C" void port_crash_report_install(void)
     sa.sa_sigaction = crash_handler;
     sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
     sigemptyset(&sa.sa_mask);
+    /* SA_ONSTACK needs a stack to go to: without one a stack overflow kills
+     * the process with no report (docs/AUTOPLAY_FINDINGS.md 2). This thread
+     * here; every thread the runtime makes gets its own at its start
+     * (CreateThread's trampoline, ppu_host_thread_proc). */
+    ps3_signal_altstack_thread();
     for (int s : k_sigs) sigaction(s, &sa, &s_prev[s]);
 }
 
