@@ -37,7 +37,8 @@
     X(vkCreateDescriptorPool) X(vkDestroyDescriptorPool) X(vkAllocateDescriptorSets) \
     X(vkUpdateDescriptorSets) X(vkCmdPipelineBarrier) X(vkCmdCopyImage) X(vkCmdBlitImage) \
     X(vkCmdBindPipeline) X(vkCmdBindDescriptorSets) X(vkCmdDispatch) X(vkCmdPushConstants) \
-    X(vkCmdFillBuffer) X(vkDeviceWaitIdle)
+    X(vkCmdFillBuffer) X(vkDeviceWaitIdle) X(vkCreateQueryPool) X(vkDestroyQueryPool) \
+    X(vkCmdResetQueryPool) X(vkCmdWriteTimestamp) X(vkGetQueryPoolResults)
 #define UPS_DECL(n) static PFN_##n p##n;
 UPS_VK_FNS(UPS_DECL)
 static PFN_vkGetPhysicalDeviceMemoryProperties pvkGetPhysicalDeviceMemoryProperties;
@@ -53,6 +54,8 @@ typedef struct {
     VkDescriptorSet mv_set, dbg_set, hud_set;
     ups_vbuf ubo, stats;
     int stats_pending;
+    VkQueryPool qp;               /* two timestamps around the mod's passes */
+    int stamped;
 } ups_slot;
 
 static struct {
@@ -244,7 +247,10 @@ static void ups_vk_teardown(void)
     if (!V.dev.device) return;
     if (V.be && V.be_ok) V.be->destroy();
     V.be_ok = 0;
-    for (uint32_t i = 0; i < UPS_SLOTS; i++) { ups_buf_free(&V.slot[i].ubo); ups_buf_free(&V.slot[i].stats); }
+    for (uint32_t i = 0; i < UPS_SLOTS; i++) {
+        if (V.slot[i].qp) pvkDestroyQueryPool(V.dev.device, V.slot[i].qp, NULL);
+        ups_buf_free(&V.slot[i].ubo); ups_buf_free(&V.slot[i].stats);
+    }
     ups_img_free(&V.zcopy); ups_img_free(&V.color[0]); ups_img_free(&V.color[1]);
     ups_img_free(&V.mv); ups_img_free(&V.denc); ups_img_free(&V.out);
     ups_img_free(&V.post); ups_img_free(&V.fin);
@@ -315,6 +321,9 @@ static int ups_vk_init(const rsx_ups_vk_ctx* c)
         VkDescriptorSet s[3];
         VkDescriptorSetAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
                                            .descriptorPool = V.pool, .descriptorSetCount = 3, .pSetLayouts = l };
+        VkQueryPoolCreateInfo qi = { .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+                                     .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2 };
+        if (pvkCreateQueryPool(V.dev.device, &qi, NULL, &V.slot[i].qp) != VK_SUCCESS) V.slot[i].qp = VK_NULL_HANDLE;
         if (pvkAllocateDescriptorSets(V.dev.device, &ai, s) != VK_SUCCESS ||
             ups_buf(&V.slot[i].ubo, 256, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT) ||
             ups_buf(&V.slot[i].stats, 64, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT))
@@ -375,8 +384,27 @@ static VkImageMemoryBarrier ups_to_general(const ups_vimg* m, VkImageAspectFlags
 }
 
 /* What the slot's last use left in its stats buffer (that use has completed). */
+/* PS3RECOMP_VK_GPUPROF=1: the mod's GPU time, averaged over 300 frames. */
+static double s_gpu_ms; static uint32_t s_gpu_n; static float s_ts_period; static int s_gpuprof = -1;
+static void ups_collect_time(ups_slot* sl)
+{
+    if (!sl->stamped || !sl->qp) return;
+    sl->stamped = 0;
+    uint64_t ts[2];
+    if (pvkGetQueryPoolResults(V.dev.device, sl->qp, 0, 2, sizeof ts, ts, sizeof ts[0], VK_QUERY_RESULT_64_BIT) != VK_SUCCESS ||
+        ts[1] < ts[0]) return;
+    s_gpu_ms += (double)(ts[1] - ts[0]) * s_ts_period / 1e6;
+    if (++s_gpu_n == 300u) {
+        fprintf(stderr, "[vk-gpuprof] upscaler mod (%s): %.3f ms/frame\n",
+                g_ups_cfg.debug >= UPS_DBG_MV && g_ups_cfg.debug <= UPS_DBG_DEPTH ? "debug view" : V.be ? V.be->name : "?",
+                s_gpu_ms / 300.0);
+        s_gpu_ms = 0.0; s_gpu_n = 0;
+    }
+}
+
 static void ups_collect(ups_slot* sl)
 {
+    ups_collect_time(sl);
     if (!sl->stats_pending) return;
     sl->stats_pending = 0;
     const uint32_t* s = (const uint32_t*)sl->stats.ptr;
@@ -498,6 +526,18 @@ static int ups_vk_scale_frame(const rsx_ups_vk_ctx* c, rsx_ups_vk_out* out)
         V.post.fresh = V.fin.fresh = 0;
     }
     V.zcopy.fresh = col->fresh = V.mv.fresh = V.denc.fresh = V.out.fresh = prev->fresh = 0;
+    if (s_gpuprof < 0) {
+        const char* e = getenv("PS3RECOMP_VK_GPUPROF");
+        s_gpuprof = e && e[0] == '1';
+        VkPhysicalDeviceProperties pp;
+        pvkGetPhysicalDeviceProperties(V.dev.phys, &pp);
+        s_ts_period = pp.limits.timestampPeriod;
+    }
+    const int timed = s_gpuprof && sl->qp && s_ts_period > 0.0f;
+    if (timed) {
+        pvkCmdResetQueryPool(cb, sl->qp, 0, 2);
+        pvkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, sl->qp, 0);
+    }
     pvkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                           VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                           0, 0, NULL, 0, NULL, nib, ib);
@@ -651,6 +691,10 @@ static int ups_vk_scale_frame(const rsx_ups_vk_ctx* c, rsx_ups_vk_out* out)
     pvkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                           VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                           0, 0, NULL, 0, NULL, 1, &ob);
+    if (timed) {
+        pvkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, sl->qp, 1);
+        sl->stamped = 1;
+    }
     V.have_prev = 1;
     V.last_ok = 1;
     V.last = res;

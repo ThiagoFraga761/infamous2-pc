@@ -64,6 +64,7 @@ for v in "${VARIANTS[@]}"; do
         *) echo "unknown variant $v" >&2; continue ;;
     esac
     case $v in mv1|mv2|hud) mode=-s ;; *) mode=-x ;; esac
+    [ -n "${LOCK_MODE:-}" ] && mode=$LOCK_MODE   # -s: a picture comparison, not a frame-rate number
     wait_slot
     # flock re-enters this script for one variant; EXTRA_ENV adds variables to every run.
     export -f run_one wait_slot; export OUT WORK SRC TMAX TURN TURN_AT TURN_S SHOT_EVERY

@@ -229,6 +229,87 @@ void ups_set_render_size(uint32_t w, uint32_t h)
     __atomic_store_n(&s_render_h, h, __ATOMIC_RELAXED);
 }
 
+/* ---- the camera from the frame's own draws ---------------------------------
+ * The scene draws' vertex programs, run on the CPU for four unit positions
+ * (rsx_ups_draw.eval_pos), give each draw's object-to-clip matrix WVP as the
+ * GPU used it this very frame. For an object that did not move, WVP_prev *
+ * WVP_now^-1 is the camera's reprojection whatever its own matrix -- even
+ * camera-relative, the object's translation cancels out. Many draws give one
+ * candidate each; the moving ones (Cole, cars) disagree, so the candidate
+ * nearest all the others (the medoid, on a few test points) is the camera.
+ * Frame-synced by construction: no guest memory, no timing. */
+#define UPS_WVP_MAX 64
+typedef struct { uint64_t key; m4 m; } ups_wvp;
+static ups_wvp s_wvp[2][UPS_WVP_MAX];
+static uint32_t s_nwvp[2], s_wcur;
+static int s_cam_src_wvp = 1;
+
+static void ups_wvp_note(const rsx_ups_draw* d)
+{
+    ups_wvp* list = s_wvp[s_wcur];
+    uint32_t* n = &s_nwvp[s_wcur];
+    if (*n >= UPS_WVP_MAX || !d->eval_pos || !d->key) return;
+    for (uint32_t i = 0; i < *n; i++) if (list[i].key == d->key) return;
+    static const float in[5][4] = { { 0, 0, 0, 1 }, { 1, 0, 0, 1 }, { 0, 1, 0, 1 }, { 0, 0, 1, 1 }, { 1, 1, 1, 1 } };
+    float o[5][4];
+    for (int k = 0; k < 5; k++) if (!d->eval_pos(in[k], o[k])) return;
+    /* Linear in the position (no skinning, no morph): the fifth agrees. */
+    double mag = 0.0;
+    for (int r = 0; r < 4; r++) {
+        const double want = (double)o[1][r] + o[2][r] + o[3][r] - 2.0 * o[0][r];
+        const double err = fabs(want - o[4][r]);
+        mag += fabs(o[4][r]);
+        if (!(err <= 1e-3 * (fabs(want) + 1.0))) return;
+    }
+    if (!(mag > 0.0) || !isfinite(mag)) return;
+    ups_wvp* w = &list[(*n)++];
+    w->key = d->key;
+    for (int r = 0; r < 4; r++) {
+        for (int c = 0; c < 3; c++) w->m.m[c * 4 + r] = (double)o[c + 1][r] - o[0][r];
+        w->m.m[12 + r] = o[0][r];
+    }
+}
+
+/* This frame's reprojection from the draws both frames share; 0 when fewer
+ * than three agree to be compared. */
+static int ups_wvp_reproj(float out[16], uint32_t* used)
+{
+    const uint32_t cur = s_wcur, prev = cur ^ 1u;
+    static m4 cand[UPS_WVP_MAX];
+    static double pts[UPS_WVP_MAX][10];
+    static const double T[5][3] = { { -0.5, -0.5, 0.5 }, { 0.5, -0.5, 0.5 }, { 0.0, 0.0, 0.9 }, { -0.5, 0.5, 0.99 }, { 0.5, 0.5, 0.2 } };
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < s_nwvp[cur]; i++)
+        for (uint32_t j = 0; j < s_nwvp[prev]; j++) {
+            if (s_wvp[prev][j].key != s_wvp[cur][i].key) continue;
+            m4 inv;
+            if (!m4_inv(&s_wvp[cur][i].m, &inv)) break;
+            cand[n] = m4_mul(&s_wvp[prev][j].m, &inv);
+            int ok = 1;
+            for (int t = 0; t < 5 && ok; t++) {
+                double p[4];
+                for (int r = 0; r < 4; r++)
+                    p[r] = cand[n].m[r] * T[t][0] + cand[n].m[4 + r] * T[t][1] + cand[n].m[8 + r] * T[t][2] + cand[n].m[12 + r];
+                ok = p[3] > 1e-9 && isfinite(p[0]) && isfinite(p[1]);
+                if (ok) { pts[n][t * 2] = p[0] / p[3]; pts[n][t * 2 + 1] = p[1] / p[3]; }
+            }
+            if (ok) n++;
+            break;
+        }
+    *used = n;
+    if (n < 3) return 0;
+    uint32_t best = 0;
+    double best_d = 1e300;
+    for (uint32_t i = 0; i < n; i++) {
+        double sum = 0.0;
+        for (uint32_t j = 0; j < n; j++)
+            for (int k = 0; k < 10; k++) sum += fabs(pts[i][k] - pts[j][k]);
+        if (sum < best_d) { best_d = sum; best = i; }
+    }
+    for (int i = 0; i < 16; i++) out[i] = (float)cand[best].m[i];
+    return 1;
+}
+
 /* ---- the drain side: jitter and the scene of each frame -------------------- */
 #define UPS_CAND 8
 static struct {
@@ -242,6 +323,7 @@ static struct {
     float    cand_xf[UPS_CAND][8];
     uint32_t jittered;             /* draws given the jitter this frame */
     uint32_t draws;                /* every draw this frame */
+    uint64_t wvp_used;             /* draws matched across frames for the camera, for the log */
     uint32_t scene_draws;          /* draws that went to a candidate scene depth */
     int      snap_asked;           /* the HUD's snapshot was asked for this frame */
     uint32_t snap_surface, snap_tex;
@@ -294,7 +376,9 @@ static uint32_t ups_hud_start(const rsx_ups_draw* d)
                     d->depth_test, d->depth_write, d->samples_target, d->n_draw, d->clip_w, d->clip_h);
     }
     if (D.snap_asked || D.scene_draws < 16u || !disp || d->n_targets != 1) return 0;
-    if (d->depth_test || d->depth_write || d->samples_target) return 0;
+    /* Measured: the HUD's first draws (the power meter) write the scene's
+     * depth without testing it, so only the test rules a draw out. */
+    if (d->depth_test || d->samples_target) return 0;
     D.snap_asked = 1;
     D.snap_surface = d->color;
     return RSX_UPS_SNAPSHOT;
@@ -321,6 +405,7 @@ static uint32_t ups_draw(const rsx_ups_draw* d, float xf[8])
         D.cand_n[i]++;
     }
     D.scene_draws++;
+    if (s_cam_src_wvp && d->depth_write && (!D.jit_zeta || d->zeta == D.jit_zeta)) ups_wvp_note(d);
     /* Not the HUD's own 3D bits (the minimap, the meters): they test the
      * scene's depth but draw into the display buffer, where nothing is 3D. */
     if (d->zeta == D.jit_zeta && (D.jndc_x != 0.0f || D.jndc_y != 0.0f) && !ups_is_presented(d->color) &&
@@ -389,6 +474,21 @@ static void ups_present(uint32_t surface, uint32_t w, uint32_t h)
     } else {
         D.have_prev = 0;
     }
+    if (s_cam_src_wvp && f.scene) {
+        uint32_t used = 0;
+        float re[16];
+        if (ups_wvp_reproj(re, &used)) {
+            memcpy(f.reproj, re, sizeof re);
+            if (!f.has_cam) {   /* depth conversion still needs the CView's projection */
+                f.reset = 1;
+            }
+        } else if (s_cam_src_wvp == 2) {
+            f.has_cam = 0;
+        }
+        D.wvp_used += used;
+    }
+    s_wcur ^= 1u;
+    s_nwvp[s_wcur] = 0;
     if (f.scene && f.zeta != D.prev_zeta) f.reset = 1;
     D.prev_zeta = f.scene ? f.zeta : 0u;
     ups_frame_push(&f);
@@ -408,10 +508,11 @@ static void ups_present(uint32_t surface, uint32_t w, uint32_t h)
         D.log_jit += D.jittered;
         if (++D.log_frames == 600u) {
             fprintf(stderr, "[upscale] 600 frames: scene depth %u (%u draws at %ux%u), %.0f jittered draws a frame, "
-                    "camera %s, jitter (%.3f, %.3f), near %.3f far %.1f\n",
+                    "camera %s (%.1f draws matched a frame), jitter (%.3f, %.3f), near %.3f far %.1f\n",
                     f.zeta, best < UPS_CAND ? D.cand_n[best] : 0u, D.scene_w, D.scene_h,
-                    (double)D.log_jit / 600.0, f.has_cam ? "yes" : "no", f.jx, f.jy, f.near_z, f.far_z);
-            D.log_frames = 0; D.log_jit = 0;
+                    (double)D.log_jit / 600.0, f.has_cam ? "yes" : "no", (double)D.wvp_used / 600.0,
+                    f.jx, f.jy, f.near_z, f.far_z);
+            D.log_frames = 0; D.log_jit = 0; D.wvp_used = 0;
         }
     }
 
@@ -514,6 +615,8 @@ void upscale_mod_init(void)
     ups_view_axes(getenv("PS3RECOMP_TU_VIEW_AXES"));
     e = getenv("PS3RECOMP_TU_CAM_AT");
     s_cam_at_flip = !(e && !strcmp(e, "setfov"));
+    e = getenv("PS3RECOMP_TU_CAM_SRC");   /* wvp (default), cview, wvp_only */
+    s_cam_src_wvp = !(e && !strcmp(e, "cview")) + (e && !strcmp(e, "wvp_only"));
     e = getenv("PS3RECOMP_TU_CAM_TICKS");
     s_cam_ticks = e ? atoi(e) : 0;
     if (s_cam_ticks < 0 || s_cam_ticks > 3) s_cam_ticks = 0;
