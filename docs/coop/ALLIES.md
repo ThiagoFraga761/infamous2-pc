@@ -252,15 +252,75 @@ dicionário de animação) guarda índices de nó do rig do Cole (286 nomes) e, 
 
 Por isso o recurso fica **desligado por padrão** (P2 = Cole) e marcado experimental.
 
+### 7.1 Causa do congelamento (13/11) [medido + código]
+
+Com o jogo congelado (processo do teste, `/proc/<pid>/mem`):
+- O laço de `func_00314BC8` (r3 = `0xA26C80`) percorre listas de nós de update em
+  `0xA26C80 + 0xC610 + fase*0x14` (`+4` dados, `+8` contagem). O clone está lá como `clone+0xA0`
+  (vtable `0x8DDB90`: slot 2 = `CSo::vf33`, o update; slot 3 = `CStep::vf32`, a dependência).
+- `func_00315168` repete `vf2` até ele devolver 2. `CSo::vf33` (0x30B810) devolve o estado da
+  instância de modelo: `func_00032C50(obj+0x190)`, que com `inst+0x66C != 0` espera o job em
+  `0xA93900 + id*0x180` (`func_003707BC`). É exatamente o endereço em que o SPU 0 fica parado
+  (`ch-wait ... resv ea=0x00A93900`, `pc 0x161DC`). Ou seja: **o job de pose/animação do SPU
+  para o modelo do aliado nunca termina** e o laço de update espera para sempre.
+- Prova: com `PS3RECOMP_COOP_P2_BODY=anim` (o registro também leva o dicionário de animação do
+  aliado, `+0x24`) **não congela** (view2 sobe, 40..50 fps com outra instância rodando).
+  Conclusão: são os clipes do Cole aplicados ao rig de NPC (89 juntas) que derrubam o job.
+- Efeito colateral do `anim`: as skills do herói pedem clipes do Cole, que não existem no
+  dicionário do NPC; o Zeke aparece **em T-pose e não anda** (P2 moveu 46 cm num teste de 6 s).
+  Screenshot: `work/runs/coopui_zanim_031018/step11.png` (Zeke de jaqueta amarela em T-pose).
+
+Estado: `p2_char` não congela mais (padrão `anim`), mas o P2 aliado ainda não é jogável.
+
 ## 8. Próximos passos
 
-1. Ler `func_00314BC8`/`func_00315168` (quem é `r3`, que lista é percorrida, de onde vêm os
-   índices de pai) e logar, no tick do clone, a entrada que fecha o ciclo. Se forem índices de
-   nó do rig, mapear por nome (Cole -> aliado) nos objetos do contêiner do clone antes do
-   primeiro quadro.
-2. Testar kuo/nix (rigs de 275 e 285 nomes) para ver se o congelamento depende do total de
-   nomes do rig.
+1. Animação do aliado: descobrir por que o job do SPU (`jobmod_2025343b09d0`, espera mailbox em
+   `0x161DC`) trava com clipes do Cole num rig de 89 juntas (ligação de trilha por índice?
+   contagem de juntas no descritor do job?). Se for a contagem, um dicionário que remapeie as
+   trilhas do Cole para o rig do NPC resolveria; se não, sobra o caminho 3.
+2. Testar kuo/nix com `anim` (rigs de 275 e 285 nomes).
 3. Alternativa sem esse risco: caminho (b) só como visual — spawnar o proxy do aliado, desligar
    as táticas dele e copiar a pose do clone (escondido) com `CDoppelganger`/
    `TRIGGER_ANIMATION_FROM` (PUPPET_APPEARANCE.md).
 4. Aliados como IA (seção 6).
+
+## 9. Skins do Cole por jogador (13/11)
+
+### 9.1 Como o jogo aplica uma skin [código + medido]
+
+- A tabela é do `CHeroSite`: `siteData+0x98` (16 B por entrada: string do nome, id do arquivo
+  de proxy, id de texto, condição de desbloqueio), contagem em `+0x9C`, atual em `site+0xA8`.
+  Medido: `[0 cole_default 0x7A87] [1 cole_gold_amp 0x6940D] [2 cole_jbintro 0x109E6]
+  [3 cole_kessler 0x10A10]`; desbloqueio -1, 6, 5, 4.
+- `func_00158998` (o spawn do herói) pega o id do arquivo de `[site+0xA8]`; o arquivo vem do
+  pacote tipo 0xE `<nome>.xpp`, pedido por `func_00158E78` (`func_000AA8EC(0x9C0100, nome,
+  14, ...)`).
+- `SET_CURRENT_SKIN_AND_RELOAD` (0x4DA160 -> `func_00158A3C(site, idArquivo)`) grava o nome no
+  `CGameState` (0x9F7620, `func_00125260`), marca o save sujo e recarrega o mundo
+  (`func_0035E974(0xA26C80)`). `AVAILABLE_SKINS` só lista a skin cujo desbloqueio passa em
+  `func_00422AA0(0xABB170, id)`.
+
+### 9.2 Segunda skin em jogo: não carrega [testado]
+
+- Pedido do pacote `cole_kessler.xpp` (tipo 14) com o mundo rodando: fica em `+8 = 1`
+  (enfileirado) por 30 s. Com o flush síncrono do registro (`func_000AAD1C`, que o próprio
+  caminho da skin usa) **o jogo trava** (o flush espera para sempre). O jogo só mantém um
+  pacote de skin de herói (`HeroSlotPages`).
+- Pelo slot de personagem (pegando emprestado o nome de `crashed_chopper` na tabela de símbolos
+  `0x8D19A4`) o slot fica em estado 1 por 30 s também.
+- Por isso **P2 veste a skin do P1**; `p2_skin` diferente da carregada só gera um aviso no log.
+
+### 9.3 Skin do P1 [testado]
+
+`p1_skin` chama a troca do próprio jogo (`func_00158A3C`) uma vez, antes de criar o clone, e o
+P2 nasce com a mesma skin (o spawn do clone lê `[site+0xA8]`). Antes, confere o desbloqueio
+como o menu faz. No save de teste a Kessler está bloqueada (`unlock 4`) e o log diz
+`P1 skin cole_kessler is locked in this save`; sem o teste, o jogo recarregava e voltava para a
+`cole_default`. Não contornei o desbloqueio: são skins de DLC/pré-venda.
+
+### 9.4 Configuração
+
+`[mods] coop_characters = 1` liga tudo; `[coop] p1_skin`, `p2_skin`, `p2_char`; ou as variáveis
+`PS3RECOMP_COOP_P1_SKIN`, `PS3RECOMP_COOP_P2_SKIN`, `PS3RECOMP_COOP_P2_CHAR`,
+`PS3RECOMP_COOP_P2_BODY=anim|model|full`. Só existe com `-DINFAMOUS_COOP=ON`. Troca durante a
+sessão não foi feita.
