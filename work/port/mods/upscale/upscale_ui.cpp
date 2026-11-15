@@ -23,8 +23,10 @@ namespace {
 
 const char* const SEC = "mod.upscale";
 
-const char* const k_methods[] = { "fsr2", "dlss", "xess" };
-const char* const k_method_names[] = { "AMD FSR 2.2", "NVIDIA DLSS", "Intel XeSS" };
+/* In UPSCALE_M_* order (upscale_mod.h). */
+const char* const k_methods[] = { "fsr2", "fsr3", "fsr4", "dlss", "xess" };
+const char* const k_method_names[] = { "AMD FSR 2.2", "AMD FSR 3.1", "AMD FSR 4 (ML)", "NVIDIA DLSS", "Intel XeSS" };
+const int k_n_methods = UPSCALE_M_N;
 const char* const k_quality[] = { "native", "quality", "balanced", "performance", "ultra_performance" };
 const char* const k_quality_names[] = { "Nativo (só AA, 1x)", "Qualidade (1.5x)", "Equilibrado (1.7x)",
                                         "Desempenho (2x)", "Ultra desempenho (3x)" };
@@ -32,7 +34,7 @@ const char* const k_debug_names[] = { "Desligada", "Vetores de movimento", "Erro
                                       "Máscara do HUD" };
 
 struct Opts {
-    int method = 0;       /* index into k_methods */
+    int method = UPSCALE_M_FSR2;   /* index into k_methods */
     int quality = 1;      /* index into k_quality */
     int sharpness = 50;   /* percent */
     int debug = 0;
@@ -50,7 +52,7 @@ int find(const char* v, const char* const* list, int n, int def)
 Opts read()
 {
     Opts o;
-    o.method = find(port_mod_opt(SEC, "method"), k_methods, 3, 0);
+    o.method = find(port_mod_opt(SEC, "method"), k_methods, k_n_methods, UPSCALE_M_FSR2);
     o.quality = find(port_mod_opt(SEC, "quality"), k_quality, 5, 1);
     o.sharpness = port_mod_opt_int(SEC, "sharpness", 50, 0, 100);
     o.debug = port_mod_opt_int(SEC, "mv_debug", 0, 0, 4);
@@ -109,13 +111,14 @@ void upscale_mod_ui(port_settings& s, void (*save)())
     Opts o = read();
     bool changed = false;
     ImGui::BeginDisabled(!enabled);
-    /* What can be picked: built in, and not known to fail here. */
-    const int built[3] = { caps.built_fsr2, caps.built_dlss, caps.built_xess };
-    const int runs[3] = { caps.run_fsr2, caps.run_dlss, caps.run_xess };
+    /* What can be picked: built in, and not known to fail here. A method that
+     * cannot run falls back on its own at start (FSR 3.1, else FSR 2.2). */
+    const int* built = caps.built;
+    const int* runs = caps.run;
     if (ImGui::BeginCombo("Método##ups", k_method_names[o.method])) {
-        for (int i = 0; i < 3; i++) {
-            char label[160];
-            const char* why = i == 1 ? caps.why_dlss : i == 2 ? caps.why_xess : "";
+        for (int i = 0; i < k_n_methods; i++) {
+            char label[200];
+            const char* why = caps.why[i];
             snprintf(label, sizeof label, "%s%s%s%s", k_method_names[i],
                      !built[i] ? " (não incluído nesta build)" : runs[i] == 0 ? " (indisponível: " : "",
                      built[i] && runs[i] == 0 ? why : "", built[i] && runs[i] == 0 ? ")" : "");

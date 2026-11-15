@@ -770,7 +770,7 @@ static const rsx_upscale_hooks k_hooks = {
     .depth_kept = ups_depth_kept,
 };
 
-static const char* const k_method_names[UPS_N_METHODS] = { "none", "fsr2", "dlss", "xess" };
+static const char* const k_method_names[UPS_N_METHODS] = { "none", "fsr2", "fsr3", "fsr4", "dlss", "xess" };
 static const struct { const char* name; float ratio; } k_quality[] = {
     { "native", 1.0f }, { "quality", 1.5f }, { "balanced", 1.7f },
     { "performance", 2.0f }, { "ultra_performance", 3.0f },

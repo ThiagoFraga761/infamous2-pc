@@ -24,10 +24,11 @@ void upscale_mod_init(void);
 
 /* What the UI shows: which upscalers this build and this machine can run.
  * Filled once the device exists; before that, what was compiled in. */
+enum { UPSCALE_M_FSR2, UPSCALE_M_FSR3, UPSCALE_M_FSR4, UPSCALE_M_DLSS, UPSCALE_M_XESS, UPSCALE_M_N };
 typedef struct upscale_mod_caps {
-    int built_fsr2, built_dlss, built_xess;
-    int run_fsr2, run_dlss, run_xess;   /* -1 not known yet, 0 no, 1 yes */
-    char why_dlss[96], why_xess[96];
+    int  built[UPSCALE_M_N];
+    int  run[UPSCALE_M_N];        /* -1 not known yet, 0 no, 1 yes */
+    char why[UPSCALE_M_N][96];    /* when it cannot run */
 } upscale_mod_caps;
 void upscale_mod_get_caps(upscale_mod_caps* out);
 

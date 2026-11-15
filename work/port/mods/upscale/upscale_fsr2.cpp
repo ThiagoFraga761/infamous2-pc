@@ -201,7 +201,8 @@ static int fsr2_dispatch(const ups_dispatch* p)
     dd.output = fsr2_res(p->output, L"FSR2_OutputUpscaledColor", FFX_RESOURCE_STATE_UNORDERED_ACCESS);
     dd.exposure = ffxGetTextureResourceVK(&s_f.ctx, VK_NULL_HANDLE, VK_NULL_HANDLE, 1, 1, VK_FORMAT_UNDEFINED,
                                           L"FSR2_InputExposure", FFX_RESOURCE_STATE_GENERIC_READ);
-    dd.reactive = ffxGetTextureResourceVK(&s_f.ctx, VK_NULL_HANDLE, VK_NULL_HANDLE, 1, 1, VK_FORMAT_UNDEFINED,
+    dd.reactive = p->reactive.image ? fsr2_res(p->reactive, L"FSR2_InputReactiveMap", FFX_RESOURCE_STATE_GENERIC_READ)
+                : ffxGetTextureResourceVK(&s_f.ctx, VK_NULL_HANDLE, VK_NULL_HANDLE, 1, 1, VK_FORMAT_UNDEFINED,
                                           L"FSR2_EmptyInputReactiveMap", FFX_RESOURCE_STATE_GENERIC_READ);
     dd.transparencyAndComposition = ffxGetTextureResourceVK(&s_f.ctx, VK_NULL_HANDLE, VK_NULL_HANDLE, 1, 1,
                                           VK_FORMAT_UNDEFINED, L"FSR2_EmptyTransparencyAndCompositionMap",

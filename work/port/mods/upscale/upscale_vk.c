@@ -72,7 +72,7 @@ static struct {
     VkPipelineLayout hud_pl;
     VkDescriptorPool pool;
     ups_slot slot[UPS_SLOTS];
-    ups_vimg zcopy, color[2], mv, denc, out;
+    ups_vimg zcopy, color[2], mv, denc, out, react;
     ups_vimg zkeep;               /* the scene's depth kept at its clear (R32F), when the frame has it */
     ups_vimg post, fin;           /* with a HUD: the frame as presented, and the result with the HUD over */
     ups_vimg* last;               /* what the last frame handed the chain */
@@ -92,7 +92,7 @@ static struct {
     unsigned long frames, scaled;
 } V;
 
-static upscale_mod_caps s_caps = { .run_fsr2 = -1, .run_dlss = -1, .run_xess = -1 };
+static upscale_mod_caps s_caps = { .run = { -1, -1, -1, -1, -1 } };
 
 #ifdef _WIN32
 #include <windows.h>
@@ -116,6 +116,8 @@ static const ups_backend* ups_backend_for(int method)
 {
     switch (method) {
     case UPS_FSR2: return &ups_backend_fsr2;
+    case UPS_FSR3: return &ups_backend_fsr3;
+    case UPS_FSR4: return &ups_backend_fsr4;
     case UPS_DLSS: return &ups_backend_dlss;
     case UPS_XESS: return &ups_backend_xess;
     default: return NULL;
@@ -138,6 +140,8 @@ void ups_vk_device_setup(rsx_ups_vk_setup* s)
      * format-less output. Core features, present on every desktop GPU. */
     want->shaderStorageImageExtendedFormats = have->shaderStorageImageExtendedFormats;
     want->shaderStorageImageWriteWithoutFormat = have->shaderStorageImageWriteWithoutFormat;
+    /* FSR 3.1's passes read images declared without a format. */
+    want->shaderStorageImageReadWithoutFormat = have->shaderStorageImageReadWithoutFormat;
     if (!have->shaderStorageImageExtendedFormats || !have->shaderStorageImageWriteWithoutFormat)
         fprintf(stderr, "[upscale] the device lacks %s%s: no motion vectors or FSR 2\n",
                 have->shaderStorageImageExtendedFormats ? "" : "shaderStorageImageExtendedFormats ",
@@ -254,7 +258,7 @@ static void ups_vk_teardown(void)
         ups_buf_free(&V.slot[i].ubo); ups_buf_free(&V.slot[i].stats);
     }
     ups_img_free(&V.zcopy); ups_img_free(&V.zkeep); ups_img_free(&V.color[0]); ups_img_free(&V.color[1]);
-    ups_img_free(&V.mv); ups_img_free(&V.denc); ups_img_free(&V.out);
+    ups_img_free(&V.mv); ups_img_free(&V.denc); ups_img_free(&V.out); ups_img_free(&V.react);
     ups_img_free(&V.post); ups_img_free(&V.fin);
     VkDevice d = V.dev.device;
     if (V.mv_pipe) pvkDestroyPipeline(d, V.mv_pipe, NULL);
@@ -300,7 +304,7 @@ static int ups_vk_init(const rsx_ups_vk_ctx* c)
     }
     const VkDescriptorType mv_t[6] = { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
                                        VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-                                       VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE };
+                                       VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE };
     const VkDescriptorType dbg_t[6] = { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
                                         VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
                                         VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER };
@@ -314,7 +318,7 @@ static int ups_vk_init(const rsx_ups_vk_ctx* c)
         return -1;
     }
     const VkDescriptorPoolSize ps[4] = {
-        { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 10u * UPS_SLOTS }, { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 4u * UPS_SLOTS },
+        { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 10u * UPS_SLOTS }, { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 6u * UPS_SLOTS },
         { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, UPS_SLOTS }, { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, UPS_SLOTS } };
     VkDescriptorPoolCreateInfo pci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
                                        .maxSets = 3u * UPS_SLOTS, .poolSizeCount = 4, .pPoolSizes = ps };
@@ -339,12 +343,14 @@ static int ups_vk_init(const rsx_ups_vk_ctx* c)
         const ups_backend* b = ups_backend_for(m);
         char why[96] = "";
         const int ok = b && b->probe && b->probe(&V.dev, why);
-        if (m == UPS_FSR2) s_caps.run_fsr2 = ok;
-        if (m == UPS_DLSS) { s_caps.run_dlss = ok; snprintf(s_caps.why_dlss, sizeof s_caps.why_dlss, "%s", why); }
-        if (m == UPS_XESS) { s_caps.run_xess = ok; snprintf(s_caps.why_xess, sizeof s_caps.why_xess, "%s", why); }
-        if (b == V.be && !ok) {
-            fprintf(stderr, "[upscale] %s cannot run here (%s): FSR 2 instead\n", b->name, why[0] ? why : "unavailable");
-            V.be = &ups_backend_fsr2;
+        s_caps.run[m - 1] = ok;
+        snprintf(s_caps.why[m - 1], sizeof s_caps.why[m - 1], "%s", ok ? "" : why);
+        if (b && b == V.be && !ok) {
+            /* The best one that runs: FSR 3.1, else FSR 2.2 (both built in). */
+            const ups_backend* fb = ups_backend_fsr3.probe(&V.dev, why) ? &ups_backend_fsr3 : &ups_backend_fsr2;
+            fprintf(stderr, "[upscale] %s cannot run here (%s): %s instead\n", b->name,
+                    s_caps.why[m - 1][0] ? s_caps.why[m - 1] : "unavailable", fb->name);
+            V.be = fb;
         }
     }
     V.ok = 1;
@@ -476,6 +482,8 @@ static int ups_vk_scale_frame(const rsx_ups_vk_ctx* c, rsx_ups_vk_out* out)
     remade |= r;
     if ((r = ups_mkimg(&V.denc, VK_FORMAT_R32_SFLOAT, sw, sh, rw_use, VK_IMAGE_ASPECT_COLOR_BIT)) < 0) goto fail;
     remade |= r;
+    if ((r = ups_mkimg(&V.react, VK_FORMAT_R8_UNORM, sw, sh, rw_use, VK_IMAGE_ASPECT_COLOR_BIT)) < 0) goto fail;
+    remade |= r;
     if ((r = ups_mkimg(&V.out, VK_FORMAT_R8G8B8A8_UNORM, dw, dh, rw_use, VK_IMAGE_ASPECT_COLOR_BIT)) < 0) goto fail;
     remade |= r;
     /* The HUD's snapshot (upscale_mod.c ups_hud_start): the upscaler takes
@@ -526,12 +534,13 @@ static int ups_vk_scale_frame(const rsx_ups_vk_ctx* c, rsx_ups_vk_out* out)
     ups_vimg* prev = &V.color[V.cur ^ 1u];
 
     /* Everything submitted before (the frame, the last frame's reads of these). */
-    VkImageMemoryBarrier ib[10];
+    VkImageMemoryBarrier ib[12];
     uint32_t nib = 0;
     ib[nib++] = ups_to_general(&V.zcopy, (VkImageAspectFlags)zd.aspect, 1);
     ib[nib++] = ups_to_general(col, VK_IMAGE_ASPECT_COLOR_BIT, 1);
     ib[nib++] = ups_to_general(&V.mv, VK_IMAGE_ASPECT_COLOR_BIT, 1);
     ib[nib++] = ups_to_general(&V.denc, VK_IMAGE_ASPECT_COLOR_BIT, 1);
+    ib[nib++] = ups_to_general(&V.react, VK_IMAGE_ASPECT_COLOR_BIT, 1);
     ib[nib++] = ups_to_general(&V.out, VK_IMAGE_ASPECT_COLOR_BIT, 0);
     if (prev->fresh) ib[nib++] = ups_to_general(prev, VK_IMAGE_ASPECT_COLOR_BIT, 1);
     if (has_zk) { ib[nib++] = ups_to_general(&V.zkeep, VK_IMAGE_ASPECT_COLOR_BIT, 1); V.zkeep.fresh = 0; }
@@ -540,7 +549,7 @@ static int ups_vk_scale_frame(const rsx_ups_vk_ctx* c, rsx_ups_vk_out* out)
         ib[nib++] = ups_to_general(&V.fin, VK_IMAGE_ASPECT_COLOR_BIT, 1);
         V.post.fresh = V.fin.fresh = 0;
     }
-    V.zcopy.fresh = col->fresh = V.mv.fresh = V.denc.fresh = V.out.fresh = prev->fresh = 0;
+    V.zcopy.fresh = col->fresh = V.mv.fresh = V.denc.fresh = V.out.fresh = prev->fresh = V.react.fresh = 0;
     if (s_gpuprof < 0) {
         const char* e = getenv("PS3RECOMP_VK_GPUPROF");
         s_gpuprof = e && e[0] == '1';
@@ -609,14 +618,14 @@ static int ups_vk_scale_frame(const rsx_ups_vk_ctx* c, rsx_ups_vk_out* out)
             { VK_NULL_HANDLE, V.denc.view, VK_IMAGE_LAYOUT_GENERAL },
             { VK_NULL_HANDLE, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL },
             { VK_NULL_HANDLE, V.zcopy.view, VK_IMAGE_LAYOUT_GENERAL },
-            { VK_NULL_HANDLE, V.zcopy.view, VK_IMAGE_LAYOUT_GENERAL } };
+            { VK_NULL_HANDLE, V.react.view, VK_IMAGE_LAYOUT_GENERAL } };
         VkDescriptorBufferInfo bi = { sl->ubo.buf, 0, UPS_UBO_BYTES };
         VkWriteDescriptorSet w[6];
         for (uint32_t i = 0; i < 6; i++)
             w[i] = (VkWriteDescriptorSet){ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sl->mv_set,
                                            .dstBinding = i, .descriptorCount = 1,
-                                           .descriptorType = i == 0 || i >= 4 ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
-                                                           : i < 3 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+                                           .descriptorType = i == 0 || i == 4 ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
+                                                           : i < 3 || i == 5 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
                                                                    : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
                                            .pImageInfo = i != 3 ? &ii[i] : NULL, .pBufferInfo = i == 3 ? &bi : NULL };
         pvkUpdateDescriptorSets(V.dev.device, 6, w, 0, NULL);
@@ -670,11 +679,15 @@ static int ups_vk_scale_frame(const rsx_ups_vk_ctx* c, rsx_ups_vk_out* out)
             sl->stats_pending = 1;
         }
     } else {
+        /* PS3RECOMP_TU_REACTIVE=0: no reactive mask (A/B). */
+        static int use_react = -1;
+        if (use_react < 0) { const char* e = getenv("PS3RECOMP_TU_REACTIVE"); use_react = !(e && e[0] == '0'); }
         const ups_dispatch d = {
             .cb = cb,
             .color = { col->img, col->view, col->fmt, col->w, col->h },
             .depth = { V.denc.img, V.denc.view, V.denc.fmt, V.denc.w, V.denc.h },
             .motion = { V.mv.img, V.mv.view, V.mv.fmt, V.mv.w, V.mv.h },
+            .reactive = { use_react ? V.react.img : VK_NULL_HANDLE, V.react.view, V.react.fmt, V.react.w, V.react.h },
             .output = { V.out.img, V.out.view, V.out.fmt, V.out.w, V.out.h },
             .render_w = sw, .render_h = sh,
             .jitter_x = f->jx, .jitter_y = f->jy * g_ups_cfg.jitter_sign,
@@ -763,11 +776,11 @@ int ups_vk_scale(const rsx_ups_vk_ctx* c, rsx_ups_vk_out* out)
 void upscale_mod_get_caps(upscale_mod_caps* out)
 {
     *out = s_caps;
-    out->built_fsr2 = 1;
+    out->built[UPSCALE_M_FSR2] = out->built[UPSCALE_M_FSR3] = out->built[UPSCALE_M_FSR4] = 1;
 #ifdef UPS_HAVE_DLSS
-    out->built_dlss = 1;
+    out->built[UPSCALE_M_DLSS] = 1;
 #endif
 #ifdef UPS_HAVE_XESS
-    out->built_xess = 1;
+    out->built[UPSCALE_M_XESS] = 1;
 #endif
 }

@@ -7,7 +7,7 @@ sub-pixel na projeção — e entrega isso ao **AMD FSR 2.2** (incluído, MIT), 
 repositório). Fica fora do port base (docs/MODS.md): sem o mod, ou com ele
 desligado, o renderer desenha exatamente o que desenhava.
 
-Estado em 13/11/2026 — o que está **medido** e o que é **código** vai marcado.
+Estado em 15/11/2026 (FSR 3.1 e A/B refeito) — o que está **medido** e o que é **código** vai marcado.
 
 | Peça | Estado |
 |---|---|
@@ -20,7 +20,8 @@ Estado em 13/11/2026 — o que está **medido** e o que é **código** vai marca
 | FSR 2.2 (SDK + passes geradas + shims) | **medido** offline na GPU: 34,36 dB contra 26,13 dB do bilinear (640×360 → 1280×720, 48 quadros com jitter); com o sinal do jitter invertido, 25,43 dB — a convenção do mod é a certa (`tests/run_fsr2_test.sh`) |
 | DLSS | compila com os headers do NGX (`-DUPS_HAVE_DLSS`); não roda nesta máquina (AMD): a sonda diz “not an NVIDIA GPU” |
 | XeSS | compila com os headers do XeSS SDK (`-DUPS_HAVE_XESS`); a Intel só distribui `libxess.dll` (Windows): no Linux a sonda diz que a biblioteca não existe |
-| FSR 3.1 / FSR 4 | não implementado (ver “Próximos passos”) |
+| FSR 3.1 | **medido** offline e no jogo (ver “FSR 3.1”): SDK 1.1.4 vendorizado (MIT), método `fsr3` |
+| FSR 4 | **NO-GO** (ver “FSR 4”): sem caminho nativo oficial; `fsr4` aparece na lista como indisponível e cai no FSR 3.1 |
 
 ## Ligar
 
@@ -31,7 +32,7 @@ Estado em 13/11/2026 — o que está **medido** e o que é **código** vai marca
 upscale = 1
 
 [mod.upscale]
-method = fsr2          ; fsr2, dlss, xess
+method = fsr2          ; fsr2, fsr3, fsr4 (indisponível, cai no fsr3), dlss, xess
 quality = quality      ; native (1x), quality (1.5x), balanced (1.7x), performance (2x), ultra_performance (3x)
 sharpness = 50         ; 0..100 (RCAS do FSR 2 / sharpness do DLSS)
 mv_debug = 0           ; 0 off, 1 vetores, 2 erro de reprojeção, 3 profundidade, 4 máscara do HUD
@@ -54,7 +55,9 @@ Se `PS3RECOMP_RES_SCALE_X/_Y` já estiverem no ambiente, o preset não mexe.
 | Variável | Efeito |
 |---|---|
 | `PS3RECOMP_MOD_UPSCALE=1` | instala os hooks do renderer (sem isso, nada do mod roda) |
-| `PS3RECOMP_TU=fsr2\|dlss\|xess\|none` | upscaler; `none` só faz sentido com o debug |
+| `PS3RECOMP_TU=fsr2\|fsr3\|fsr4\|dlss\|xess\|none` | upscaler; `none` só faz sentido com o debug; o que não roda cai em FSR 3.1, depois FSR 2.2 |
+| `PS3RECOMP_TU_REACTIVE=0` | sem máscara reativa do HUD (A/B) |
+| `PS3RECOMP_TU_FSR3_CHECK=1` / `_FSR3_DEBUG=1` | debug checking do SDK / visão de depuração do FSR 3.1 na saída |
 | `PS3RECOMP_TU_QUALITY=<preset>\|<fator>\|custom` | fator saída/render (`custom`: não mexe na escala) |
 | `PS3RECOMP_TU_OUTPUT_H=<linhas>` | altura da janela para o preset (o settings preenche) |
 | `PS3RECOMP_TU_SHARPNESS=0..1` | nitidez |
@@ -336,6 +339,81 @@ quadro é tratado como pareamento errado.
   verdade para malhas assim pediria comparar as posições do buffer entre
   quadros.
 
+## FSR 3.1 (método `fsr3`) e FSR 4
+
+**FSR 3.1.4** (`upscale_fsr3.cpp`): FidelityFX SDK 1.1.4 (`third_party/ffx_sdk`, MIT,
+só o componente do upscaler, o backend Vulkan e os headers das passes; sem DLL,
+sem binário — conferido, só fontes `.cpp/.h/.txt` e a `LICENSE.txt`). Mesmas
+entradas do FSR 2 (cor com jitter, profundidade, vetores de resolução baixa
+sem jitter) e a **máscara reativa do HUD**: o `upscale_mv.comp` grava 0,9 nos
+pixels onde o buffer de profundidade difere do clear (os do HUD) e 0 no resto
+(`PS3RECOMP_TU_REACTIVE=0` desliga; o FSR 2 recebe a mesma). Partículas e texto
+sem escrita de profundidade ficam de fora: não existe sinal barato para eles no
+stream. SPIR-V gerado por `shaders/gen_fsr3_spv.sh` (glslang, sem wave ops, sem
+FP16). Dois ajustes por causa do GCC: `alignas` zerado no `upscale_fsr3_compat.h`
+(o backend corta o array de contextos do scratch com alinhamento de 4 bytes mas o
+declara `alignas(32)`: SIGSEGV em `-O2`) e o `vkGetDeviceProcAddr` do SDK passa
+por um shim que esconde `VK_EXT_debug_utils`.
+
+| Medida (RX 9070 XT, RADV 26.2.5) | FSR 2.2 | FSR 3.1 |
+|---|---|---|
+| Offline 640×360 → 1280×720, 48 quadros (`run_fsr2_test.sh fsr2\|fsr3`), PSNR | 34,36 dB | 28,36 dB (16 quadros: 26,39; 150 quadros: 31,38) |
+| Offline, jitter y invertido | 25,43 dB | 23,12 dB |
+| Bilinear de um quadro (referência) | 26,13 dB | 26,13 dB |
+| GPU, 2560×1600 Qualidade (960 linhas de render), lock de performance | 0,53 ms | 3,05 ms (3 amostras; 1,47 ms em outra corrida com o jogo a 15 fps sob a camada de validação) |
+| fps médio estável, mesma corrida de A/B | 94,6 | 83,0 (base 93,5; FSR 1 73,5, ruidoso) |
+
+O FSR 3.1 reconstrói mais devagar a imagem parada do teste (acumula mais
+conservador) e custa ~6× o FSR 2 aqui (passes sem wave ops/FP16). Ambos batem o
+bilinear; o sinal do jitter está certo nos dois. O FSR 3.1 não é melhor que o
+FSR 2.2 nesta máquina: por isso o padrão do settings continua `fsr2`.
+
+**Validação Vulkan** (camada Khronos que vem no runtime do Steam, via
+`VK_LAYER_PATH` com um manifesto apontando para ela): o teste offline do FSR 3.1
+sai **sem nenhuma mensagem**; no jogo (`PS3RECOMP_TU=fsr3`, 2560×1600
+Qualidade, 420 s) sobram só `VUID-vkCmdCopyImage-aspect-06662` e
+`VUID-VkImageViewCreateInfo-image-04441`, de imagens criadas pelo backend do
+fork (`rsx_vulkan_backend.c`, textura com usage `SAMPLED|TRANSFER_DST` usada como
+origem de cópia), não do mod nem do SDK. A validação achou e corrigiu: layout
+de entrada errado nas imagens do FSR 3.1 (`COMPUTE_READ` → `GENERIC_READ`,
+que o backend trata como `GENERAL`), `VK_EXT_debug_utils` e o pool de
+descritores do mod (storage images 4 → 6 por slot: faltavam descritores).
+
+**A/B (15/11/2026, save fixo, 2560×1600, Qualidade)**:
+`docs/screenshots/upscalers/ab4_static_base_fsr1_fsr2_fsr3.jpg` (recorte 2×,
+quadros pareados pela imagem; o jogo não é determinístico, o personagem muda um
+pouco de pose) e `ab4_motion_base_fsr1_fsr2_fsr3_unmatched_views.jpg` (quadro 15000,
+no meio do giro rápido; **as quatro vistas não coincidem**: o tempo de carga
+muda de corrida para corrida e o giro cai em lugares diferentes, então só dá
+para olhar rastro/duplicação, não comparar detalhe). Sem rastro visível no
+FSR 2 nem no FSR 3.1; o FSR 1 serrilha como antes.
+
+**FSR 4: NO-GO.** (a) A AMD só publica o FSR 4 para Vulkan como DLLs Windows
+assinadas (`amd_fidelityfx_loader_vk.dll`, `amd_fidelityfx_upscaler_vk.dll`,
+FSR SDK 2.4 de 28/10/2026, upscaler 4.1.2), pensadas para o driver da AMD no
+Windows; não existe `.so` nem biblioteca Linux nativa que um programa Vulkan
+carregue como carrega o NGX. (b) “FSR 4.1” é real: SDK 2.2 (4.1, só RX 9000),
+2.3 (4.1.1, RX 7000), 2.4 (4.1.2, modelo FP8 na RX 9000, INT8 nas RX 6000/7000).
+(c) Nesta máquina o único runtime é o `amdxcffx64.dll` (PE do Windows) dentro das
+pastas do Proton (`Proton - Experimental/contrib`, `Proton Hotfix/contrib`, vários
+`compatdata/*/pfx/.../system32`); o Proton o carrega para jogos DX12 via
+vkd3d-proton. (d) O RADV 26.2.5 anuncia `VK_KHR_cooperative_matrix`,
+`VK_EXT_shader_float8` (`shaderFloat8CooperativeMatrix = true`),
+`VK_KHR_shader_bfloat16`, `VK_NV_cooperative_matrix2`: o hardware e o driver
+serviriam, mas rodar o modelo exigiria reimplementar o runtime com os pesos da
+AMD (é o que projetos da comunidade como `Astyyyyy/fsr4-vk` e
+`SemiRealProductions/FSR4-Vulkan-Bridge` fazem, com a licença binária da AMD
+que proíbe engenharia reversa). Carregar um `.so` desses ou copiar a DLL/pesos
+para o repositório está fora. `upscale_fsr4.c` fica como método que **responde
+“indisponível”** (“a AMD não publica FSR 4 para Linux nativo; só via Proton”) e
+cai no FSR 3.1; nada da AMD é carregado nem vai para o repositório. Reavaliar se
+a AMD publicar uma biblioteca Linux.
+Fontes: [FSR SDK 2.4](https://gpuopen.com/learn/amd-fsr-sdk-2-4-rx-6000-ryzen-apus/),
+[SDK 2.2](https://videocardz.com/newz/amd-releases-fsr-sdk-2-2-with-fsr-upscaling-4-1-and-fsr-ray-regeneration-1-1),
+[fsr4-vk](https://github.com/Astyyyyy/fsr4-vk),
+[FSR4-Vulkan-Bridge](https://github.com/SemiRealProductions/FSR4-Vulkan-Bridge),
+[issue MHGURecomp #141](https://github.com/morerokk/MHGURecomp/issues/141).
+
 ## Limitações conhecidas
 
 - **Objetos que se movem** (personagens, carros, partículas) ganham, por
@@ -348,20 +426,20 @@ quadro é tratado como pareamento errado.
 - O HUD passa pelo upscaler (não há “imagem sem HUD” no stream deste jogo):
   onde o HUD escreve profundidade ele recebe vetor zero; partes do HUD que não
   escrevem profundidade (textos, ícones) ficam com o vetor da cena atrás delas
-  e podem deixar rastro curto num giro. Uma máscara reativa para elas é um
-  próximo passo.
+  e podem deixar rastro curto num giro. A máscara reativa cobre só o que
+  escreve profundidade.
 - A profundidade guardada depende do jogo limpar o buffer da cena depois dos
   draws 3D (é o que o inFAMOUS 2 faz); sem esse clear o mod usa o buffer do
   present, como antes.
 
 ## Próximos passos
 
-1. Refazer o A/B parado (base × FSR 1 × FSR 2) e o de vetores por objeto com
-   a profundidade guardada e o HUD corrigido (`work/tests/upscale_ab.sh`).
-2. FSR 3.1 (SDK 1.1, mesma estrutura de backend) e FSR 4 — no Linux o FSR 4 não
-   tem caminho oficial (o da AMD é o `amdxcffx64.dll` do driver Windows).
+1. Refazer o de vetores por objeto com a profundidade guardada e o HUD corrigido
+   (`work/tests/upscale_ab.sh`); um A/B de movimento com vistas pareadas pede um
+   giro determinístico (hoje o tempo de carga muda o ponto do giro).
+2. FSR 3.1 mais barato (variante com wave ops/FP16 gerada pelo `FidelityFX_SC`).
 3. Vetores para malhas skinned na SPU (posições do buffer do quadro anterior);
-   máscara reativa para partículas/transparências.
+   máscara reativa para partículas/transparências (o HUD já tem).
 4. XeSS com a cadeia de features; DLSS testado numa RTX.
 
 ## Arquivos
@@ -372,7 +450,8 @@ quadro é tratado como pareamento errado.
 | `work/port/mods/upscale/upscale_mod.c` | câmera, jitter, cena do quadro, anel drain → Vulkan, preset |
 | `.../upscale_math.h` | matemática da câmera (compartilhada com o teste) |
 | `.../upscale_vk.c` | lado Vulkan: cópias, passes, debug, HUD, chamada do upscaler |
-| `.../upscale_fsr2.cpp`, `upscale_dlss.cpp`, `upscale_xess.c` | os três upscalers |
+| `.../upscale_fsr2.cpp`, `upscale_fsr3.cpp`, `upscale_fsr4.c`, `upscale_dlss.cpp`, `upscale_xess.c` | os upscalers (`fsr4` só responde “indisponível”) |
+| `.../third_party/ffx_sdk/` | FidelityFX SDK 1.1.4, subset do FSR 3.1 (MIT), `VERSION` |
 | `.../upscale_ui.cpp` | settings (`[mod.upscale]`) e o bloco da aba Mods |
 | `.../shaders/` | `upscale_mv/debug/hud.comp`, `gen_spv.sh`, SPIR-V gerado |
 | `.../third_party/fsr2/` | FidelityFX FSR 2.2.1 (MIT), versão em `VERSION` |

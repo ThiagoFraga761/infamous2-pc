@@ -1,4 +1,4 @@
-/* Offline test of the mod's FSR 2 path (upscale_fsr2.cpp: the vendored SDK,
+/* Offline test of the mod's FSR 2 / FSR 3.1 paths (argument: fsr2 or fsr3) (upscale_fsr2.cpp: the vendored SDK,
  * the generated passes and their resource tables, the instance-function
  * shims) on this machine's GPU. No game.
  *
@@ -13,7 +13,7 @@
  * is run too, and the log says which one reconstructs (the mod's convention
  * must be the better one).
  *
- *   sh run_fsr2_test.sh
+ *   sh run_fsr2_test.sh [fsr2|fsr3]
  */
 #define VK_NO_PROTOTYPES 1
 #include "../upscale_backend.h"
@@ -95,8 +95,10 @@ static void barrier(VkCommandBuffer cb, VkImage im, VkImageLayout from, VkImageL
     pvkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
 }
 
-int main()
+int main(int argc, char** argv)
 {
+    const ups_backend* B = argc > 1 && !strcmp(argv[1], "fsr3") ? &ups_backend_fsr3 : &ups_backend_fsr2;
+    printf("%s\n", B->name);
     void* lib = dlopen("libvulkan.so.1", RTLD_NOW);
     if (!lib) { fprintf(stderr, "no libvulkan\n"); return 2; }
     gipa = (PFN_vkGetInstanceProcAddr)dlsym(lib, "vkGetInstanceProcAddr");
@@ -116,6 +118,7 @@ int main()
     /* What the mod asks of the port's device (upscale_vk.c ups_vk_device_setup). */
     want.shaderStorageImageExtendedFormats = have.shaderStorageImageExtendedFormats;
     want.shaderStorageImageWriteWithoutFormat = have.shaderStorageImageWriteWithoutFormat;
+    want.shaderStorageImageReadWithoutFormat = have.shaderStorageImageReadWithoutFormat;
     uint32_t nq = 16, qf = 0; VkQueueFamilyProperties q[16];
     pvkGetPhysicalDeviceQueueFamilyProperties(phys, &nq, q);
     while (qf < nq && !(q[qf].queueFlags & VK_QUEUE_COMPUTE_BIT)) qf++;
@@ -173,9 +176,10 @@ int main()
     double results[2] = { 0, 0 };
     for (int sign = 0; sign < 2; sign++) {
         const float sy = sign ? -1.0f : 1.0f;
-        if (ups_backend_fsr2.create(&vd, DW, DH)) { printf("FAIL: context\n"); return 1; }
+        if (B->create(&vd, DW, DH)) { printf("FAIL: context\n"); return 1; }
         const uint32_t phases = ups_jitter_phases(2.0f);
-        for (uint32_t f = 0; f < 48; f++) {
+        const uint32_t nf = getenv("FSR_TEST_FRAMES") ? (uint32_t)atoi(getenv("FSR_TEST_FRAMES")) : 48u;
+        for (uint32_t f = 0; f < nf; f++) {
             const uint32_t i = f % phases + 1u;
             const float jx = ups_halton(i, 2u) - 0.5f, jy = ups_halton(i, 3u) - 0.5f;
             /* The draws were offset by (jx, jy) render pixels: pixel p shows the picture at p + 0.5 - j. */
@@ -198,8 +202,8 @@ int main()
             d.render_w = RW; d.render_h = RH; d.jitter_x = jx; d.jitter_y = jy * sy;
             d.mv_scale_x = (float)RW; d.mv_scale_y = (float)RH;
             d.near_z = 0.1f; d.far_z = 1000.0f; d.fov_y = 1.0f; d.sharpness = 0.0f; d.dt_ms = 16.7f; d.reset = f == 0;
-            if (ups_backend_fsr2.dispatch(&d)) { printf("FAIL: dispatch\n"); return 1; }
-            if (f == 47) {
+            if (B->dispatch(&d)) { printf("FAIL: dispatch\n"); return 1; }
+            if (f == nf - 1) {
                 barrier(cb, out.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
                 VkBufferImageCopy o = {}; o.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }; o.imageExtent = { DW, DH, 1 };
                 pvkCmdCopyImageToBuffer(cb, out.image, VK_IMAGE_LAYOUT_GENERAL, obuf, 1, &o);
@@ -212,16 +216,16 @@ int main()
         for (uint32_t k = 0; k < DW * DH; k++) for (int c = 0; c < 3; c++) got[k * 3 + c] = op[k * 4 + c] / 255.0f;
         double mean = 0; for (float v : got) mean += v; mean /= got.size();
         results[sign] = psnr(got);
-        printf("FSR 2, 48 frames, jitter y %s: %.2f dB (mean %.3f)\n", sign ? "flipped" : "as the mod hands it", results[sign], mean);
+        printf("%s, %u frames, jitter y %s: %.2f dB (mean %.3f)\n", B->name, nf, sign ? "flipped" : "as the mod hands it", results[sign], mean);
         if (!(mean > 0.2 && mean < 0.8)) { printf("FAIL: output is not the picture\n"); fails++; }
         if (sign == 0) {   /* a look at it */
             FILE* fo = fopen(getenv("FSR2_TEST_PPM") ? getenv("FSR2_TEST_PPM") : "/dev/null", "wb");
             if (fo) { fprintf(fo, "P6\n%u %u\n255\n", DW, DH); for (uint32_t k = 0; k < DW * DH; k++) fwrite(op + k * 4, 1, 3, fo); fclose(fo); }
         }
         pvkDeviceWaitIdle(dev);
-        ups_backend_fsr2.destroy();
+        B->destroy();
     }
-    if (!(results[0] > p_bil + 0.5)) { printf("FAIL: FSR 2 is not better than bilinear\n"); fails++; }
+    if (!(results[0] > p_bil + 0.5)) { printf("FAIL: %s is not better than bilinear\n", B->name); fails++; }
     if (!(results[0] >= results[1])) { printf("FAIL: the flipped jitter reconstructs better: the mod's sign is wrong\n"); fails++; }
     printf("%s\n", fails ? "FAILED" : "all passed");
     return fails ? 1 : 0;

@@ -147,10 +147,11 @@ int main(void)
     printf("GPU: %s\n", pp.deviceName);
     VkQueue queue; pvkGetDeviceQueue(dev, qf, 0, &queue);
 
-    VkImage zimg, mvimg, dimg; VkImageView zview, mvview, dview;
+    VkImage zimg, mvimg, dimg, rimg; VkImageView zview, mvview, dview, rview;
     image(&zimg, &zview, VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_DEPTH_BIT);
     image(&mvimg, &mvview, VK_FORMAT_R16G16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
     image(&dimg, &dview, VK_FORMAT_R32_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+    image(&rimg, &rview, VK_FORMAT_R8_UNORM, VK_IMAGE_USAGE_STORAGE_BIT, VK_IMAGE_ASPECT_COLOR_BIT);   /* the reactive mask: unchecked here */
     VkBuffer zbuf, mvbuf, dbuf, ubuf;
     float* zp = buffer(&zbuf, W * H * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
     uint16_t* mvp = buffer(&mvbuf, W * H * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
@@ -164,8 +165,8 @@ int main(void)
         { 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
         { 2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
         { 3, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
-        { 4, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },   /* the HUD's pre/post: unused here */
-        { 5, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL } };
+        { 4, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },   /* the HUD's depth: unused here */
+        { 5, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL } };
     VkDescriptorSetLayoutCreateInfo lci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 6, .pBindings = b };
     VkDescriptorSetLayout dsl; pvkCreateDescriptorSetLayout(dev, &lci, NULL, &dsl);
     VkPipelineLayoutCreateInfo plci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &dsl };
@@ -175,13 +176,13 @@ int main(void)
         .layout = pl };
     VkPipeline pipe;
     if (pvkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpi, NULL, &pipe)) { fprintf(stderr, "pipeline\n"); return 2; }
-    VkDescriptorPoolSize ps[3] = { { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 3 }, { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2 }, { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1 } };
+    VkDescriptorPoolSize ps[3] = { { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 2 }, { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 3 }, { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1 } };
     VkDescriptorPoolCreateInfo dpi = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1, .poolSizeCount = 3, .pPoolSizes = ps };
     VkDescriptorPool pool; pvkCreateDescriptorPool(dev, &dpi, NULL, &pool);
     VkDescriptorSetAllocateInfo dai = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = pool, .descriptorSetCount = 1, .pSetLayouts = &dsl };
     VkDescriptorSet set; pvkAllocateDescriptorSets(dev, &dai, &set);
     VkDescriptorImageInfo ii[6] = { { 0, zview, VK_IMAGE_LAYOUT_GENERAL }, { 0, mvview, VK_IMAGE_LAYOUT_GENERAL }, { 0, dview, VK_IMAGE_LAYOUT_GENERAL },
-                                    { 0, 0, VK_IMAGE_LAYOUT_GENERAL }, { 0, zview, VK_IMAGE_LAYOUT_GENERAL }, { 0, zview, VK_IMAGE_LAYOUT_GENERAL } };
+                                    { 0, 0, VK_IMAGE_LAYOUT_GENERAL }, { 0, zview, VK_IMAGE_LAYOUT_GENERAL }, { 0, rview, VK_IMAGE_LAYOUT_GENERAL } };
     VkDescriptorBufferInfo bi = { ubuf, 0, 2048 };
     VkWriteDescriptorSet wr[6];
     for (uint32_t i = 0; i < 6; i++)
@@ -265,13 +266,13 @@ int main(void)
         pvkAllocateCommandBuffers(dev, &cai, &cb);
         VkCommandBufferBeginInfo cbi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
         pvkBeginCommandBuffer(cb, &cbi);
-        VkImageMemoryBarrier ib[3];
-        const VkImage ims[3] = { zimg, mvimg, dimg };
-        for (int i = 0; i < 3; i++)
+        VkImageMemoryBarrier ib[4];
+        const VkImage ims[4] = { zimg, mvimg, dimg, rimg };
+        for (int i = 0; i < 4; i++)
             ib[i] = (VkImageMemoryBarrier){ .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
                 .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_GENERAL, .srcQueueFamilyIndex = ~0u, .dstQueueFamilyIndex = ~0u,
                 .image = ims[i], .subresourceRange = { i ? VK_IMAGE_ASPECT_COLOR_BIT : VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1 } };
-        pvkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, NULL, 0, NULL, 3, ib);
+        pvkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, NULL, 0, NULL, 4, ib);
         VkBufferImageCopy rc = { .imageSubresource = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1 }, .imageExtent = { W, H, 1 } };
         pvkCmdCopyBufferToImage(cb, zbuf, zimg, VK_IMAGE_LAYOUT_GENERAL, 1, &rc);
         VkMemoryBarrier mb = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,

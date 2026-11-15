@@ -36,7 +36,9 @@ layout(set = 0, binding = 3, std140) uniform Params {
 // meter, the minimap) -- those pixels are the HUD, which does not move with
 // the scene, so their motion is zero.
 layout(set = 0, binding = 4) uniform texture2D u_hudz;
-layout(set = 0, binding = 5) uniform texture2D u_unused;
+// The reactive mask the upscaler gets: the HUD's pixels (above) are drawn
+// fresh every frame, so the history is not to be trusted there.
+layout(set = 0, binding = 5, r8) writeonly uniform image2D o_reactive;
 
 void main()
 {
@@ -75,5 +77,6 @@ void main()
         enc = clamp(f * (vz - n) / (vz * (f - n)), 0.0, 1.0);
     }
     imageStore(o_mv, p, vec4(mv, 0.0, 0.0));
+    imageStore(o_reactive, p, vec4(hud ? 0.9 : 0.0));
     imageStore(o_depth, p, vec4(enc));
 }

@@ -123,7 +123,7 @@ if(INFAMOUS_MOD_UPSCALE AND PS3RECOMP_RSX_VULKAN)
     set(_ups "${PORT_DIR}/mods/upscale")
     set(_ups_ffx "${_ups}/third_party/fsr2/ffx_fsr2.cpp" "${_ups}/third_party/fsr2/vk/ffx_fsr2_vk.cpp")
     add_library(infamous_upscale STATIC
-        "${_ups}/upscale_mod.c" "${_ups}/upscale_vk.c" "${_ups}/upscale_xess.c"
+        "${_ups}/upscale_mod.c" "${_ups}/upscale_vk.c" "${_ups}/upscale_xess.c" "${_ups}/upscale_fsr4.c"
         "${_ups}/upscale_fsr2.cpp" "${_ups}/upscale_dlss.cpp" ${_ups_ffx})
     file(STRINGS "${PORT_DIR}/settings.h" _ups_api REGEX "port_mod_opt_set")
     if(_ups_api)
@@ -139,8 +139,18 @@ if(INFAMOUS_MOD_UPSCALE AND PS3RECOMP_RSX_VULKAN)
                  "${_ups}/third_party/fsr2" "${_ups}/third_party/fsr2/vk" "${_ups}/third_party/fsr2/vk/shaders")
     set_property(SOURCE ${_ups_ffx} "${_ups}/upscale_fsr2.cpp" APPEND PROPERTY COMPILE_OPTIONS
                  -include "${_ups}/upscale_fsr2_compat.h" -w)
+    set(_ups_sdk "${_ups}/third_party/ffx_sdk/sdk")
+    set(_ups_ffx3 "${_ups_sdk}/src/backends/vk/ffx_vk.cpp" "${_ups_sdk}/src/components/fsr3upscaler/ffx_fsr3upscaler.cpp"
+                  "${_ups_sdk}/src/shared/ffx_message.cpp" "${_ups_sdk}/src/shared/ffx_object_management.cpp"
+                  "${_ups_sdk}/src/shared/ffx_breadcrumbs_list.cpp")
+    target_sources(infamous_upscale PRIVATE ${_ups_ffx3} "${_ups}/upscale_fsr3.cpp")
+    set_property(SOURCE ${_ups_ffx3} "${_ups}/upscale_fsr3.cpp" APPEND PROPERTY INCLUDE_DIRECTORIES
+                 "${_ups_sdk}/include" "${_ups_sdk}/src/shared" "${_ups_sdk}/src/components"
+                 "${_ups_sdk}/src/backends/shared" "${_ups_sdk}/src/backends/vk")
+    set_property(SOURCE ${_ups_ffx3} "${_ups}/upscale_fsr3.cpp" APPEND PROPERTY COMPILE_OPTIONS
+                 -include "${_ups}/upscale_fsr3_compat.h" -w)
     set_property(SOURCE "${PORT_DIR}/main.cpp" APPEND PROPERTY COMPILE_DEFINITIONS INFAMOUS_MOD_UPSCALE=1)
-    message(STATUS "Upscaler mod:    ON (FSR 2.2)")
+    message(STATUS "Upscaler mod:    ON (FSR 2.2, FSR 3.1)")
 elseif(INFAMOUS_MOD_UPSCALE)
     message(STATUS "Upscaler mod:    off (needs -DPS3RECOMP_RSX_VULKAN=ON)")
 endif()

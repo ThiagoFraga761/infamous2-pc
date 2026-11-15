@@ -391,7 +391,7 @@ if(INFAMOUS_MOD_UPSCALE AND NOT PS3RECOMP_RSX_VULKAN)
 endif()
 if(INFAMOUS_MOD_UPSCALE)
     set(_ups "${CMAKE_CURRENT_SOURCE_DIR}/mods/upscale")
-    set(_ups_c "${_ups}/upscale_mod.c" "${_ups}/upscale_vk.c" "${_ups}/upscale_xess.c")
+    set(_ups_c "${_ups}/upscale_mod.c" "${_ups}/upscale_vk.c" "${_ups}/upscale_xess.c" "${_ups}/upscale_fsr4.c")
     set(_ups_cxx "${_ups}/upscale_fsr2.cpp" "${_ups}/upscale_dlss.cpp")
     # Its settings and Mods-tab block need the built-in mods' keys in settings.h
     # (port_mod_opt); without them the mod is switched by PS3RECOMP_MOD_UPSCALE alone.
@@ -409,7 +409,19 @@ if(INFAMOUS_MOD_UPSCALE)
                  "${_ups}/third_party/fsr2" "${_ups}/third_party/fsr2/vk" "${_ups}/third_party/fsr2/vk/shaders")
     set_property(SOURCE ${_ups_ffx} "${_ups}/upscale_fsr2.cpp" APPEND PROPERTY COMPILE_OPTIONS
                  -include "${_ups}/upscale_fsr2_compat.h" -w)
-    set(_ups_status "FSR 2.2")
+    # FSR 3.1 (FidelityFX SDK 1.1.4, vendored subset, MIT), same way: its
+    # Vulkan backend and component unedited, upscale_fsr3_compat.h first.
+    set(_ups_sdk "${_ups}/third_party/ffx_sdk/sdk")
+    set(_ups_ffx3 "${_ups_sdk}/src/backends/vk/ffx_vk.cpp" "${_ups_sdk}/src/components/fsr3upscaler/ffx_fsr3upscaler.cpp"
+                  "${_ups_sdk}/src/shared/ffx_message.cpp" "${_ups_sdk}/src/shared/ffx_object_management.cpp"
+                  "${_ups_sdk}/src/shared/ffx_breadcrumbs_list.cpp")
+    target_sources(${PROJECT_NAME} PRIVATE ${_ups_ffx3} "${_ups}/upscale_fsr3.cpp")
+    set_property(SOURCE ${_ups_ffx3} "${_ups}/upscale_fsr3.cpp" APPEND PROPERTY INCLUDE_DIRECTORIES
+                 "${_ups}" "${PS3RECOMP_VULKAN_INCLUDE_DIR}" "${_ups_sdk}/include" "${_ups_sdk}/src/shared"
+                 "${_ups_sdk}/src/components" "${_ups_sdk}/src/backends/shared" "${_ups_sdk}/src/backends/vk")
+    set_property(SOURCE ${_ups_ffx3} "${_ups}/upscale_fsr3.cpp" APPEND PROPERTY COMPILE_OPTIONS
+                 -include "${_ups}/upscale_fsr3_compat.h" -w)
+    set(_ups_status "FSR 2.2, FSR 3.1")
     if(INFAMOUS_UPSCALE_DLSS_SDK)
         set(_ngx_lib "${INFAMOUS_UPSCALE_DLSS_LIB}")
         if(NOT _ngx_lib)

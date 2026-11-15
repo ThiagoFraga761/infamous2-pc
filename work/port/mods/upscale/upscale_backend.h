@@ -32,6 +32,7 @@ typedef struct ups_img { VkImage image; VkImageView view; VkFormat format; uint3
 typedef struct ups_dispatch {
     VkCommandBuffer cb;
     ups_img color, depth, motion, output;
+    ups_img reactive;                /* optional (image 0: none): R8, 1 = do not trust the history here */
     uint32_t render_w, render_h;     /* the part of the inputs that holds the frame */
     float jitter_x, jitter_y;        /* render pixels, what the draws were offset by */
     float mv_scale_x, mv_scale_y;    /* motion * scale = pixels */
@@ -56,6 +57,8 @@ typedef struct ups_backend {
 } ups_backend;
 
 extern const ups_backend ups_backend_fsr2;   /* NULL-able through UPS_HAVE_* below */
+extern const ups_backend ups_backend_fsr3;
+extern const ups_backend ups_backend_fsr4;
 extern const ups_backend ups_backend_dlss;
 extern const ups_backend ups_backend_xess;
 

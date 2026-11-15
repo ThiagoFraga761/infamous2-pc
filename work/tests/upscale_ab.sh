@@ -8,7 +8,7 @@
 #
 # Variants: base (the player's chain, SMAA), fsr1q (FSR 1 + SMAA from the
 # quality preset's render size), fsr2n (FSR 2 at 1x, as AA), fsr2q (FSR 2
-# quality), fsr2p (FSR 2 performance), mv1 (vector view), mv2 (reprojection
+# quality), fsr2p (FSR 2 performance), fsr3n/fsr3q/fsr3p (FSR 3.1), fsr4 (falls back), mv1 (vector view), mv2 (reprojection
 # error view and its numbers in the log), hud (the HUD mask over FSR 2).
 # Results: work/runs/upscale_<time>/<variant>/ (game.log, post/*.ppm, fps.txt).
 #
@@ -65,6 +65,10 @@ for v in "${VARIANTS[@]}"; do
         mv1)   args=("${MOD[@]}" PS3RECOMP_TU=none PS3RECOMP_TU_QUALITY=quality PS3RECOMP_VK_MV_DEBUG=1) ;;
         mv2)   args=("${MOD[@]}" PS3RECOMP_TU=none PS3RECOMP_TU_QUALITY=quality PS3RECOMP_VK_MV_DEBUG=2) ;;
         mv3)   args=("${MOD[@]}" PS3RECOMP_TU=none PS3RECOMP_TU_QUALITY=quality PS3RECOMP_VK_MV_DEBUG=3) ;;
+        fsr3n) args=("${MOD[@]}" PS3RECOMP_TU=fsr3 PS3RECOMP_TU_QUALITY=native) ;;
+        fsr3q) args=("${MOD[@]}" PS3RECOMP_TU=fsr3 PS3RECOMP_TU_QUALITY=quality) ;;
+        fsr3p) args=("${MOD[@]}" PS3RECOMP_TU=fsr3 PS3RECOMP_TU_QUALITY=performance) ;;
+        fsr4)  args=("${MOD[@]}" PS3RECOMP_TU=fsr4 PS3RECOMP_TU_QUALITY=quality) ;;
         hud)   args=("${MOD[@]}" PS3RECOMP_TU=fsr2 PS3RECOMP_TU_QUALITY=quality PS3RECOMP_VK_MV_DEBUG=4) ;;
         *) echo "unknown variant $v" >&2; continue ;;
     esac

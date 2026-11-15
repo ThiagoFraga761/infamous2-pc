@@ -9,7 +9,8 @@
 extern "C" {
 #endif
 
-enum { UPS_NONE = 0, UPS_FSR2, UPS_DLSS, UPS_XESS, UPS_N_METHODS };
+/* UPS_FSR2.. are UPSCALE_M_FSR2.. + 1 (upscale_mod.h). */
+enum { UPS_NONE = 0, UPS_FSR2, UPS_FSR3, UPS_FSR4, UPS_DLSS, UPS_XESS, UPS_N_METHODS };
 #define UPS_MAX_OBJ 16
 enum { UPS_DBG_OFF = 0, UPS_DBG_MV, UPS_DBG_ERROR, UPS_DBG_DEPTH, UPS_DBG_HUD, UPS_DBG_N };
 
