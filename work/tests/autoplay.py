@@ -23,7 +23,10 @@ from collections import Counter, deque
 
 WORK = "/home/th/Documentos/ps3infamou/work"
 ROOT = os.path.dirname(WORK)
-SAVE_SRC = os.path.join(ROOT, "gamedata/dev_hdd0/home/00000001/savedata")
+# A fixed test save (work/runs/test_save, gitignored), not the player's live slot; fallback: the live one.
+SAVE_SRC = os.path.join(ROOT, "work/runs/test_save")
+if not os.path.isdir(SAVE_SRC):
+    SAVE_SRC = os.path.join(ROOT, "gamedata/dev_hdd0/home/00000001/savedata")
 BIN_DEFAULT = os.path.join(WORK, "port/build-vk/MyGameRecomp")
 FAST_LIB = os.path.join(WORK, "tests/lib_fast_start.sh")
 NULL_PAD = "0x00A065F0"

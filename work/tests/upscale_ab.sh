@@ -17,7 +17,7 @@
 # exclusively, the debug views (mv1, mv2, hud) shared.
 set -u
 WORK=/home/th/Documentos/ps3infamou/work
-SRC=${SRC:-/home/th/Documentos/ps3infamou/gamedata/dev_hdd0/home/00000001/savedata}
+SRC=${SRC:-$( [ -d /home/th/Documentos/ps3infamou/work/runs/test_save ] && echo /home/th/Documentos/ps3infamou/work/runs/test_save || echo /home/th/Documentos/ps3infamou/gamedata/dev_hdd0/home/00000001/savedata)}
 OUT=$WORK/runs/upscale_$(date +%m%d_%H%M%S)_$$
 mkdir -p "$OUT"
 OUT_H=${OUT_H:-1440}          # the window's rows the quality preset divides
