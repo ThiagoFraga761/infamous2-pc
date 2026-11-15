@@ -192,3 +192,33 @@ fica em 1 e os seguintes não entram (a tática segura o ataque): falta liberar 
   mas **ela não morre**: `IS_DEAD` continua 0 e o respawn não dispara. A morte de NPC vem do caminho de dano
   (`CNpc::vf49` 0x1DCCE8 / `ADJUST_HIT_POINTS` 0x4DB490 -> `func_00349584`), não do valor; testar com dano
   real fica pendente.
+
+## 10. Combate nativo: o que destrava e o que ainda não [código + medido]
+
+**Save de teste**: o slot `_0` do save de origem mudou em 14/11 00:35 para "2. Invadindo New Marais"
+(24%, cena do barco com a Kuo). Uma rodada nessa versão deu um falso positivo (o militia caiu na água e
+morreu com -201). Os testes agora usam uma cópia fixa do save antigo ("23. Energizando Floodtown", 43%):
+`runs/allyanim_tools/save_floodtown` via `FS_SAVE_SRC`.
+
+**`CNpcSkill +0x354` é a arma** (`get_gun` 0x69CC28 / `set_gun` 0x6B413C; o objeto apontado tem
+`MAX_CLIP_COUNT` `+0x2D4` e `CURRENT_CLIP_COUNT` `+0x2D8`, que é o que `func_001EECF8` lê). Sem arma a
+skill não escolhe modo (`+0x3A4` = -1) e nenhuma tática roda. Quem dá a arma no jogo é o script da
+missão; aqui `npc_arm` pega o `CGun` (vtable `0x8DD478`) do próprio contêiner do NPC. Medido: com a arma,
+o militia vai para o modo 3 (`+0x360`/`+0x3A4` = 3) e a Kuo para o modo 0.
+
+Outras peças medidas:
+- militia spawnado fora de missão vem **sem skill raiz** (sem cérebro): `func_002F6C38(gerente, 397, arg)`
+  com o arg da raiz da Kuo (0xF) dá a ele um `CNpcSkill` e a `CSkirmishStrategy` (vtable `0x931CA8`);
+- `ENEMY_OVERRIDE` (0x1DF148) registra o alvo no rastreador (`CStep +0x1DE8`, `+0x14` = inimigo, via
+  `func_00346BA8` e o gerente `0x9BD900`); a relação Kuo<->militia (`func_003441A8`) já é 6 (hostil);
+  `CHARACTER_KIND` Kuo 4, militia 11;
+- `SET_ASSAULT_ORDER` (0x4E4C9C) e `ENABLE_ALL_TACTICS` (`func_0036F1CC`) não mudam nada visível;
+- `KILLABLE_BY_NPC` do militia (`CNpcSkill +0x7D9`) vem 0; foi posto em 1.
+
+**Ainda não há dano**: com tudo isso, o militia em modo 3 não atira na Kuo, a Kuo (modo 0) não ataca
+sozinha, e o R1 forçado (tática de gelo ativa, `+0x654 = 1`) não tira vida do militia (300/300 em
+`runs/possess_kuo_212038_4182078`, `possess_kuo_212350_32443`). **Por que nenhum NPC causa dano a outro
+fora da missão: não achado ainda.** Próximas pistas: o militia em modo 3 precisa da tática de tiro ativa
+(`IS_ACTIVE` das táticas da `CSkirmishStrategy`), o `CGun` dele não está na mão (`FIRE_AMMO`/registro da
+munição), e o dano da Kuo pode sair por evento de animação (`CStimulus`/`CAttackDamage` do contêiner dela)
+que exige que o objeto de dano esteja no mundo.

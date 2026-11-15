@@ -222,6 +222,14 @@ extern "C" int coop_call_addr(struct ppu_context* c, uint32_t addr)
     }
     COOP_DRAIN(c);
     return 1;
+    case 0x001DF148u: func_001DF148(c); break;   /* CNpc::set_ENEMY_OVERRIDE (npc, obj) */
+    case 0x0036F1CCu: func_0036F1CC(c); break;   /* CStrategy enable all tactics (strategy, on) */
+    case 0x001B0BCCu: func_001B0BCC(c); break;   /* an object's init script (obj) */
+    case 0x002F6C38u: func_002F6C38(c); break;   /* apply the pending root skill (mgr, id, arg) */
+    case 0x004E4C9Cu: func_004E4C9C(c); break;   /* CNpcSkill::SET_ASSAULT_ORDER (skill, args, mask) */
+    case 0x003441A8u: func_003441A8(c); break;   /* relation of a step to another (step, other) -> r3 */
+    case 0x00346DBCu: func_00346DBC(c); break;   /* set hostile faction (step, kind, relation) */
+    case 0x006B413Cu: func_006B413C(c); break;   /* CNpcSkill::set_gun (skill, gun) */
 }
 #endif /* INFAMOUS_COOP */
 extern uint32_t ppu_vm_size;                  /* ppu_loader.cpp: the OOB guard */

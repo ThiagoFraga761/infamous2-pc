@@ -1214,10 +1214,27 @@ static void get_pos(ppu_context* c, uint32_t o, float p[3])
     for (int i = 0; i < 3; i++) { const uint32_t u = (uint32_t)v[4*i] << 24 | (uint32_t)v[4*i+1] << 16 | (uint32_t)v[4*i+2] << 8 | v[4*i+3]; memcpy(&p[i], &u, 4); }
     *c = sv;
 }
+static uint32_t g_poss_combat, g_poss_buddy, g_poss_cb_ms, g_poss_enemy_c;
 static uint32_t g_poss_enemy, g_poss_enemy_tried, g_poss_spawn_ms, g_poss_killed, g_poss_hp_ms;
 /* test aids: PS3RECOMP_COOP_P2_TESTENEMY=1 spawns a militia (first_thug, file 0x764, its pack is in the
  * slots in free roam) ahead of P2 once (the value in cm when > 100, else 9 m); PS3RECOMP_COOP_P2_TESTKILL_MS=n sets her hit points to 0 n ms
  * after she spawns (set_CURRENT_HIT_POINTS 0x6ABD84), once */
+
+/* the CGun (vtable 0x8DD478) of a spawned container, or 0 */
+static uint32_t container_gun(uint32_t C)
+{
+    const uint32_t L = ok(C, 0x30) ? rd32(C + 0x24) : 0, N = ok(C, 0x30) ? rd32(C + 0x28) : 0;
+    for (uint32_t i = 0; i < N && i < 400 && ok(L, 4 * N); i++) { const uint32_t o = rd32(L + 4 * i); if (ok(o, 0x300) && rd32(o) == 0x8DD478u) return o; }
+    return 0;
+}
+/* CNpcSkill +0x354 is its gun (set_gun 0x6B413C): with none the skill picks no mode (func_001EECF8
+ * returns -1) and no tactic ever runs. The mission script gives it; here the gun of the NPC's own file. */
+static void npc_arm(ppu_context* c, uint32_t npc, uint32_t C, const char* who)
+{
+    const uint32_t m = rd32(npc + 0x378), sk = ok(m, 0x40) ? call(c, 0x002F6FF8u, m, 397, 0) : 0, g = container_gun(C);
+    if (ok(sk, 0x400) && g && !rd32(sk + 0x354)) call(c, 0x006B413Cu, sk, g, 0);
+    fprintf(stderr, "[coop possess] %s armed: npc skill 0x%08X gun 0x%08X (from container 0x%08X)\n", who, sk, ok(sk, 0x400) ? rd32(sk + 0x354) : 0, C);
+}
 static void poss_tests(ppu_context* c, uint32_t hero, uint32_t cl, uint32_t now)
 {
     if (!g_poss_enemy_tried && getenv("PS3RECOMP_COOP_P2_TESTENEMY") && now - g_poss_spawn_ms > 3000u) {
@@ -1233,8 +1250,73 @@ static void poss_tests(ppu_context* c, uint32_t hero, uint32_t cl, uint32_t now)
             ppu_context sv = *c; const float p[4] = { rdf(cl + 0x90) + fx * dist, rdf(cl + 0x94) + fy * dist, rdf(cl + 0x98) + 30.0f, 1.0f };
             c->gpr[3] = g_poss_enemy; set_v2(c, p); coop_call_addr(c, 0x0046C884u); *c = sv;
             show_body(c, g_poss_enemy);   /* first_thug comes with its outfit hidden (ALLIES.md 12.3) */
+            g_poss_enemy_c = C;
+            /* KILLABLE_BY_NPC (CNpcSkill +0x7D9): off by default, NPC damage would not land on it */
+            { const uint32_t me = rd32(g_poss_enemy + 0x378), ske = ok(me, 0x40) ? call(c, 0x002F6FF8u, me, 397, 0) : 0;
+              if (ok(ske, 0x800)) { fprintf(stderr, "[coop possess] militia KILLABLE_BY_NPC was %u: set 1\n", vm_base[ske + 0x7D9]); vm_base[ske + 0x7D9] = 1; }
+              else fprintf(stderr, "[coop possess] militia has no NPC skill yet (root 0x%08X)\n", ok(me, 0x40) ? rd32(me + 0x34) : 0); }
+            if (getenv("PS3RECOMP_COOP_P2_TESTENEMY_ARMED")) npc_arm(c, g_poss_enemy, C, "militia");
         }
         fprintf(stderr, "[coop possess] test enemy: militia container 0x%08X, CNpc 0x%08X hp %.0f/%.0f\n", C, g_poss_enemy, ok(g_poss_enemy, 0x800) ? (double)rdf(g_poss_enemy + 0x7C0) : 0.0, ok(g_poss_enemy, 0x800) ? (double)rdf(g_poss_enemy + 0x7BC) : 0.0);
+    }
+    /* PS3RECOMP_COOP_P2_COMBAT=1: the game's own combat. Her strategy gets CBuddyAttackTactic (487) besides
+     * the ice tactic, all tactics on (ENABLE_ALL_TACTICS' body func_0036F1CC(strategy, 1)), and each side's
+     * ENEMY_OVERRIDE (CNpc +0x1FC0, setter 0x1DF148) is the other; the militia's tactics on too */
+    if (getenv("PS3RECOMP_COOP_P2_COMBAT") && !g_poss_combat && ok(g_poss_enemy, 0x2070) && g_poss_npc && g_poss_tac) {
+        g_poss_combat = 1;
+        const uint32_t mk = rd32(g_poss_npc + 0x378), sk = call(c, 0x002F6FF8u, mk, 397, 0), st = ok(sk, 0x360) ? rd32(sk + 0x350) : 0;
+        g_poss_buddy = ok(st, 0x40) ? call(c, 0x00381B88u, st, 487, 0) : 0;
+        if (ok(st, 0x40)) call(c, 0x0036F1CCu, st, 1, 0);
+        call(c, 0x001DF148u, g_poss_npc, g_poss_enemy, 0);
+        /* the spawned militia comes with no root skill (no brain): its init script first, then the NPC skill as
+         * root with Kuo's root argument (func_002F6C38 applies a pending root request, as coop.c does) */
+        const uint32_t me = rd32(g_poss_enemy + 0x378);
+        if (ok(me, 0x40) && !rd32(me + 0x34)) { call(c, 0x001B0BCCu, g_poss_enemy, 0, 0); fprintf(stderr, "[coop possess] militia init script: root 0x%08X\n", rd32(me + 0x34)); }
+        if (ok(me, 0x40) && !rd32(me + 0x34)) {
+            const uint32_t kr = rd32(mk + 0x34), arg = ok(kr, 0x24) ? rd32(kr + 0x20) : 0;
+            wr32(me + 0x28, 397); wr32(me + 0x2C, arg);
+            call(c, 0x002F6C38u, me, 397, arg);
+            fprintf(stderr, "[coop possess] militia root set (397, arg 0x%X): 0x%08X vt 0x%08X\n", arg, rd32(me + 0x34), ok(rd32(me + 0x34), 4) ? rd32(rd32(me + 0x34)) : 0);
+        }
+        const uint32_t ske = ok(me, 0x40) ? call(c, 0x002F6FF8u, me, 397, 0) : 0, ste = ok(ske, 0x360) ? rd32(ske + 0x350) : 0;
+        if (ok(ske, 0x800)) { fprintf(stderr, "[coop possess] militia KILLABLE_BY_NPC was %u: set 1\n", vm_base[ske + 0x7D9]); vm_base[ske + 0x7D9] = 1; }
+        if (ok(ste, 0x40)) call(c, 0x0036F1CCu, ste, 1, 0);
+        call(c, 0x001DF148u, g_poss_enemy, g_poss_npc, 0);
+        npc_arm(c, g_poss_enemy, g_poss_enemy_c, "militia");
+        /* an order: without one the NPC skill has no brain object (+0x354) and picks no mode (func_001EECF8
+         * returns -1). SET_ASSAULT_ORDER (0x4E4C9C, args [0] target, mask 1: the rest default) each at the other */
+        { const uint32_t kk = rd32(g_poss_npc + 0x1280), km = rd32(g_poss_enemy + 0x1280);
+          fprintf(stderr, "[coop possess] kinds: Kuo %d (+1294 %d, %d hostile entries) militia %d (+1294 %d, %d) | relation Kuo->militia %d, militia->Kuo %d\n",
+                  (int)kk, (int)rd32(g_poss_npc + 0x1294), (int)rd32(g_poss_npc + 0x1290 + 4), (int)km, (int)rd32(g_poss_enemy + 0x1294), (int)rd32(g_poss_enemy + 0x1290 + 4),
+                  (int)call(c, 0x003441A8u, g_poss_npc, g_poss_enemy, 0), (int)call(c, 0x003441A8u, g_poss_enemy, g_poss_npc, 0));
+          const char* hs = getenv("PS3RECOMP_COOP_P2_HOSTILE");
+          if (hs) {   /* SET_HOSTILE_FACTION's body func_00346DBC(step, faction kind, relation) both ways */
+              call(c, 0x00346DBCu, g_poss_npc, km, (uint32_t)atoi(hs)); call(c, 0x00346DBCu, g_poss_enemy, kk, (uint32_t)atoi(hs));
+              fprintf(stderr, "[coop possess] hostile factions set (%d): relation Kuo->militia %d, militia->Kuo %d, Kuo +1DE8 %08X militia +1DE8 %08X\n", atoi(hs),
+                      (int)call(c, 0x003441A8u, g_poss_npc, g_poss_enemy, 0), (int)call(c, 0x003441A8u, g_poss_enemy, g_poss_npc, 0), rd32(g_poss_npc + 0x1DE8), rd32(g_poss_enemy + 0x1DE8));
+          } }
+        if (getenv("PS3RECOMP_COOP_P2_COMBAT")[0] == '2') {
+            memset(vm_base + 0x5A00BA00u, 0, 0x40); wr32(0x5A00BA00u, g_poss_enemy); call(c, 0x004E4C9Cu, sk, 0x5A00BA00u, 1);
+            memset(vm_base + 0x5A00BA00u, 0, 0x40); wr32(0x5A00BA00u, g_poss_npc); if (ok(ske, 0x400)) call(c, 0x004E4C9Cu, ske, 0x5A00BA00u, 1);
+            fprintf(stderr, "[coop possess] assault orders given\n");
+        }
+        { const uint32_t r0 = ok(me, 0x40) ? rd32(me + 0x34) : 0; fprintf(stderr, "[coop possess] militia skill mgr 0x%08X root 0x%08X vt 0x%08X\n", me, r0, ok(r0, 4) ? rd32(r0) : 0); }
+        fprintf(stderr, "[coop possess] combat test: Kuo strategy 0x%08X + buddy tactic 0x%08X vt 0x%08X; militia skill 0x%08X strategy 0x%08X vt 0x%08X; enemy overrides set\n",
+                st, g_poss_buddy, ok(g_poss_buddy, 4) ? rd32(g_poss_buddy) : 0, ske, ste, ok(ste, 4) ? rd32(ste) : 0);
+    }
+    if (g_poss_combat && now - g_poss_cb_ms > 1000u) {
+        g_poss_cb_ms = now;
+        { const uint32_t a = call(c, 0x002F6FF8u, rd32(g_poss_npc + 0x378), 397, 0), b = ok(g_poss_enemy, 0x400) ? call(c, 0x002F6FF8u, rd32(g_poss_enemy + 0x378), 397, 0) : 0;
+          fprintf(stderr, "[coop possess] tracking: Kuo +1DE8 %08X enemy %08X | militia +1DE8 %08X enemy %08X\n", rd32(g_poss_npc + 0x1DE8), ok(rd32(g_poss_npc + 0x1DE8), 0x20) ? rd32(rd32(g_poss_npc + 0x1DE8) + 0x14) : 0,
+                  ok(g_poss_enemy, 0x2000) ? rd32(g_poss_enemy + 0x1DE8) : 0, ok(g_poss_enemy, 0x2000) && ok(rd32(g_poss_enemy + 0x1DE8), 0x20) ? rd32(rd32(g_poss_enemy + 0x1DE8) + 0x14) : 0);
+          fprintf(stderr, "[coop possess] brains: Kuo +354 %08X +360 %d +3A4 %d +350 %08X | militia +354 %08X +360 %d +3A4 %d +350 %08X\n",
+                  ok(a, 0x400) ? rd32(a + 0x354) : 0, ok(a, 0x400) ? (int)rd32(a + 0x360) : -9, ok(a, 0x400) ? (int)rd32(a + 0x3A4) : -9, ok(a, 0x400) ? rd32(a + 0x350) : 0,
+                  ok(b, 0x400) ? rd32(b + 0x354) : 0, ok(b, 0x400) ? (int)rd32(b + 0x360) : -9, ok(b, 0x400) ? (int)rd32(b + 0x3A4) : -9, ok(b, 0x400) ? rd32(b + 0x350) : 0); }
+        fprintf(stderr, "[coop possess] combat: Kuo hp %.0f, militia hp %.0f | ice active %d +654 %d +5E8 %08X | buddy active %d | Kuo child vt %08X\n",
+                (double)rdf(g_poss_npc + 0x7C0), ok(g_poss_enemy, 0x800) ? (double)rdf(g_poss_enemy + 0x7C0) : -1.0,
+                (int)(call(c, 0x0036E42Cu, g_poss_tac, 0, 0) & 0xFF), (int)rd32(g_poss_tac + 0x654), rd32(g_poss_tac + 0x5E8),
+                ok(g_poss_buddy, 0x10) ? (int)(call(c, 0x0036E42Cu, g_poss_buddy, 0, 0) & 0xFF) : -1,
+                ok(rd32(call(c, 0x002F6FF8u, rd32(g_poss_npc + 0x378), 397, 0) + 0x24), 4) ? rd32(rd32(call(c, 0x002F6FF8u, rd32(g_poss_npc + 0x378), 397, 0) + 0x24)) : 0);
     }
     const char* tk = getenv("PS3RECOMP_COOP_P2_TESTKILL_MS");
     if (tk && !g_poss_killed && g_poss_npc && now - g_poss_spawn_ms > (uint32_t)atoi(tk)) {
@@ -1276,6 +1358,7 @@ static void poss_drive(ppu_context* c, uint32_t hero, uint32_t cl, uint32_t now)
         if (g_poss_tps++ < 20) fprintf(stderr, "[coop possess] %s too far from P2 (%.0f cm): put back\n", g_def->pack, (double)sqrtf(dx * dx + dy * dy + dz * dz));
         return;
     }
+    if (g_poss_combat && getenv("PS3RECOMP_COOP_P2_COMBAT_NOMOVE")) return;   /* combat test: her tactics own the skills */
     /* the CMoveToPointSkill (389) in the NPC's chain, found by class; pushed when it is not there yet (the
      * push takes effect on the manager's next tick, so it is asked again only after 500 ms) */
     static uint32_t push_ms; static int pushes;
@@ -1355,7 +1438,7 @@ static void poss_tick(ppu_context* c, uint32_t hero, uint32_t cl)
 {
     if (g_poss < 0) { const char* m = getenv("PS3RECOMP_COOP_P2_MODE"); g_poss = m && !strcasecmp(m, "possess"); }
     if (!g_poss || g_state != A_READY || !cl) return;
-    if (g_poss_hero != hero) { g_poss_hero = hero; g_poss_c = g_poss_npc = 0; g_poss_logs = 0; g_poss_ms = 0; g_poss_hidden = 0; g_poss_tac = 0; g_poss_tac_tried = 0; g_poss_enemy = 0; g_poss_enemy_tried = 0; g_poss_killed = 0; }
+    if (g_poss_hero != hero) { g_poss_hero = hero; g_poss_c = g_poss_npc = 0; g_poss_logs = 0; g_poss_ms = 0; g_poss_hidden = 0; g_poss_tac = 0; g_poss_tac_tried = 0; g_poss_enemy = 0; g_poss_enemy_tried = 0; g_poss_killed = 0; g_poss_combat = 0; g_poss_buddy = 0; }
     const uint32_t now = ms_now();
     if (!g_poss_c) {
         if (!g_poss_ms) { g_poss_ms = now; return; }
@@ -1380,6 +1463,7 @@ static void poss_tick(ppu_context* c, uint32_t hero, uint32_t cl)
         }
         fprintf(stderr, "\n");
         if (!g_poss_npc) { fprintf(stderr, "[coop possess] no CNpc in the container\n"); return; }
+        npc_arm(c, g_poss_npc, C, g_def->pack);   /* her own gun: the NPC skill needs one to fight (POSSESS.md 10) */
         /* beside the clone */
         { ppu_context sv = *c; float p[4] = { rdf(cl + 0x90) + 200.0f, rdf(cl + 0x94), rdf(cl + 0x98) + 50.0f, 1.0f };
           c->gpr[3] = g_poss_npc; uint8_t* v = (uint8_t*)&c->vr[2];
