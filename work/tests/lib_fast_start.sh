@@ -14,7 +14,15 @@
 # FS_PAD1 / FS_PAD2: pad files for P1 (PS3_PAD_FILE) and P2 (PS3RECOMP_COOP_P2_FILE), the PS3_PAD_FILE format.
 
 FS_WORK=${FS_WORK:-/home/th/Documentos/ps3infamou/work}
-FS_SAVE_SRC=${FS_SAVE_SRC:-/home/th/Documentos/ps3infamou/gamedata/dev_hdd0/home/00000001/savedata}
+# Tests load a FIXED save (runs/test_save, gitignored: "23. Energizando Floodtown"), not the player's
+# live slot, which changes whenever they play. FS_SAVE_SRC overrides.
+if [ -z "${FS_SAVE_SRC:-}" ]; then
+    if [ -d "${FS_WORK:-/home/th/Documentos/ps3infamou/work}/runs/test_save" ]; then
+        FS_SAVE_SRC=${FS_WORK:-/home/th/Documentos/ps3infamou/work}/runs/test_save
+    else
+        FS_SAVE_SRC=/home/th/Documentos/ps3infamou/gamedata/dev_hdd0/home/00000001/savedata
+    fi
+fi
 FS_MAX_GAMES=${FS_MAX_GAMES:-2}
 
 fs_now() { date +%s.%N | cut -c1-14; }
