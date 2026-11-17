@@ -24,7 +24,12 @@ OUT=$FS_OUT; LOG=$FS_LOG; P1=$FS_PAD1; P2=$FS_PAD2; STEPS=$OUT/steps.txt; : > "$
 # fields (karma, power flags, loadout) are compared before/after
 if [ "${CASES:-pause}" = p2powers ]; then
     export PS3RECOMP_COOP_P2_POWERS="${P2_POWERS:-fire}" PS3RECOMP_COOP_TEST_SAVE=1
-    SHOT_EVERY=${SHOT_EVERY:-30}; mkdir -p "$OUT/save_before"; cp -a "$OUT/save/." "$OUT/save_before/"
+    SHOT_EVERY=${SHOT_EVERY:-31}; mkdir -p "$OUT/save_before"; cp -a "$OUT/save/." "$OUT/save_before/"   # odd: the halves alternate
+fi
+# hurt (docs/coop/SPLIT_UI.md 16): P2 then P1 take a real hit (coop.c PS3RECOMP_COOP_TEST_HURT); the screen fills
+# (damage tint, low health) must show in the hurt player's half only. FILL2=0 runs without the per-view fills
+if [ "${CASES:-pause}" = hurt ]; then
+    export PS3RECOMP_COOP_TEST_HURT="$OUT/hurt.txt" PS3RECOMP_COOP_FILL2="${FILL2:-1}"; : > "$OUT/hurt.txt"; SHOT_EVERY=${SHOT_EVERY:-3}
 fi
 fs_launch PS3RECOMP_ENG_SHOT="$OUT/shots" PS3RECOMP_ENG_SHOT_EVERY="${SHOT_EVERY:-400}" \
           PS3RECOMP_COOP_MODE=stream PS3RECOMP_COOP_VIEW2=1 PS3RECOMP_COOP_SPLIT=1
@@ -43,14 +48,14 @@ grab() { local d=$OUT/$1; mkdir -p "$d"; for f in $(ls -t "$OUT"/shots/*.ppm 2>/
 step "P2 walks (baseline)";              walk "$P2" 2; sleep 1
 step "P2 holds LEFT (P2's power menu)";  echo "LEFT" > "$P2"; sleep 3; grab menu_p2; sleep 1; : > "$P2"; sleep 2
 step "P1 holds LEFT (P1's power menu)";  echo "LEFT" > "$P1"; sleep 3; grab menu_p1; sleep 1; : > "$P1"; sleep 2
-for b in R1 R2 L2 TRIANGLE "L1 R1" "L1 R2" "L1 L2" "L1 TRIANGLE"; do
-    step "P2 holds $b";                  echo "$b" > "$P2"; sleep 1.5; : > "$P2"; sleep 2
+for b in R1 R2 L2 TRIANGLE SQUARE "L1 R1" "L1 R2" "L1 L2" "L1 TRIANGLE" "L1 SQUARE" "L1 CROSS"; do
+    step "P2 holds $b";                  echo "$b" > "$P2"; sleep 1.2; grab "p2_fire_${b// /_}"; sleep 0.3; : > "$P2"; sleep 2
 done
 for b in "L1 R1" R2 "L1 R2"; do
     step "P1 holds $b";                  echo "$b" > "$P1"; sleep 1.5; : > "$P1"; sleep 2
 done
 step "P2 R2 while P1 L1 R1 (same time)"; echo R2 > "$P2"; echo "L1 R1" > "$P1"; sleep 0.8; grab both_fire; sleep 0.7; : > "$P2"; : > "$P1"; sleep 2
-step "P2 holds LEFT again";              echo "LEFT" > "$P2"; sleep 4; : > "$P2"; sleep 3
+step "P2 holds LEFT again";              echo "LEFT" > "$P2"; sleep 3; grab menu_p2_again; sleep 1; : > "$P2"; sleep 3
 step "P2 walks at the end";              walk "$P2" 3; sleep 1
 elif [ "${CASES:-pause}" = powerspage ]; then
 # the powers/XP page (691) opened from inside P2's pause menu (688), then closed back out; and P1 shooting
@@ -95,6 +100,17 @@ for i in 1 2 3; do step "after P2 ping $i"; sleep 1; done
 kill "$PRUNE" 2>/dev/null
 step "P1 holds LEFT 2 s";                echo "LEFT" > "$P1"; sleep 2; : > "$P1"; sleep 3
 step "P2 walks at the end";              walk "$P2" 3; sleep 1
+elif [ "${CASES:-pause}" = hurt ]; then
+# shots every 3 frames alternate between the halves; the ones from the hit to 2.5 s after go to hurt_pN/ (and a sheet)
+( while kill -0 "$TPID" 2>/dev/null; do touch -d '6 seconds ago' "$OUT/.prune"; find "$OUT/shots" -maxdepth 1 -name '*.ppm' ! -newer "$OUT/.prune" -delete 2>/dev/null; sleep 2; done ) &
+PRUNE=$!
+keep() { local d=$OUT/$1; mkdir -p "$d"; touch -d "@$2" "$OUT/.keep"; find "$OUT/shots" -maxdepth 1 -name '*.ppm' -newer "$OUT/.keep" -exec mv {} "$d/" \; ; }
+step "baseline";                         sleep 3
+step "P2 hit for 70%";                   T=$(date +%s.%N); echo "2 0.7" > "$OUT/hurt.txt"; sleep 2.5; keep hurt_p2 "$T"
+sleep 8
+step "P1 hit for 70%";                   T=$(date +%s.%N); echo "1 0.7" > "$OUT/hurt.txt"; sleep 2.5; keep hurt_p1 "$T"
+sleep 4
+kill "$PRUNE" 2>/dev/null
 elif [ "${CASES:-pause}" = putback ]; then
 # P1 jumps; while P1 has no ground, coop.c asks the leash put-back twice 500 ms apart and follows P2's z for 3 s
 # ([coop] putback test: ... -> ok / FAIL under the map / FAIL launched). P2 first walks off a little.
@@ -159,7 +175,7 @@ for i, (t, ln, name) in enumerate(steps):
     moved = max((((x - pos[0][0]) ** 2 + (y - pos[0][1]) ** 2) ** 0.5 for x, y in pos), default=0.0) if pos else -1
     print(f"== {name}: hero1 ticks/2s {ticks} | P2 moved {moved:.0f} cm | P2 reads pad {','.join(pad) or '?'}")
     for s in seg:
-        if re.search(r"p2powers|menu2:|menu trace|hud2: P2|focus:|P2 stuck|ping:|rumble|relax|put back|putback test|ping glow|P2 down|P2 respawn|P2 file pad|both players|left the menus", s): print("   ", s[:240])
+        if re.search(r"p2powers|menu2:|menu trace|hud2: P2|focus:|P2 stuck|ping:|rumble|relax|put back|putback test|ping glow|fill2|hurt test|P2 down|P2 respawn|P2 file pad|both players|left the menus", s): print("   ", s[:240])
     pick = [p for p in shots if t0 + 2 <= os.path.getmtime(p) <= t1]
     if pick:
         png = os.path.join(os.path.dirname(sys.argv[3]), f"step{i:02d}.png")
@@ -167,7 +183,7 @@ for i, (t, ln, name) in enumerate(steps):
         print(f"    shot {png}")
 for p in ([] if os.environ.get("KEEP_SHOTS") else shots): os.remove(p)
 # the ping windows: one sheet per pulse, frame numbers under each shot (the halves alternate: compare neighbours)
-for k in ("ping_p1", "ping_p2"):
+for k in ("ping_p1", "ping_p2", "hurt_p2", "hurt_p1"):
     d = os.path.join(os.path.dirname(sys.argv[3]), k)
     ppm = sorted(glob.glob(os.path.join(d, "*.ppm")))
     if not ppm: continue

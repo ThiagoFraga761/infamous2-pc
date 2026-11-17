@@ -36,6 +36,7 @@ static void dump_vecs(const char* tag, uint32_t base, uint32_t from, uint32_t to
  * CNpc::CNpc 0x1E0900. */
 #include "ppu_context.h"
 extern int ppu_native_register(uint32_t addr, int (*fn)(ppu_context*));
+extern const struct ppu_native_desc* ppu_native_table(int* n);   /* ppu_native.cpp: the hooks registered so far */
 
 static volatile uint32_t g_hero;
 static volatile uint32_t g_hero_ms;   /* when the hero was built */
@@ -1155,6 +1156,74 @@ static void p2pow_loadout(uint8_t* lo)
         v = __builtin_bswap32((uint32_t)to); memcpy(lo + 4 * i, &v, 4);
     }
 }
+/* S+0x200+64i: slot i's recent powers {u32 data, s32 count, ...} [code]. func_00128C74 (set a slot) takes the
+ * new power out of slot i's list (func_00621B90/621BEC) and puts it first (func_00621C48, while count <= 9);
+ * func_00128F44 takes a slot's stand-in from it; native 0x4BE378 (func_00055EF8) hands it to the power menu's
+ * script, which shows each button's first power it accepts from this list, not the loadout, and writes what it
+ * shows back into the loadout on close (P2_POWERS.md 6). Runtime only: func_0012591C saves S+0x1C0 and goes on
+ * at S+0x5E0. It belongs to the loadout, so it is swapped with it. */
+#define SLIST_OFF   0x200u
+#define SLIST_SZ    64u
+#define SLIST_MAX   10
+static int32_t g_sl_other[LOADOUT_N][SLIST_MAX + 1];   /* the lists S does not hold now: [0] count (-1 none), powers */
+static uint32_t g_sl_bad;
+static int sl_get(uint32_t i, int32_t* l)
+{
+    const uint32_t b = SAVE_S + SLIST_OFF + SLIST_SZ * i, d = rd32(b);
+    const int32_t n = (int32_t)rd32(b + 4);
+    if (!ok(d, 4u * SLIST_MAX) || n < 0 || n > SLIST_MAX) {
+        if (g_sl_bad++ < 4) fprintf(stderr, "[coop] p2powers: slot %u's recent-power list unreadable (data 0x%08X, count %d): shared by both players\n", i, d, n);
+        return 0;
+    }
+    l[0] = n;
+    for (int k = 0; k < n; k++) l[1 + k] = (int32_t)rd32(d + 4u * (uint32_t)k);
+    return 1;
+}
+static void sl_put(uint32_t i, const int32_t* l)
+{
+    const uint32_t b = SAVE_S + SLIST_OFF + SLIST_SZ * i, d = rd32(b);
+    wr32(b + 4, (uint32_t)l[0]);
+    for (int k = 0; k < l[0]; k++) wr32(d + 4u * (uint32_t)k, (uint32_t)l[1 + k]);
+}
+static void sl_dump(char* b, size_t n, const int32_t* l)
+{
+    size_t o = (size_t)snprintf(b, n, "[");
+    for (int k = 0; k < l[0] && o + 6 < n; k++) o += (size_t)snprintf(b + o, n - o, "%s%d", k ? " " : "", l[1 + k]);
+    snprintf(b + o, n - o, "]");
+}
+/* P2's lists from P1's (S holds P1's): P2's power first, then P1's minus the other side's */
+static void sl_init_p2(const uint8_t* lo2)
+{
+    char log[600]; size_t o = 0;
+    for (uint32_t i = 0; i < LOADOUT_N; i++) {
+        int32_t l[SLIST_MAX + 1], m[SLIST_MAX + 1];
+        g_sl_other[i][0] = -1;
+        if (!sl_get(i, l)) continue;
+        uint32_t v; memcpy(&v, lo2 + 4 * i, 4); const int32_t p = (int32_t)__builtin_bswap32(v);
+        int n = 0;
+        if (p >= 0) m[1 + n++] = p;
+        for (int k = 0; k < l[0] && n < SLIST_MAX; k++) {
+            const int32_t q = l[1 + k];
+            if (q == p || (q >= 0 && q < (int32_t)PFLAGS_N && p2pow_side(q) < 0)) continue;
+            m[1 + n++] = q;
+        }
+        m[0] = n; memcpy(g_sl_other[i], m, sizeof m);
+        if ((l[0] || n) && o + 64 < sizeof log) {
+            char a[64], b[64]; sl_dump(a, sizeof a, l); sl_dump(b, sizeof b, m);
+            o += (size_t)snprintf(log + o, sizeof log - o, " %u:%s->%s", i, a, b);
+        }
+    }
+    fprintf(stderr, "[coop] p2powers: recent-power list per slot, P1's -> P2's:%s\n", o ? log : " all empty");
+}
+static void sl_swap(void)
+{
+    for (uint32_t i = 0; i < LOADOUT_N; i++) {
+        int32_t cur[SLIST_MAX + 1];
+        if (g_sl_other[i][0] < 0 || !sl_get(i, cur)) continue;   /* not a list we read: left shared */
+        sl_put(i, g_sl_other[i]);
+        memcpy(g_sl_other[i], cur, sizeof cur);
+    }
+}
 /* S holds player p's loadout after this; P1's is the one the game owns and saves */
 static void lo_use(int p)
 {
@@ -1166,10 +1235,12 @@ static void lo_use(int p)
             char a[160], b[160]; lo_dump(a, sizeof a, g_lo_p2); p2pow_loadout(g_lo_p2); lo_dump(b, sizeof b, g_lo_p2);
             fprintf(stderr, "[coop] p2powers: P2's loadout %s (P1's %s)\n", b, a);
         }
+        sl_init_p2(g_lo_p2);
     }
     if (g_lo_in == 2 && g_pf_in) pf_out();
     uint8_t t[LOADOUT_N * 4];
     memcpy(t, s, sizeof t); memcpy(s, g_lo_p2, sizeof t); memcpy(g_lo_p2, t, sizeof t);   /* swap: the copy now holds the other one */
+    sl_swap();
     g_lo_in = p;
     if (p == 2 && g_p2pow) pf_in();
 }
@@ -1493,6 +1564,62 @@ static uint32_t p1_state_sum(void)
     for (uint32_t i = 0; i < PFLAGS_N * 4; i++) h = (h ^ vm_base[SAVE_S + PFLAGS_OFF + i]) * 16777619u;
     for (uint32_t i = 0; i < LOADOUT_N * 4; i++) h = (h ^ vm_base[SAVE_S + LOADOUT_OFF + i]) * 16777619u;
     return h;
+}
+/* P2_POWERS.md 6: PS3RECOMP_COOP_P2POW_TRACE=1, what the power menu's script asks S (who asks, powerk, answer)
+ * while a power menu is open; one line per distinct (owner, caller, args, answer) */
+static int g_pt_on; static __thread int t_in_pt; static uint32_t g_pt_n;
+static uint32_t g_pt_seen[512]; static int g_pt_nseen;
+static int pt_once(uint32_t k) { for (int i = 0; i < g_pt_nseen; i++) if (g_pt_seen[i] == k) return 0; if (g_pt_nseen < 512) g_pt_seen[g_pt_nseen++] = k; return 1; }
+static int pt_run(ppu_context* x, uint32_t addr, const char* what)
+{
+    const int own = m2_power_owner();
+    if (t_in_pt || !own || (uint32_t)x->gpr[3] != SAVE_S) return 0;
+    const uint32_t a4 = (uint32_t)x->gpr[4], a5 = (uint32_t)x->gpr[5], lr = (uint32_t)x->lr;
+    char lo[160]; lo_dump(lo, sizeof lo, vm_base + SAVE_S + LOADOUT_OFF);
+    t_in_pt = 1; const int ran = coop_call_addr(x, addr); t_in_pt = 0;
+    if (!ran) return 0;
+    x->lr = lr;
+    const uint32_t r = (uint32_t)x->gpr[3];
+    const uint32_t k = (uint32_t)own * 0x9E3779B1u ^ addr * 0x85EBCA6Bu ^ lr * 0xC2B2AE35u ^ a4 * 0x27D4EB2Fu ^ (r + 1) * 0x165667B1u ^ (addr >= 0x128000u ? a5 * 0x9E37u : 0);
+    if (pt_once(k) && g_pt_n++ < 600)
+        fprintf(stderr, "[coop] p2pow trace: P%d menu, S in P%d | %s(S, %d, %d) lr=0x%08X -> 0x%X | p4 %s | loadout %s\n",
+                own, g_lo_in, what, (int)a4, (int)a5, lr, r, (int)a4 >= 0 && (int)a4 < 96 ? powerk_name((int)a4) : "-", lo);
+    return 1;
+}
+static int on_pt_flags(ppu_context* x) { return pt_run(x, 0x00124B38u, "flags"); }
+/* func_00125074(S, p): the power's karma side against the karma now (S+0x20). The power menu's script asks it
+ * through native 0x4B7CA8 (func_0004B508, lr 0x4B524) for every owned power and leaves out the ones it denies
+ * (P2_POWERS.md 6, traced): with P1's hero karma, P2's fire powers. While S holds P2's, P2's side answers 1 and
+ * the other side 0, without touching S+0x20 (the karma now drives the hero's look and the story's scripts:
+ * setting it was tried, 5). */
+static uint32_t g_side_n[2];
+static int on_pow_side(ppu_context* x)
+{
+    if (g_p2pow && g_lo_in == 2 && !t_in_pt && (uint32_t)x->gpr[3] == SAVE_S) {
+        const int p = (int)(int32_t)x->gpr[4];
+        const int sd = p >= 0 && p < (int)PFLAGS_N ? p2pow_side(p) : 0;
+        if (sd) {
+            x->gpr[3] = sd > 0 ? 1u : 0u;
+            if (g_side_n[sd > 0]++ < 4) fprintf(stderr, "[coop] p2powers: karma side of %s asked with S on P2's (lr 0x%08X): %s\n", powerk_name(p), (uint32_t)x->lr, sd > 0 ? "P2's side, yes" : "the other side, no");
+            if (g_pt_on && m2_power_owner()) { const uint32_t k = 0x5EEDu ^ (uint32_t)p * 0x27D4EB2Fu ^ (uint32_t)x->lr * 0xC2B2AE35u; if (pt_once(k) && g_pt_n++ < 600)
+                fprintf(stderr, "[coop] p2pow trace: P%d menu, S in P2 | side(S, %d) lr=0x%08X -> %d (P2's side override) | p4 %s\n", m2_power_owner(), p, (uint32_t)x->lr, sd > 0, powerk_name(p)); }
+            return 1;
+        }
+    }
+    return g_pt_on ? pt_run(x, 0x00125074u, "side") : 0;
+}
+static int on_pt_slot1(ppu_context* x) { return pt_run(x, 0x00128C74u, "slot128C74"); }
+/* func_00055EF8(?, slot) = native 0x4BE378: slot's recent-power list handed to script (observer) */
+static int on_pt_slotlist(ppu_context* x)
+{
+    const int own = m2_power_owner(); const int32_t i = (int32_t)x->gpr[4];
+    if (!own || i < 0 || i >= (int32_t)LOADOUT_N) return 0;
+    int32_t l[SLIST_MAX + 1]; char b[64] = "?";
+    uint32_t h = (uint32_t)own * 0x9E3779B1u ^ (uint32_t)i * 0x85EBCA6Bu ^ (uint32_t)x->lr * 0xC2B2AE35u;
+    if (sl_get((uint32_t)i, l)) { sl_dump(b, sizeof b, l); for (int k = 0; k <= l[0]; k++) h = (h ^ (uint32_t)l[k]) * 16777619u; }
+    if (pt_once(h) && g_pt_n++ < 600)
+        fprintf(stderr, "[coop] p2pow trace: P%d menu, S in P%d | slot list %d -> %s lr=0x%08X | loadout slot %d\n", own, g_lo_in, i, b, (uint32_t)x->lr, (int32_t)rd32(SAVE_S + LOADOUT_OFF + 4u * (uint32_t)i));
+    return 0;
 }
 static __thread int t_in_ser;     /* the body run below enters this hook again: that entry lets it run */
 static int on_save_serialize(ppu_context* x)
@@ -2162,6 +2289,134 @@ static int on_render_driver(ppu_context* c)
     return 1;
 }
 
+/* ---- screen fills per view (docs/coop/SPLIT_UI.md 16), PS3RECOMP_COOP_FILL2 (on with the split or the
+ * stream; 0 = off) ----
+ * A triggered CFill (func_00104DB0) goes on the active list {head 0x9D67A0, tail +4} (next +0x2B0, prev
+ * +0x2B4, on +0x2A4). Once a frame, after the render driver, func_0042C680 runs func_00105E30, which starts
+ * from the base state 0x9D25E0, blends every listed fill into it (func_00105124, which also ends a fill whose
+ * time is over: func_001048A4) and writes the post-process state at 0x9D24E0..0x9D25E0 that the next frame
+ * draws with [code]. The split draws one view a frame, alternating, so this blend leaves out the fills of the
+ * player whose view the next frame is not: the hero's DAMAGE_SCREEN_FILL / WATER_DAMAGE_SCREEN_FILL / +0x260C
+ * of that hero, a fill under a menu that player owns (menu2), a fill of that player's HUD container (C1 for
+ * hero 1, C2 for P2's copy). Level fills and fills under menus nobody owns stay in both views. The left-out
+ * fills go back in their places right after; one the blend ended stays out, one triggered meanwhile stays at
+ * the end. */
+#define FILL_LIST 0x9D67A0u
+#define FILL_MAX  64
+static int g_fill2_on = 1;
+static __thread int t_in_fill;
+static uint32_t g_fill_seen[48]; static int g_fill_nseen;
+static uint32_t g_fill_left[2], g_fill_ms;   /* blends with fills left out, by the view drawn next */
+static int fill_owner(uint32_t f, const char** why)
+{
+    static const uint32_t slot[3] = { 0x2604u, 0x2608u, 0x260Cu };
+    int by = 0;
+    for (int s = 0; s < 3; s++) {
+        if (g_hero && ok(g_hero, 0x2610) && rd32(g_hero + slot[s]) == f) by |= 1;
+        if (g_puppet_ref && ok(g_puppet_ref, 0x2610) && rd32(g_puppet_ref + slot[s]) == f) by |= 2;
+    }
+    if (by == 1 || by == 2) { *why = "the hero's screen fill"; return by; }
+    uint32_t p = f;
+    for (int i = 0; i < 12 && ok(p, 0x20); i++, p = rd32(p + 0x1C)) {
+        if (!is_cmenu(p)) continue;
+        for (int e = 0; e < M2_MAX; e++) {
+            if (!g_m2[e].menu || !g_m2[e].owner) continue;
+            int mine = g_m2[e].menu == p;
+            for (int k = 0; k < g_m2[e].nkids && !mine; k++) mine = g_m2[e].kids[k] == p;
+            if (mine) { *why = "under a menu the player owns"; return g_m2[e].owner; }
+        }
+        *why = "under a menu nobody owns"; return 0;
+    }
+    const int w = hud_world(f) & 3;
+    *why = w == 1 ? "hero 1's HUD (C1)" : w == 2 ? "P2's HUD (C2)" : "level";
+    return w;
+}
+static void fill_link(const uint32_t* l, int n)
+{
+    wr32(FILL_LIST, n ? l[0] : 0); wr32(FILL_LIST + 4, n ? l[n - 1] : 0);
+    for (int i = 0; i < n; i++) { wr32(l[i] + 0x2B0, i + 1 < n ? l[i + 1] : 0); wr32(l[i] + 0x2B4, i ? l[i - 1] : 0); }
+}
+/* func_00105E30(list = 0x9D67A0) */
+static int on_fill_blend(ppu_context* c)
+{
+    if (t_in_fill || !g_fill2_on || !g_puppet_ref || (uint32_t)c->gpr[3] != FILL_LIST || coop_tid() != g_game_tid) return 0;
+    if (!g_split_on && !g_remote_alt) return 0;
+    const int next = g_split_why ? 1 : g_split_k + 1, drop = 3 - next;   /* the player whose view the next frame draws */
+    uint32_t all[FILL_MAX], kept[FILL_MAX]; int own[FILL_MAX], n = 0, nk = 0;
+    for (uint32_t f = rd32(FILL_LIST); f; f = rd32(f + 0x2B0)) {
+        if (n == FILL_MAX || !ok(f, 0x2C0)) return 0;              /* not a list we can walk: left to the game */
+        const char* why = "";
+        own[n] = fill_owner(f, &why);
+        int seen = 0; for (int i = 0; i < g_fill_nseen && !seen; i++) seen = g_fill_seen[i] == f;
+        if (!seen && g_fill_nseen < 48) {
+            g_fill_seen[g_fill_nseen++] = f;
+            fprintf(stderr, "[coop] fill2: screen fill 0x%08X (fade in %.2f s, peak %.2f s, out %.2f s) on: %s, %s\n", f,
+                    rdf(f + 0x160), rdf(f + 0x164), rdf(f + 0x168), own[n] ? (own[n] == 1 ? "P1's view only" : "P2's view only") : "both views", why);
+        }
+        if (own[n] != drop) kept[nk++] = f;
+        all[n++] = f;
+    }
+    if (nk == n) return 0;
+    for (int i = 0; i < n; i++) if (own[i] == drop) { wr32(all[i] + 0x2B0, 0); wr32(all[i] + 0x2B4, 0); }   /* an untrigger meanwhile unlinks it cleanly */
+    fill_link(kept, nk);
+    const uint64_t lr = c->lr;
+    t_in_fill = 1; const int ran = coop_call_addr(c, 0x00105E30u); t_in_fill = 0;
+    /* back: the listed order, minus what ended (+0x2A4 0), plus what got triggered meanwhile */
+    uint32_t fin[FILL_MAX * 2]; int nf = 0;
+    for (int i = 0; i < n; i++) if (vm_base[all[i] + 0x2A4]) fin[nf++] = all[i];
+    for (uint32_t f = rd32(FILL_LIST), g = 0; f && g < FILL_MAX && nf < FILL_MAX * 2 && ok(f, 0x2C0); f = rd32(f + 0x2B0), g++) {
+        int had = 0; for (int i = 0; i < n && !had; i++) had = all[i] == f;
+        if (!had && vm_base[f + 0x2A4]) fin[nf++] = f;
+    }
+    fill_link(fin, nf);
+    if (!ran) { fprintf(stderr, "[coop] fill2: 0x00105E30 is not in coop_call_addr: fills in both views\n"); g_fill2_on = 0; return 0; }
+    c->lr = lr;
+    g_fill_left[next - 1]++;
+    if (ms_now_c() - g_fill_ms >= 5000u) {
+        g_fill_ms = ms_now_c();
+        fprintf(stderr, "[coop] fill2: blends with the other player's fills left out: for P1's view %u, for P2's view %u (5 s)\n", g_fill_left[0], g_fill_left[1]);
+        g_fill_left[0] = g_fill_left[1] = 0;
+    }
+    return 1;
+}
+
+/* PS3RECOMP_COOP_TEST_HURT=<file> (test only): a line "<player 1|2> <fraction of max hit points>" in the file
+ * gives that hero a hit's two screen-side effects, the file is emptied, and the hit points are logged before and
+ * 1 s later: its HIT_POINTS lowered by the fraction of MAX_HIT_POINTS (CStep::set_CURRENT_HIT_POINTS 0x6ABD84;
+ * the HUD's low-health effects read it) and its DAMAGE_SCREEN_FILL (+0x2604) triggered with func_00104DB0, the
+ * call CHero::vf50 makes on a hit (0x14DC14). A damage record of its own (func_0030EA4C, kind 1, no source)
+ * never reached CHero::vf49 in the harness (SPLIT_UI.md 16). */
+static const char* g_hurt_file; static uint32_t g_hurt_poll, g_hurt_ms, g_hurt_hero; static float g_hurt_hp;
+static void hurt_test_tick(ppu_context* c, uint32_t hero, uint32_t cl)
+{
+    if (!g_hurt_file) return;
+    const uint32_t now = ms_now_c();
+    if (g_hurt_ms && now - g_hurt_ms >= 1000u) {
+        fprintf(stderr, "[coop] hurt test: P%d hit points %.1f -> %.1f 1 s later\n", g_hurt_hero == hero ? 1 : 2, g_hurt_hp, ok(g_hurt_hero, 0x7E0) ? rdf(g_hurt_hero + 0x7C0) : -1.0f);
+        g_hurt_ms = 0;
+    }
+    if (now - g_hurt_poll < 100u) return;
+    g_hurt_poll = now;
+    FILE* f = fopen(g_hurt_file, "r"); if (!f) return;
+    int p = 0; float fr = 0.0f; const int got = fscanf(f, "%d %f", &p, &fr); fclose(f);
+    if (got != 2) return;
+    f = fopen(g_hurt_file, "w"); if (f) fclose(f);
+    const uint32_t h = p == 1 ? hero : p == 2 ? cl : 0;
+    if (!ok(h, 0x2610) || fr <= 0.0f || fr >= 1.0f) { fprintf(stderr, "[coop] hurt test: '%d %.2f' ignored (player 1 or 2, fraction 0..1)\n", p, fr); return; }
+    const float mx = rdf(h + 0x7BC);
+    g_hurt_hero = h; g_hurt_hp = rdf(h + 0x7C0); g_hurt_ms = now | 1u;
+    const uint32_t fill = rd32(h + 0x2604);
+    ppu_context s = *c;
+    t_in_puppet = 1;
+    c->gpr[2] = GAME_TOC; c->gpr[3] = h; c->fpr[1] = g_hurt_hp - mx * fr;
+    const int hp = coop_call_addr(c, 0x006ABD84u); *c = s;
+    int fl = 0;
+    if (ok(fill, 0x2C0)) { c->gpr[2] = GAME_TOC; c->gpr[3] = fill; fl = coop_call_addr(c, 0x00104DB0u); *c = s; }
+    t_in_puppet = 0;
+    fprintf(stderr, "[coop] hurt test: P%d hit for %.0f%% of %.1f: hit points %.1f -> %.1f%s | DAMAGE_SCREEN_FILL 0x%08X %s\n", p, fr * 100.0f, mx, g_hurt_hp,
+            rdf(h + 0x7C0), hp ? "" : " (0x006ABD84 not in coop_call_addr)", fill, fl ? "triggered" : ok(fill, 0x2C0) ? "not triggered (0x00104DB0 not in coop_call_addr)" : "none on this hero");
+}
+
 /* Test of the put-back while P1 is in the air (AUTOPLAY_FINDINGS.md 8; tests/coop_ui_test.sh CASES=putback).
  * PS3RECOMP_COOP_TEST_PUTBACK=1: each time P1 has had no ground (+0x390) for 100 ms, a put-back is asked twice,
  * 500 ms apart, through the leash's own guards; =old asks the same with the rule before ce9dea7 (P1's spot as
@@ -2531,6 +2786,7 @@ static int puppet_tick(ppu_context* c)
     if (g_v2) view2_log(g_puppet_ref);
     if (rd32(hero + 0x390)) { g_p1_ground_pos[0] = rdpos(hero, 0); g_p1_ground_pos[1] = rdpos(hero, 1); g_p1_ground_pos[2] = rdpos(hero, 2); g_p1_ground_have = 1; }
     if (g_puppet_ref && g_clone_mode) { clone_down_tick(c, hero, g_puppet_ref); clone_unstick_tick(c, hero, g_puppet_ref); }
+    if (g_puppet_ref) hurt_test_tick(c, hero, g_puppet_ref);
     uint64_t t0_ = now_ns();
     coop_state rs; memset(&rs, 0, sizeof rs);
     int have = g_net_on && coop_net_remote(&rs, coop_net_now_ms());
@@ -2722,6 +2978,12 @@ __attribute__((constructor)) static void coop_register(void)
         ppu_native_register(0x002D07CCu, on_render_driver);
         fprintf(stderr, "[coop] remote: P2's view alternates with P1's while a friend receives the stream (leash %.0f cm)\n", g_leash);
     }
+    if (g_split_on || g_remote_on) {   /* SPLIT_UI.md 16: the screen fills per view */
+        const char* fl = getenv("PS3RECOMP_COOP_FILL2"); g_fill2_on = !(fl && fl[0] == '0');
+        if (g_fill2_on) ppu_native_register(0x00105E30u, on_fill_blend);
+        fprintf(stderr, "[coop] fill2: screen fills (damage tint, blur, desaturation) %s\n", g_fill2_on ? "only in the view of the player they belong to" : "off: in both views");
+    }
+    { const char* hf = getenv("PS3RECOMP_COOP_TEST_HURT"); if (hf && hf[0]) { g_hurt_file = hf; fprintf(stderr, "[coop] test: PS3RECOMP_COOP_TEST_HURT=%s\n", hf); } }
     /* docs/coop/SPLIT_MENU.md + SPLIT_UI.md: the menus per player; on by default whenever P2 has its own
      * view (split screen or the online stream). Online without it, the friend's power menu slowed
      * the whole world and listened to pad 0 only, so the friend could neither steer nor close it. */
@@ -2742,6 +3004,13 @@ __attribute__((constructor)) static void coop_register(void)
               if (pw && pw[0] && strcasecmp(pw, "auto") && strcasecmp(pw, "ice") && strcasecmp(pw, "fire") && strcasecmp(pw, "cole"))
                   fprintf(stderr, "[coop] p2powers: PS3RECOMP_COOP_P2_POWERS=%s unknown (auto, cole, ice, fire): P1's set\n", pw);
               const int r = ppu_native_register(0x0012591Cu, on_save_serialize);
+              { const char* tr = getenv("PS3RECOMP_COOP_P2POW_TRACE"); g_pt_on = tr && tr[0] == '1'; }
+              if (g_p2pow || g_pt_on) ppu_native_register(0x00125074u, on_pow_side);
+              { const char* tr = getenv("PS3RECOMP_COOP_P2POW_TRACE"); if (tr && tr[0] == '1') { g_pt_on = 1;
+                  const int e = ppu_native_register(0x00124B38u, on_pt_flags)
+                              | ppu_native_register(0x00128C74u, on_pt_slot1) | ppu_native_register(0x00055EF8u, on_pt_slotlist);
+                  int nt = 0; ppu_native_table(&nt);
+                  fprintf(stderr, "[coop] test: PS3RECOMP_COOP_P2POW_TRACE=1%s (native hooks %d)\n", e ? " NOT all registered (table full)" : "", nt); } }
               { const char* ts = getenv("PS3RECOMP_COOP_TEST_SAVE"); if (ts && ts[0] == '1') { g_test_save = 1; fprintf(stderr, "[coop] test: PS3RECOMP_COOP_TEST_SAVE=1\n"); } }
               fprintf(stderr, "[coop] p2powers: %s (%s%s%s)%s\n", g_p2pow == 1 ? "ice: Kuo's package on for P2, the fire side off" : g_p2pow == 2 ? "fire: Nix's package on for P2, the ice side off" : "P1's set",
                       pw && pw[0] ? pw : "auto", ch && ch[0] ? ", p2_char " : "", ch && ch[0] ? ch : "", r ? " | save guard NOT registered" : " | save guard on");

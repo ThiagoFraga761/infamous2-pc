@@ -203,6 +203,11 @@ extern "C" int coop_call_addr(struct ppu_context* c, uint32_t addr)
     case 0x00127EDCu: func_00127EDC(c); break;   /* ask for an autosave (S, 1), the test's */
     case 0x00125804u: func_00125804(c); break;   /* may a save start now (S) -> r3 */
     case 0x001261A8u: func_001261A8(c); break;   /* serialize S into the save thread's buffer (T, S+0x20) */
+    case 0x00124B38u: func_00124B38(c); break;   /* power flags with the karma range cut (S, p) -> r3 */
+    case 0x00125074u: func_00125074(c); break;   /* power's karma side against the karma now (S, p) -> r3 */
+    case 0x00128C74u: func_00128C74(c); break;   /* set a loadout slot (S, slot, powerk) */
+    case 0x00105E30u: func_00105E30(c); break;   /* blend the active screen fills into the post state (0x9D67A0) */
+    case 0x00104DB0u: func_00104DB0(c); break;   /* trigger a screen fill (fill) */
     case 0x0001FE34u: func_0001FE34(c); break;   /* CAnimation::set_MASTER_SPEED (anim, f1) */
     /* P2 possessing an ally NPC (coop_ally.c, docs/coop/POSSESS.md) */
     case 0x002A2B78u: func_002A2B78(c); break;   /* spawn a proxy file (out, site, file id, 0, -1) */
@@ -218,10 +223,6 @@ extern "C" int coop_call_addr(struct ppu_context* c, uint32_t addr)
     case 0x0006C810u: func_0006C810(c); break;   /* CAngelIceAttackTactic end forced attack (tactic) */
     case 0x0046B568u: func_0046B568(c); break;   /* CXo::get_pos (obj) -> v2 */
     case 0x006ABD84u: func_006ABD84(c); break;   /* CStep::set_CURRENT_HIT_POINTS (step, f1) */
-    default: return 0;
-    }
-    COOP_DRAIN(c);
-    return 1;
     case 0x001DF148u: func_001DF148(c); break;   /* CNpc::set_ENEMY_OVERRIDE (npc, obj) */
     case 0x0036F1CCu: func_0036F1CC(c); break;   /* CStrategy enable all tactics (strategy, on) */
     case 0x001B0BCCu: func_001B0BCC(c); break;   /* an object's init script (obj) */
@@ -230,6 +231,10 @@ extern "C" int coop_call_addr(struct ppu_context* c, uint32_t addr)
     case 0x003441A8u: func_003441A8(c); break;   /* relation of a step to another (step, other) -> r3 */
     case 0x00346DBCu: func_00346DBC(c); break;   /* set hostile faction (step, kind, relation) */
     case 0x006B413Cu: func_006B413C(c); break;   /* CNpcSkill::set_gun (skill, gun) */
+    default: return 0;
+    }
+    COOP_DRAIN(c);
+    return 1;
 }
 #endif /* INFAMOUS_COOP */
 extern uint32_t ppu_vm_size;                  /* ppu_loader.cpp: the OOB guard */

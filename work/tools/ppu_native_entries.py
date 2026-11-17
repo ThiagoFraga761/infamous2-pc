@@ -113,6 +113,11 @@ PROBES = [
     0x002A5BBC,     # CParticleSystem::vf43 draw for a view (co-op: the lit source's emitters)
     0x002B91F4,     # CLightningEmitter::vf13 draw for a view (co-op: the ping's glow skipped in the other view)
     0x0012591C,     # save serializer (co-op: always P1's loadout and power flags, docs/coop/P2_POWERS.md)
+    0x00124B38,     # power flags (co-op trace: what the power menu asks, docs/coop/P2_POWERS.md 6)
+    0x00125074,     # power's karma side (co-op: P2's side while S holds P2's)
+    0x00128C74,     # set a loadout slot (co-op trace)
+    0x00055EF8,     # a slot's recent-power list to script (co-op trace)
+    0x00105E30,     # blend the active screen fills (co-op: per view, docs/coop/SPLIT_UI.md 16)
 ]
 
 # func_00314BC8's inner loop, ~85% of the function and ~5% of the main thread

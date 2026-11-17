@@ -115,7 +115,7 @@ Infra: PROBES novos `0x00189F74`, `0x0042A090`, `0x004299EC`, `0x00429CDC`, `0x0
 | menu de poderes 690/691 | quem abriu | menu2 (SPLIT_MENU.md) |
 | pausa 688 e o que abre | quem apertou START | menu2/pausa acima |
 | rádio `CRadio` | global | só o do C1 toca |
-| preenchimento de tela `CFill` (vermelho de dano, DOF, blur, fundo de pausa) | jogador | **não roteado** (não é `CUno`; vira pós-processo global) |
+| preenchimento de tela `CFill` (vermelho de dano, DOF, blur, fundo de pausa) | jogador | por view desde §16 (não é `CUno`; o blend do pós-processo deixa de fora os do outro jogador) |
 | tremor de câmera | jogador | cada câmera é própria (v1/v2); tremor por câmera **[guess]** |
 | vibração | jogador | `cellPad` por porta; não mexido **[guess]**: o pad de cada herói |
 
@@ -535,3 +535,77 @@ os dois pausam → 0 ticks, volta a 88). O "P2 moved 0 cm" depois do primeiro pa
 (-50635,-16276), igual à execução de 08:20.
 
 As execuções desta seção rodaram com o trabalho dos aliados ainda não commitado no `coop.c`/`coop_ally.c`.
+
+---
+
+## 16. Preenchimentos de tela (`CFill`) por view: vermelho de dano, pouca vida, blur (15/11)
+
+### 16.1 Caminho **[code]**
+
+- `CFill::trigger` (0x4D86BC) e `CHero::vf50` (dano; 0x14DC14 dispara `DAMAGE_SCREEN_FILL` = herói `+0x2604`,
+  `WATER_DAMAGE_SCREEN_FILL` = `+0x2608`) chamam `func_00104DB0`: calcula os tempos (`+0x280..+0x28C`) e põe o
+  fill no fim da lista ativa `{cabeça 0x9D67A0, cauda 0x9D67A4}` (próximo `+0x2B0`, anterior `+0x2B4`, ligado
+  `+0x2A4`).
+- Uma vez por quadro, **depois** do driver de render (`func_001DB544`: `0x2D07CC` em 0x1DB7BC, `func_0042C680` em
+  0x1DB990), `func_0042C680` chama `func_00105E30(0x9D67A0)`: parte do estado base `0x9D25E0`, mistura cada fill
+  da lista (`func_00105124`, que também encerra o fill cujo tempo acabou: `func_001048A4` zera `+0x2A4` e
+  desliga da lista) e grava o estado de pós-processo em `0x9D24E0..0x9D25E0` (`[0x9D26F0]` aponta para
+  `0x9D24D0`). O próximo quadro desenha com ele. Não há estado por view: um fill de qualquer jogador valia para
+  as duas metades.
+
+### 16.2 Correção (`coop.c`, `PS3RECOMP_COOP_FILL2`, ligado com a tela dividida ou o stream; `=0` desliga)
+
+A tela dividida desenha uma view por quadro, alternando, e `g_split_k` depois do driver já é a view do próximo
+quadro. Então o gancho em `func_00105E30` (PROBE novo) faz a mistura **sem os fills do jogador cuja view o
+próximo quadro não é**:
+
+| Fill | Dono |
+|---|---|
+| `+0x2604/+0x2608/+0x260C` do herói 1 / do clone | P1 / P2 (o clone tem os próprios: os do C2) |
+| sob um `CMenu` com dono no menu2 (menu de poderes, pausa) | o dono do menu |
+| sob um `CMenu` sem dono | as duas views |
+| do contêiner C1 / C2 (`hud_world`) | P1 / P2 |
+| o resto (nível) | as duas views |
+
+Os fills deixados de fora saem da lista só durante a mistura (próximo/anterior zerados, então um untrigger no
+meio desliga limpo) e voltam no lugar depois; um que a mistura encerrou fica fora, um disparado no meio fica no
+fim. Lista com mais de 64 ou ponteiro inválido: a mistura roda como o jogo faz. Log: `fill2: screen fill 0x...
+(fade in/peak/out) on: P1's view only|P2's view only|both views, <motivo>` (uma vez por fill) e, a cada 5 s,
+`blends with the other player's fills left out: for P1's view N, for P2's view M`.
+
+### 16.3 Teste
+
+`PS3RECOMP_COOP_TEST_HURT=<arquivo>` (só teste): uma linha `<1|2> <fração>` dá ao herói os dois efeitos de tela de
+um golpe: `HIT_POINTS` cai a fração de `MAX_HIT_POINTS` (`CStep::set_CURRENT_HIT_POINTS`; os efeitos de pouca
+vida do HUD leem isso) e o `DAMAGE_SCREEN_FILL` dele dispara com `func_00104DB0`, a chamada que `CHero::vf50` faz
+num golpe. Um registro de dano próprio (`func_0030EA4C`, tipo 1, sem fonte, imediato) **não chegou** ao
+`CHero::vf49` no harness (nenhuma linha do observador do dano); não segui. Caso `CASES=hurt` (`FILL2=0` para o
+antes): P2 leva 70%, 8 s depois P1 leva 70%; prints a cada 3 quadros (as views alternam) de 0 a 2,5 s depois de
+cada golpe em `hurt_p2/`, `hurt_p1/` e folhas `hurt_p2.png`, `hurt_p1.png`.
+
+### 16.4 Resultado **[measured]**
+
+O golpe dispara 3 fills por herói: o `DAMAGE_SCREEN_FILL` (0,05/0,10/0,50 s, o vermelho) e dois do HUD (C1 ou
+C2): um de 0,5 s e um que entra em 0,5 s e fica (o escurecido/cinza com veias vermelhas de pouca vida).
+
+- sem (`FILL2=0`, `runs/coopui_hurt_013121_3166540`): o vermelho do golpe no P2 aparece nas duas views; depois,
+  o cinza de pouca vida do P2 fica também na view do P1 (no golpe do P1 a view do P1 já está cinza antes do
+  vermelho);
+- com (`runs/coopui_hurt_013215_3182426`): golpe no P2 → `screen fill 0x4A41AB00 ... on: P2's view only, the
+  hero's screen fill`, `0x4A41AE00`/`0x4A4492A0 ... P2's view only, P2's HUD (C2)`; vermelho e depois cinza **só
+  na view do P2**, a do P1 limpa. Golpe no P1 → os três do P1 (`hero's screen fill`, `C1`) só na view do P1; a do P2
+  continua só com o próprio cinza, sem vermelho. `blends with the other player's fills left out: for P1's view
+  142, for P2's view 131 (5 s)`.
+- Lado a lado (linha de cima sem, de baixo com): `ab_hurt_p2.png` e `ab_hurt_p1.png` na pasta da execução com a
+  correção. A view de cada quadro foi conferida pelo medidor de vida do HUD (o do P2 só desenha na view do P2,
+  seção 2.1): o quadro escurecido tem o medidor baixo.
+- Os prints são o quadro de cada view (o `ENG_SHOT` pega a view que o quadro desenhou); na janela a do P1 é a
+  metade de cima e a do P2 a de baixo.
+- De bônus, o blur do menu de poderes (fill filho do 690) agora é do dono do menu: `screen fill 0x4930D9B0 ...
+  P2's view only, under a menu the player owns` (`runs/coopui_p2powers_013307_3202763`, `menu_p2/`: a view do P1
+  sem blur com o menu do P2 aberto; antes, `runs/coopui_p2powers_011545_2911074/menu_p2/`, a view do P1
+  borrada).
+
+**Limites:** um fill de C1 que a história dispara só pelo script do herói 1 (fade de cutscene, por exemplo) fica
+só na metade do P1 se o C2 não disparar a cópia dele; não vi nenhum nos testes. A onda do pulso (15.1) não é
+`CFill` e continua nas duas views.
