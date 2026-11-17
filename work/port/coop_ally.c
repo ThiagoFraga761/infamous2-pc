@@ -1489,8 +1489,85 @@ static void poss_tick(ppu_context* c, uint32_t hero, uint32_t cl)
     }
 }
 
+/* ---- PS3RECOMP_COOP_P2_SCANKUO=1 (POSSESS.md 11): find the live, script-configured Kuo of a mission and
+ * dump what the mission set on her. Her record = entry 0 of her proxy file (0x78D kuo_fbi, 0x78E conduit,
+ * 0x78F prisoner); a CNpc (0x8E0908) whose +0x14 is that record is her. Guest heap scanned for it. */
+static const char* vt_name(uint32_t vt)
+{
+    switch (vt) {
+    case 0x8E0908u: return "CNpc"; case 0x8E0C70u: return "CNpcSkill"; case 0x8D4F98u: return "CAngelCustomStrategy";
+    case 0x931CA8u: return "CSkirmishStrategy"; case 0x8D7A58u: return "CAngelIceAttackTactic"; case 0x8D79D0u: return "CBuddyAttackTactic";
+    case 0x8D7B28u: return "CFollowHeroTactic"; case 0x8DD478u: return "CGun"; case 0x8E4CA8u: return "CMoveToPointSkill";
+    case 0x8E52A0u: return "CAnimSkill"; case 0x8E7F98u: return "CCustomStrategy"; case 0x8D9D60u: return "CDevilStrategy";
+    default: return "";
+    }
+}
+static void dump_ptrs(const char* tag, uint32_t o, uint32_t n)
+{
+    fprintf(stderr, "[coop kuoscan] %s 0x%08X vt %08X:", tag, o, ok(o, 4) ? rd32(o) : 0);
+    for (uint32_t k = 4; k < n && ok(o, k + 4); k += 4) {
+        const uint32_t w = rd32(o + k);
+        if (w >= 0x40000000u && w < 0x50000000u && ok(w, 8)) { const uint32_t vt = rd32(w); if (vt >= 0x8D0000u && vt < 0x940000u) fprintf(stderr, " +%X=%08X(%08X %s)", k, w, vt, vt_name(vt)); }
+    }
+    fprintf(stderr, "\n");
+}
+static uint32_t g_ks_ms, g_ks_n;
+static void kuo_scan(ppu_context* c)
+{
+    static int on = -1; if (on < 0) on = getenv("PS3RECOMP_COOP_P2_SCANKUO") != NULL;
+    if (!on) return;
+    const uint32_t now = ms_now();
+    if (now - g_ks_ms < 4000u || g_ks_n > 40) return;
+    g_ks_ms = now; g_ks_n++;
+    uint32_t recs[3] = { 0 }; static const uint32_t syms[3] = { 0x78Du, 0x78Eu, 0x78Fu };
+    for (int i = 0; i < 3; i++) {
+        const uint32_t h = call(c, 0x000AAFB4u, PROXY_REG, 0, syms[i]);
+        if (ok(h, 0x18) && rd32(h) == syms[i] && rd32(h + 0x14)) { const uint32_t cell = rd32(rd32(h + 0x10)); recs[i] = ok(cell, 4) ? rd32(cell) : 0; }
+    }
+    if (!recs[0] && !recs[1] && !recs[2]) { fprintf(stderr, "[coop kuoscan] no Kuo pack loaded\n"); return; }
+    int found = 0;
+    for (uint32_t a = 0x40000000u; a < 0x4C000000u && found < 4; a += 0x10) {
+        if (rd32(a) != VT_CNPC) continue;
+        const uint32_t r = rd32(a + 0x14);
+        int i = -1; for (int k = 0; k < 3; k++) if (recs[k] && r == recs[k]) i = k;
+        if (i < 0) continue;
+        found++;
+        const uint32_t mgr = rd32(a + 0x378), sk = ok(mgr, 0x40) ? call(c, 0x002F6FF8u, mgr, 397, 0) : 0;
+        const uint32_t gun = ok(sk, 0x400) ? rd32(sk + 0x354) : 0, st = ok(sk, 0x400) ? rd32(sk + 0x350) : 0;
+        float p[3]; get_pos(c, a, p);
+        fprintf(stderr, "[coop kuoscan] Kuo (file 0x%X) CNpc 0x%08X at (%.0f,%.0f,%.0f) hp %.0f/%.0f kind %d | skill 0x%08X mode +360 %d +3A4 %d +3A0 %u | gun 0x%08X vt %08X clip %d/%d | strategy 0x%08X vt %08X %s | root 0x%08X vt %08X child %08X | killable %u\n",
+                syms[i], a, (double)p[0], (double)p[1], (double)p[2], (double)rdf(a + 0x7C0), (double)rdf(a + 0x7BC), (int)rd32(a + 0x1280),
+                sk, ok(sk, 0x400) ? (int)rd32(sk + 0x360) : -9, ok(sk, 0x400) ? (int)rd32(sk + 0x3A4) : -9, ok(sk, 0x400) ? vm_base[sk + 0x3A0] : 0,
+                gun, ok(gun, 4) ? rd32(gun) : 0, ok(gun, 0x300) ? (int)rd32(gun + 0x2D4) : -1, ok(gun, 0x300) ? (int)rd32(gun + 0x2D8) : -1,
+                st, ok(st, 4) ? rd32(st) : 0, ok(st, 4) ? vt_name(rd32(st)) : "", rd32(mgr + 0x34), ok(rd32(mgr + 0x34), 4) ? rd32(rd32(mgr + 0x34)) : 0,
+                ok(sk, 0x30) && ok(rd32(sk + 0x24), 4) ? rd32(rd32(sk + 0x24)) : 0, ok(sk, 0x800) ? vm_base[sk + 0x7D9] : 0);
+        if (g_ks_n <= 3 || (g_ks_n % 5) == 0) {
+            if (ok(st, 0x200)) dump_ptrs("strategy", st, 0x200);
+            if (ok(sk, 0x820)) dump_ptrs("npc skill", sk, 0x820);
+            if (ok(gun, 0x300)) { dump_ptrs("gun", gun, 0x300); fprintf(stderr, "[coop kuoscan] gun record 0x%08X type 0x%X\n", rd32(gun + 0x14), ok(rd32(gun + 0x14), 4) ? rd32(rd32(gun + 0x14)) : 0); }
+            /* tactics reachable from the strategy: one level */
+            for (uint32_t k = 4; k < 0x200 && ok(st, 0x200); k += 4) {
+                const uint32_t w = rd32(st + k);
+                if (!(w >= 0x40000000u && w < 0x50000000u && ok(w, 0x700))) continue;
+                const uint32_t vt = rd32(w);
+                if (vt == 0x8D7A58u || vt == 0x8D79D0u) {
+                    const int n = (int)rd32(w + 0x54); const uint32_t tab = rd32(w + 0x50);
+                    fprintf(stderr, "[coop kuoscan] %s 0x%08X: attacks %d, current +5EC %08X forced +654 %d +658 %X target +5E8 %08X prio %d", vt_name(vt), w, n, rd32(w + 0x5EC), (int)rd32(w + 0x654), rd32(w + 0x658), rd32(w + 0x5E8), (int)rd32(w + 0x28));
+                    for (int e = 0; e < n && e < 8 && ok(tab, 176 * (uint32_t)n); e++) {
+                        fprintf(stderr, " | entry %d:", e);
+                        for (uint32_t q = 0; q < 0x40; q += 4) fprintf(stderr, " %08X", rd32(tab + 176 * (uint32_t)e + q));
+                    }
+                    fprintf(stderr, "\n");
+                }
+            }
+        }
+    }
+    if (!found) fprintf(stderr, "[coop kuoscan] Kuo records 0x%08X/0x%08X/0x%08X loaded, no CNpc of them in 0x40000000..0x4C000000\n", recs[0], recs[1], recs[2]);
+}
+
 void coop_ally_tick(struct ppu_context* c, uint32_t hero, uint32_t cl)
 {
+    kuo_scan(c);
     poss_tick(c, hero, cl);
     if (g_poss > 0) return;   /* possess: no doppelganger body (the clone stays Cole for now) */
     if (g_state != A_READY || g_body_full != BODY_DOP) return;
