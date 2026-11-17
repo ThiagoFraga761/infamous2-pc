@@ -23776,10 +23776,10 @@ index ce99e681..9f43916f 100644
  #endif
 diff --git a/libs/video/rsx_ui.cpp b/libs/video/rsx_ui.cpp
 new file mode 100644
-index 00000000..e4f714da
+index 00000000..edd0e618
 --- /dev/null
 +++ b/libs/video/rsx_ui.cpp
-@@ -0,0 +1,675 @@
+@@ -0,0 +1,677 @@
 +/*
 + * ps3recomp - a user interface over the game's window (Dear ImGui, Vulkan).
 + * See rsx_ui.h for the threads, rsx_ui_vk.h for the backend's side.
@@ -24210,8 +24210,10 @@ index 00000000..e4f714da
 +    }
 +    /* Escape opens and closes the menu like F1: it used to quit the game on
 +     * the spot, unsaved progress and all. Quitting is in the menu. */
-+    if (e->type == SDL_KEYDOWN && !e->key.repeat && (sym == SDLK_F1 || sym == SDLK_ESCAPE)) {
-+        rsx_ui_set_menu_open(!U.menu);
++    if (e->type == SDL_KEYDOWN && (sym == SDLK_F1 || sym == SDLK_ESCAPE)) {
++        /* Its auto-repeats are the menu's too: let through, a held Escape
++         * reached the window's own Escape-quits and closed the game. */
++        if (!e->key.repeat) rsx_ui_set_menu_open(!U.menu);
 +        return 1;
 +    }
 +    /* Hidden, nothing reads the events: queued, they would replay into the
