@@ -47,6 +47,11 @@ Vulkan.
 > ele transforma o **seu** executável em código na **sua** máquina, e esse
 > código não pode ser distribuído. Veja [Como jogar](#como-jogar).
 
+> ⚠️ **O único endereço oficial é
+> [github.com/ThiagoFraga761/infamous2-pc](https://github.com/ThiagoFraga761/infamous2-pc).**
+> Há cópias falsas deste projeto que mandam baixar um ".exe" de outros sites.
+> Este projeto nunca distribui o jogo nem executáveis prontos.
+
 | | |
 |---|---|
 | ![Cole no píer de Empire City](docs/screenshots/01-pier.jpg) | ![Cutscene de abertura](docs/screenshots/02-cutscene.jpg) |
@@ -580,6 +585,11 @@ no emulator:
 > download.** You need your own copy, dumped from your own PS3. The build turns
 > **your** executable into code on **your** machine, and that code must not be
 > shared.
+
+> ⚠️ **The only official address is
+> [github.com/ThiagoFraga761/infamous2-pc](https://github.com/ThiagoFraga761/infamous2-pc).**
+> Fake copies of this project point to an ".exe" on other sites. This project
+> never ships the game or prebuilt executables.
 
 ## What's new in v0.1.0
 
