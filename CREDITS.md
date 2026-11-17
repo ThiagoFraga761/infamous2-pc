@@ -20,6 +20,38 @@
   (`libs/video/vulkan/fsr1/`, `libs/video/vulkan/smaa/`).
 - **[Dear ImGui](https://github.com/ocornut/imgui)** (MIT): the launcher and the
   in-game menu. `scripts/setup.sh` fetches it at a fixed tag.
+- **[SamiEnazi/infamous2-port](https://github.com/SamiEnazi/infamous2-port)**
+  (MIT, Copyright (c) 2026 Sami Enazi): the PS3 NaN rules (SAT, MIN/MAX,
+  SEQ/SNE, POW) and `RSX_FP_OWNPX` (a texel read at the fragment's own pixel)
+  of their fix for the black spots on faces in cutscenes on AMD GPUs, v0.5.5 and
+  v0.5.6 (commits `edf88ee`, `59301c2`), adapted in
+  `libs/video/rsx_fp_decompiler.c` (patch `work/patches/ps3recomp.patch`).
+  Their licence:
+
+```
+MIT License
+
+Copyright (c) 2026 Sami Enazi
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
 - **inFAMOUS Mod Manager** by **tiffsomniac** (0.2): the format of the community's
   mods (`mod.json`, `modular.json`, whole `.xpps` files, `texture_patches/` and
   `xpps_patches/`). The port reads the format; it does not use the Manager's

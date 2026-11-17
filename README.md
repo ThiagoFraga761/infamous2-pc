@@ -566,6 +566,12 @@ disco.
 - **[FidelityFX FSR 1](https://github.com/GPUOpen-Effects/FidelityFX-FSR)**
   (AMD, MIT) e **[SMAA](https://github.com/iryoku/smaa)** (MIT): os shaders da
   cadeia de pós, incluídos no patch do ps3recomp.
+- **[SamiEnazi/infamous2-port](https://github.com/SamiEnazi/infamous2-port)**
+  (MIT): as regras de NaN do PS3 e a leitura no próprio pixel (`RSX_FP_OWNPX`)
+  dos shaders de fragmento, do conserto das manchas pretas nos rostos das
+  cutscenes em GPUs AMD (v0.5.5 e v0.5.6, commits `edf88ee` e `59301c2`),
+  adaptadas em `libs/video/rsx_fp_decompiler.c`. Ligadas por padrão só em AMD
+  fora do RADV.
 - **inFAMOUS Mod Manager**, de **tiffsomniac**: o formato dos mods da
   comunidade (`mod.json`, `modular.json`, arquivos `.xpps` inteiros, patches de
   textura e patches xpps) que o port lê em **Mods > Mods da comunidade**. O
@@ -975,6 +981,12 @@ by frame time, not average. Before that:
   lv2, and the tool used to decrypt the executable.
 - **FidelityFX FSR 1** (AMD, MIT) and **SMAA** (MIT): the post chain's
   shaders, carried in the ps3recomp patch.
+- **[SamiEnazi/infamous2-port](https://github.com/SamiEnazi/infamous2-port)**
+  (MIT): the PS3 NaN rules and the own-pixel texture read (`RSX_FP_OWNPX`) in
+  the fragment shaders, from their fix for the black spots on faces in
+  cutscenes on AMD GPUs (v0.5.5 and v0.5.6, commits `edf88ee` and `59301c2`),
+  adapted in `libs/video/rsx_fp_decompiler.c`. On by default only on AMD
+  drivers other than RADV.
 - **inFAMOUS Mod Manager**, by **tiffsomniac**: the format of the community's
   mods (`mod.json`, `modular.json`, whole `.xpps` files, texture patches and
   xpps patches) that the port reads in **Mods > Community mods**. The format
