@@ -22,6 +22,7 @@
   <a href="#english"><b>English below</b></a> ·
   <a href="docs/ARQUIVOS_NECESSARIOS.md">Arquivos necessários</a> ·
   <a href="docs/OPCOES.md">Opções</a> ·
+  <a href="#mods-co-op-upscalers-e-remaster">Mods (co-op, FSR, remaster)</a> ·
   <a href="docs/ROADMAP.md">Roadmap</a> ·
   <a href="CHANGELOG.md">Changelog</a> ·
   <a href="docs/NOTES.md">Notas técnicas</a>
@@ -324,19 +325,88 @@ padrão.
 | **F1** ou **Esc** | abre e fecha o menu |
 | **F11** ou **Alt+Enter** | tela cheia / janela |
 
-## Mod de co-op (tela dividida e rede)
+## Mods: co-op, upscalers e remaster
 
-O co-op é um **mod**, fora do build padrão:
+Tudo o que o PS3 não fazia fica num **mod**, com código separado. Cada mod tem
+uma opção do CMake que o tira do build e uma chave em `[mods]` no
+`user/settings.ini` que o desliga na hora de jogar. Com todos desligados, o port
+desenha e joga exatamente como o PS3 ([docs/MODS.md](docs/MODS.md)).
+
+### Co-op para dois jogadores
+
+O inFAMOUS 2 original é só para um jogador. O mod de co-op coloca um segundo
+Cole (o P2) no mesmo mundo, com controle, câmera, poderes e menus próprios.
 
 ```sh
-scripts/build.sh --coop          # ou: build-from-my-disc.sh --coop / .bat -Coop
-work/coop-stream.sh              # dois jogadores numa máquina (tela dividida com PS3RECOMP_COOP_SPLIT=1)
-work/coop-pc.sh / coop-rog.sh    # dois PCs pela rede
+scripts/build.sh --coop            # ou: build-from-my-disc.sh --coop / .bat -Coop
+work/coop-stream.sh                # um PC, dois controles (tela dividida: [coop] split = 1)
+work/coop-host.sh                  # online: este PC hospeda o mundo
+work/coop-join.sh <ip> <código>    # online: o amigo entra (só recebe vídeo e manda o controle)
 ```
 
+- **Tela dividida:** P1 em cima, P2 embaixo. Cada metade tem o próprio HUD.
+- **Menus por jogador:**
+  - a pausa (START), o mapa (SELECT) e os menus de poderes (segurar ← ou →)
+    abrem só para quem apertou, e o mundo segue rodando para o outro;
+  - o pulso elétrico (L3) acende as fontes de energia só na tela de quem pulsou.
+- **Online no mundo do anfitrião:** quem hospeda roda o jogo e transmite a
+  visão do P2 em H.264 (VAAPI, UDP 47100/47101). O amigo roda só um cliente
+  leve, que decodifica na GPU (testado num ROG Ally), e manda o controle de
+  volta. Pareamento por código; ping e qualidade no ícone de Wi-Fi.
+- **P2 nunca se perde:** se ficar preso parado por 6 s ou se afastar demais, ele
+  é recolocado perto do P1, sempre num ponto com chão.
+- **Personagens e skins** (`[mods] coop_characters = 1`):
+  - **`[coop] p2_char`** escolhe o corpo do P2. As opções são:
+    - os aliados Zeke, Kuo e Nix;
+    - John, Bertrand, Sara, Laroche e Wolfe;
+    - polícia e milícia;
+    - soldados de gelo e monstros do pântano;
+    - lista completa em [docs/coop/ALLIES.md](docs/coop/ALLIES.md).
+  - Os personagens que não são o Cole copiam a pose de um Cole escondido, que
+    continua controlando os poderes e a física.
+  - **`[coop] p2_skin`** e **`p1_skin`** trocam a roupa do Cole.
+- **Poderes do P2** (`[coop] p2_powers = auto|cole|ice|fire`): o P2 pode ter o
+  gelo ou o fogo enquanto o P1 fica com os dele. No `auto`, Kuo usa gelo e Nix
+  usa fogo. O save guarda sempre só os poderes do P1.
+- **Em andamento:** o P2 controlando os aliados de verdade, com as animações e
+  os ataques deles (`PS3RECOMP_COOP_P2_MODE=possess`, experimental,
+  [docs/coop/POSSESS.md](docs/coop/POSSESS.md)).
+
 Sem `--coop` o executável não tem nada do co-op e as variáveis
-`PS3RECOMP_COOP_*` são ignoradas. As chaves e o que mudar no código para
-Windows/macOS: [docs/coop/MOD_BUILD.md](docs/coop/MOD_BUILD.md).
+`PS3RECOMP_COOP_*` são ignoradas. Chaves, portas e o que mudar para
+Windows/macOS: [docs/coop/MOD_BUILD.md](docs/coop/MOD_BUILD.md). Detalhes da
+tela dividida: [docs/coop/SPLIT_UI.md](docs/coop/SPLIT_UI.md).
+
+### Upscalers (mod `upscale`)
+
+O jogo desenha numa resolução menor e o upscaler reconstrói a imagem na
+resolução da tela.
+
+- **AMD FSR 2.2:** o padrão, incluído com código aberto (MIT). Usa vetores de
+  movimento tirados das matrizes de cada desenho e a profundidade da cena. Custa
+  0,5 ms por quadro a 2560×1600 numa RX 9070 XT.
+- **FSR 3.1:** em ajuste.
+- **NVIDIA DLSS:** carregado do driver, só em placas NVIDIA.
+- **Intel XeSS:** carregado da biblioteca da Intel quando ela existe.
+- **FSR 4:** não tem versão nativa para Linux/Vulkan. A AMD só publica DLLs
+  para Windows.
+
+Veja [docs/UPSCALERS.md](docs/UPSCALERS.md).
+
+### Remaster (mod `remaster`)
+
+Gráficos acima do PS3, cada item com o custo medido:
+
+- filtro anisotrópico 16×;
+- sombras com o dobro de resolução e PCF 5×5;
+- reflexos em 2×;
+- partículas em resolução cheia;
+- distância de detalhe maior;
+- SSAO nativo em resolução cheia (em teste);
+- pacotes de texturas (PNG ou BC7) e troca de shaders com recarga no F7.
+
+O preset recomendado custa cerca de 1% do fps. Veja
+[docs/REMASTER.md](docs/REMASTER.md).
 
 ## Idioma
 
@@ -690,13 +760,88 @@ work/play.sh --title    # straight to inFAMOUS 2's new-game screen
     (`F=SQUARE Q=NONE`).
   - **F11**/**Alt+Enter** toggles full screen.
 
-## Co-op mod
+## Mods: co-op, upscalers, remaster
 
-Co-op (split screen and network) is a mod, outside the default build:
-`scripts/build.sh --coop` (or `build-from-my-disc.sh --coop`), then
-`work/coop-stream.sh` (one machine) or `work/coop-pc.sh` / `coop-rog.sh`
-(network). Without it the `PS3RECOMP_COOP_*` variables do nothing. Switches
-and porting notes: [docs/coop/MOD_BUILD.md](docs/coop/MOD_BUILD.md).
+Everything the PS3 did not do is a **mod**, in its own sources. A CMake option
+leaves it out of the build, and a `[mods]` switch in `user/settings.ini` turns it
+off at run time. With every mod off, the port draws and plays what the PS3 did
+([docs/MODS.md](docs/MODS.md)).
+
+### Two-player co-op
+
+inFAMOUS 2 is single-player on the PS3. The co-op mod adds a second Cole (P2) to
+the same world, with his own controller, camera, powers and menus.
+
+```sh
+scripts/build.sh --coop            # or build-from-my-disc.sh --coop / .bat -Coop
+work/coop-stream.sh                # one PC, two pads (split screen: [coop] split = 1)
+work/coop-host.sh                  # online: this PC hosts the world
+work/coop-join.sh <ip> <code>      # online: the friend joins (video in, controller out)
+```
+
+- **Split screen:** P1 on top, P2 at the bottom. Each half has its own HUD.
+- **Per-player menus:**
+  - pause (START), map (SELECT) and the power menus (hold ← or →) open only for
+    whoever pressed them, and the world keeps running for the other player;
+  - the electric pulse (L3) highlights power sources only in the pulser's view.
+- **Online, in the host's world:** the host runs the game and streams P2's view
+  as H.264 (VAAPI, UDP 47100/47101). The friend runs a thin client that decodes
+  on the GPU (tested on a ROG Ally) and sends the controller back. Pairing is by
+  code; ping and quality show on the Wi-Fi icon.
+- **P2 is never lost:** if stuck in place for 6 s or too far away, P2 is put back
+  near P1, always on a spot with ground.
+- **Characters and skins** (`[mods] coop_characters = 1`):
+  - **`[coop] p2_char`** picks P2's body. The options are:
+    - the allies Zeke, Kuo and Nix;
+    - John, Bertrand, Sara, Laroche and Wolfe;
+    - police and militia;
+    - ice soldiers and swamp monsters;
+    - full list in [docs/coop/ALLIES.md](docs/coop/ALLIES.md).
+  - Characters other than Cole copy the pose of a hidden Cole, who still drives
+    the powers and the physics.
+  - **`[coop] p2_skin`** and **`p1_skin`** change Cole's outfit.
+- **P2's powers** (`[coop] p2_powers = auto|cole|ice|fire`): P2 can have ice or
+  fire while P1 keeps theirs. With `auto`, Kuo gets ice and Nix gets fire. The
+  save only ever holds P1's powers.
+- **In progress:** P2 playing the real allies, with their own animations and
+  attacks (`PS3RECOMP_COOP_P2_MODE=possess`, experimental,
+  [docs/coop/POSSESS.md](docs/coop/POSSESS.md)).
+
+Without `--coop` the executable has no co-op code and the `PS3RECOMP_COOP_*`
+variables do nothing. Switches, ports and porting notes:
+[docs/coop/MOD_BUILD.md](docs/coop/MOD_BUILD.md). Split-screen details:
+[docs/coop/SPLIT_UI.md](docs/coop/SPLIT_UI.md).
+
+### Upscalers (`upscale` mod)
+
+The game renders at a lower resolution and the upscaler rebuilds the image at
+the screen's resolution.
+
+- **AMD FSR 2.2:** the default, open source (MIT) and included. It uses motion
+  vectors taken from each draw's matrices and the scene depth. It costs 0.5 ms
+  per frame at 2560×1600 on an RX 9070 XT.
+- **FSR 3.1:** being tuned.
+- **NVIDIA DLSS:** loaded from the driver, on NVIDIA cards only.
+- **Intel XeSS:** loaded from Intel's library when it is present.
+- **FSR 4:** has no native Linux/Vulkan release. AMD ships it only as Windows
+  DLLs.
+
+See [docs/UPSCALERS.md](docs/UPSCALERS.md).
+
+### Remaster (`remaster` mod)
+
+Graphics beyond the PS3, each item with its measured cost:
+
+- 16× anisotropic filtering;
+- double-resolution shadows with 5×5 PCF;
+- 2× reflections;
+- full-resolution particles;
+- longer detail distance;
+- native SSAO at full resolution (being tested);
+- texture packs (PNG or BC7) and shader replacement with F7 reload.
+
+The recommended preset costs about 1% of the frame rate. See
+[docs/REMASTER.md](docs/REMASTER.md).
 
 ## Language
 
