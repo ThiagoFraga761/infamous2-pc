@@ -31,11 +31,15 @@ struct Opts {
     int texdump;          /* write user/texdump/                         PS3RECOMP_TEXPACK_DUMP */
     int shaders;          /* the shader patches (user/shaders, then the mod's)  PS3RECOMP_SHADER_MODS */
     int shader_dump;      /* write user/shader_dump/                     PS3RECOMP_SHADER_DUMPDIR */
+    int ssao;             /* the game's SSAO at full size, 24 samples   PS3RECOMP_REMASTER_AO */
+    int grade;            /* 0 original, 1 remaster (shaders/ps_5436b45c32b0505f.patch, RM_GRADE) */
+    int sharpen;          /* 0..100: CAS on the scene before the HUD (RM_SHARPEN); 0 with the upscaler mod */
+    int dither;           /* 0/1: one 8-bit level of dither in the composite (RM_DITHER) */
 };
 
 /* draw_distance stays the game's: 150% cost 26% of the frame in the heavy area for no change
  * on screen there (docs/REMASTER.md). */
-const Opts k_recommended = { 16, 1, 2, 5, 2, 100, 1, 0, 1, 0 };
+const Opts k_recommended = { 16, 1, 2, 5, 2, 100, 1, 0, 1, 0, 1, 1, 30, 1 };
 
 int on(const port_settings* s)
 {
@@ -61,6 +65,11 @@ Opts read(const port_settings* s)
     o.texdump = port_mod_opt_int(SEC, "texture_dump", k_recommended.texdump, 0, 1);
     o.shaders = port_mod_opt_int(SEC, "shader_mods", k_recommended.shaders, 0, 1);
     o.shader_dump = port_mod_opt_int(SEC, "shader_dump", k_recommended.shader_dump, 0, 1);
+    o.ssao = port_mod_opt_int(SEC, "ssao", k_recommended.ssao, 0, 1);
+    const char* g = port_mod_opt(SEC, "grade");
+    o.grade = g ? (strcmp(g, "remaster") == 0 || strcmp(g, "1") == 0) : k_recommended.grade;
+    o.sharpen = port_mod_opt_int(SEC, "sharpen", k_recommended.sharpen, 0, 100);
+    o.dither = port_mod_opt_int(SEC, "dither", k_recommended.dither, 0, 1);
     return o;
 }
 
@@ -83,6 +92,10 @@ void write(const Opts& o)
     set_int("texture_dump", o.texdump);
     set_int("shader_mods", o.shaders);
     set_int("shader_dump", o.shader_dump);
+    set_int("ssao", o.ssao);
+    port_mod_opt_set(SEC, "grade", o.grade ? "remaster" : "original");
+    set_int("sharpen", o.sharpen);
+    set_int("dither", o.dither);
 }
 
 std::string user_dir()
@@ -145,21 +158,39 @@ extern "C" void remaster_mod_export(const port_settings* s)
     }
     /* Kept for the life of the process: setenv copies on glibc, but not
      * every C library's putenv does. */
+    if (o.ssao) port_settings_put("PS3RECOMP_REMASTER_AO", "1");
+    /* The composite patch's options. Sharpening only when nothing else
+     * sharpens: the upscaler mod's RCAS, or the base chain's own RCAS asked
+     * for explicitly ([video] sharpen above 0). */
+    const int upscaler = port_mod_opt_int("mods", "upscale", 0, 0, 1) || getenv("PS3RECOMP_MOD_UPSCALE");
+    const int sharp = (upscaler || s->sharpen > 0) ? 0 : o.sharpen;
+    if (o.sharpen && !sharp)
+        fprintf(stderr, "[remaster] sharpening left to %s\n", upscaler ? "the upscaler's RCAS" : "[video] sharpen");
+    static std::string defines;
+    char d[128];
+    snprintf(d, sizeof d, "RM_GRADE=%d,RM_SHARPEN=%.2f,RM_DITHER=%d", o.grade, sharp / 100.0, o.dither);
+    defines = d;
+    const int composite = o.grade || sharp || o.dither;
+    if (composite) port_settings_put("PS3RECOMP_SHADER_DEFINES", defines.c_str());
     static std::string texdir, dumpdir, shdirs, shdump;
     if (o.texpack) { texdir = user_dir() + "/texpack"; port_settings_put("PS3RECOMP_TEXPACK_DIR", texdir.c_str()); }
     if (o.texdump) { dumpdir = user_dir() + "/texdump"; port_settings_put("PS3RECOMP_TEXPACK_DUMP", dumpdir.c_str()); }
-    if (o.shaders) {
-        /* the player's folder first: a file there wins over the mod's */
-        shdirs = user_dir() + "/shaders";
+    if (o.shaders || composite) {
+        /* the player's folder first: a file there wins over the mod's. The
+         * mod's folder holds the composite patch, so it is there whenever
+         * one of its options is on. */
         const std::string mine = shipped_shaders();
-        if (!mine.empty()) shdirs += "|" + mine;
-        port_settings_put("PS3RECOMP_SHADER_MODS", shdirs.c_str());
+        shdirs = o.shaders ? user_dir() + "/shaders" : std::string();
+        if (!mine.empty()) shdirs += (shdirs.empty() ? "" : "|") + mine;
+        if (!shdirs.empty()) port_settings_put("PS3RECOMP_SHADER_MODS", shdirs.c_str());
     }
     if (o.shader_dump) { shdump = user_dir() + "/shader_dump"; port_settings_put("PS3RECOMP_SHADER_DUMPDIR", shdump.c_str()); }
     fprintf(stderr, "[remaster] on: aniso %d, particles %d, shadow x%d pcf %d, reflection x%d, "
-                    "draw distance %d%%, texture pack %d (dump %d), shader mods %d (dump %d)\n",
+                    "draw distance %d%%, texture pack %d (dump %d), shader mods %d (dump %d), ssao %d, "
+                    "grade %s, sharpen %d, dither %d\n",
             o.aniso, o.particles, o.shadow_scale, o.shadow_pcf, o.reflect_scale, o.lod_pct,
-            o.texpack, o.texdump, o.shaders, o.shader_dump);
+            o.texpack, o.texdump, o.shaders, o.shader_dump, o.ssao, o.grade ? "remaster" : "original",
+            sharp, o.dither);
 }
 
 void remaster_mod_ui(port_settings& s, void (*save)())
@@ -195,6 +226,18 @@ void remaster_mod_ui(port_settings& s, void (*save)())
     if (ImGui::SliderInt("Distância de detalhe", &lod, 100, 400, lod == 100 ? "Do jogo" : "%d%%", ImGuiSliderFlags_AlwaysClamp))
         o.lod_pct = lod;
     if (ImGui::IsItemDeactivatedAfterEdit()) changed = true;
+
+    b = o.ssao != 0;
+    if (ImGui::Checkbox("Oclusão ambiente em resolução cheia", &b)) { o.ssao = b; changed = true; }
+    static const char* const k_grade_names[] = { "Original", "Remaster" };
+    int gi = o.grade ? 1 : 0;
+    if (ImGui::Combo("Cor", &gi, k_grade_names, 2)) { o.grade = gi; changed = true; }
+    int sh = o.sharpen;
+    if (ImGui::SliderInt("Nitidez da cena", &sh, 0, 100, sh ? "%d%%" : "Desligada", ImGuiSliderFlags_AlwaysClamp))
+        o.sharpen = sh;
+    if (ImGui::IsItemDeactivatedAfterEdit()) changed = true;
+    b = o.dither != 0;
+    if (ImGui::Checkbox("Dither contra faixas no céu e na névoa", &b)) { o.dither = b; changed = true; }
 
     b = o.texpack != 0;
     if (ImGui::Checkbox("Pacote de texturas (user/texpack)", &b)) { o.texpack = b; changed = true; }
