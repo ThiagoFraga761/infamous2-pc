@@ -26,7 +26,8 @@
 #include <cstring>
 #include <vector>
 
-static const uint32_t RW = 640, RH = 360, DW = 1280, DH = 720;
+/* FSR_TEST_DW/DH set the output size (render = half): the GPU time is read at 2560x1600 too. */
+static uint32_t RW = 640, RH = 360, DW = 1280, DH = 720;
 
 static PFN_vkGetInstanceProcAddr gipa;
 #define G(n) static PFN_##n p##n;
@@ -36,7 +37,7 @@ G(vkGetDeviceQueue) G(vkCreateCommandPool) G(vkAllocateCommandBuffers) G(vkBegin
 G(vkQueueSubmit) G(vkQueueWaitIdle) G(vkCreateImage) G(vkGetImageMemoryRequirements) G(vkAllocateMemory)
 G(vkBindImageMemory) G(vkCreateImageView) G(vkCreateBuffer) G(vkGetBufferMemoryRequirements) G(vkBindBufferMemory)
 G(vkMapMemory) G(vkCmdPipelineBarrier) G(vkCmdCopyBufferToImage) G(vkCmdCopyImageToBuffer) G(vkResetCommandBuffer)
-G(vkDeviceWaitIdle)
+G(vkDeviceWaitIdle) G(vkGetPhysicalDeviceProperties) G(vkCreateQueryPool) G(vkCmdResetQueryPool) G(vkCmdWriteTimestamp) G(vkGetQueryPoolResults)
 
 static VkDevice dev;
 static VkPhysicalDeviceMemoryProperties memp;
@@ -79,6 +80,8 @@ static ups_img image(VkFormat f, uint32_t w, uint32_t h)
 /* The picture, in display pixels: rings and stripes finer than a render pixel. */
 static float picture(double x, double y, int c)
 {
+    static const double fq = getenv("FSR_TEST_FREQ") ? atof(getenv("FSR_TEST_FREQ")) : 1.0;   /* detail scale: 1 = as shipped */
+    x = 640.0 + (x - 640.0) * fq; y = 360.0 + (y - 360.0) * fq;
     const double r = std::sqrt((x - 640.0) * (x - 640.0) + (y - 360.0) * (y - 360.0));
     const double v = 0.5 + 0.25 * std::sin(r * 0.9 + c) + 0.25 * std::sin(x * 0.35 + 0.7 * c) * std::cos(y * 0.21);
     return (float)(v < 0 ? 0 : v > 1 ? 1 : v);
@@ -97,6 +100,7 @@ static void barrier(VkCommandBuffer cb, VkImage im, VkImageLayout from, VkImageL
 
 int main(int argc, char** argv)
 {
+    if (getenv("FSR_TEST_DW")) { DW = (uint32_t)atoi(getenv("FSR_TEST_DW")); DH = (uint32_t)atoi(getenv("FSR_TEST_DH")); RW = DW / 2; RH = DH / 2; }
     const ups_backend* B = argc > 1 && !strcmp(argv[1], "fsr3") ? &ups_backend_fsr3 : &ups_backend_fsr2;
     printf("%s\n", B->name);
     void* lib = dlopen("libvulkan.so.1", RTLD_NOW);
@@ -109,7 +113,7 @@ int main(int argc, char** argv)
     if (pvkCreateInstance(&ici, nullptr, &inst)) return 2;
 #define GI(n) p##n = (PFN_##n)gipa(inst, #n);
     GI(vkEnumeratePhysicalDevices) GI(vkGetPhysicalDeviceQueueFamilyProperties) GI(vkGetPhysicalDeviceMemoryProperties)
-    GI(vkGetPhysicalDeviceFeatures) GI(vkCreateDevice) GI(vkGetDeviceProcAddr)
+    GI(vkGetPhysicalDeviceFeatures) GI(vkGetPhysicalDeviceProperties) GI(vkCreateDevice) GI(vkGetDeviceProcAddr)
     uint32_t n = 1; VkPhysicalDevice phys;
     pvkEnumeratePhysicalDevices(inst, &n, &phys);
     pvkGetPhysicalDeviceMemoryProperties(phys, &memp);
@@ -132,8 +136,11 @@ int main(int argc, char** argv)
     GD(vkEndCommandBuffer) GD(vkQueueSubmit) GD(vkQueueWaitIdle) GD(vkCreateImage) GD(vkGetImageMemoryRequirements)
     GD(vkAllocateMemory) GD(vkBindImageMemory) GD(vkCreateImageView) GD(vkCreateBuffer) GD(vkGetBufferMemoryRequirements)
     GD(vkBindBufferMemory) GD(vkMapMemory) GD(vkCmdPipelineBarrier) GD(vkCmdCopyBufferToImage) GD(vkCmdCopyImageToBuffer)
-    GD(vkResetCommandBuffer) GD(vkDeviceWaitIdle)
+    GD(vkResetCommandBuffer) GD(vkDeviceWaitIdle) GD(vkCreateQueryPool) GD(vkCmdResetQueryPool) GD(vkCmdWriteTimestamp) GD(vkGetQueryPoolResults)
     VkQueue queue; pvkGetDeviceQueue(dev, qf, 0, &queue);
+    VkQueryPool qp; { VkQueryPoolCreateInfo qi = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, VK_QUERY_TYPE_TIMESTAMP, 2 }; pvkCreateQueryPool(dev, &qi, nullptr, &qp); }
+    VkPhysicalDeviceProperties pp; pvkGetPhysicalDeviceProperties(phys, &pp); const double tick_ns = pp.limits.timestampPeriod;
+    double gpu_ms = 0; int gpu_n = 0;
     VkCommandPoolCreateInfo cpi = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr,
                                     VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, qf };
     VkCommandPool pool; pvkCreateCommandPool(dev, &cpi, nullptr, &pool);
@@ -202,7 +209,9 @@ int main(int argc, char** argv)
             d.render_w = RW; d.render_h = RH; d.jitter_x = jx; d.jitter_y = jy * sy;
             d.mv_scale_x = (float)RW; d.mv_scale_y = (float)RH;
             d.near_z = 0.1f; d.far_z = 1000.0f; d.fov_y = 1.0f; d.sharpness = 0.0f; d.dt_ms = 16.7f; d.reset = f == 0;
+            pvkCmdResetQueryPool(cb, qp, 0, 2); pvkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, qp, 0);
             if (B->dispatch(&d)) { printf("FAIL: dispatch\n"); return 1; }
+            pvkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, qp, 1);
             if (f == nf - 1) {
                 barrier(cb, out.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
                 VkBufferImageCopy o = {}; o.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }; o.imageExtent = { DW, DH, 1 };
@@ -211,7 +220,9 @@ int main(int argc, char** argv)
             pvkEndCommandBuffer(cb);
             VkSubmitInfo si = {}; si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO; si.commandBufferCount = 1; si.pCommandBuffers = &cb;
             if (pvkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE) || pvkQueueWaitIdle(queue)) { printf("FAIL: submit/wait (device lost?)\n"); return 1; }
+            { uint64_t t[2]; if (f >= 8 && !pvkGetQueryPoolResults(dev, qp, 0, 2, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT)) { gpu_ms += (t[1] - t[0]) * tick_ns * 1e-6; gpu_n++; } }
         }
+        if (!sign && gpu_n) printf("%s: %.3f ms/frame on the GPU (%u -> %u wide, %d frames)\n", B->name, gpu_ms / gpu_n, RW, DW, gpu_n);
         std::vector<float> got(DW * DH * 3);
         for (uint32_t k = 0; k < DW * DH; k++) for (int c = 0; c < 3; c++) got[k * 3 + c] = op[k * 4 + c] / 255.0f;
         double mean = 0; for (float v : got) mean += v; mean /= got.size();

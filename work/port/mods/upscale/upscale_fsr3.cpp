@@ -145,9 +145,18 @@ static struct {
     FfxResourceInternal shared[3];
     int n_shared;
     void* scratch;
-    uint32_t dw, dh;
+    uint32_t dw, dh, rw, rh;
     VkDeviceContext dc;
+    ups_vk_dev dev;
+    int want;
 } s_f;
+
+/* The passes use subgroup operations (SPIR-V 1.3): the instance asks for 1.1. */
+static void fsr3_instance_setup(uint32_t* api, const char** ext, uint32_t* n, uint32_t cap, PFN_vkGetInstanceProcAddr gipa)
+{
+    (void)ext; (void)n; (void)cap; (void)gipa;
+    if (*api < VK_API_VERSION_1_1) *api = VK_API_VERSION_1_1;
+}
 
 static int fsr3_probe(const ups_vk_dev* d, char* why)
 {
@@ -176,7 +185,7 @@ static void fsr3_message(FfxMsgType type, const wchar_t* msg)
     fprintf(stderr, "[upscale] fsr3 %s: %s\n", type == FFX_MESSAGE_TYPE_ERROR ? "error" : "warning", b);
 }
 
-static int fsr3_create(const ups_vk_dev* d, uint32_t dw, uint32_t dh)
+static int fsr3_build(const ups_vk_dev* d, uint32_t dw, uint32_t dh, uint32_t rw, uint32_t rh)
 {
     fsr3_destroy();
     s_gpdp = (PFN_vkGetPhysicalDeviceProperties)d->gipa(d->instance, "vkGetPhysicalDeviceProperties");
@@ -199,10 +208,10 @@ static int fsr3_create(const ups_vk_dev* d, uint32_t dw, uint32_t dh)
     }
     s_f.shared_ok = 1;
     cd.backendInterface = s_f.iface;
-    cd.maxRenderSize.width = dw; cd.maxRenderSize.height = dh;
+    cd.maxRenderSize.width = rw; cd.maxRenderSize.height = rh;
     cd.maxUpscaleSize.width = dw; cd.maxUpscaleSize.height = dh;
     /* Low-resolution vectors without the jitter, plain 0..1 depth, LDR. */
-    cd.flags = 0;
+    cd.flags = getenv("UPS3_AE") ? FFX_FSR3UPSCALER_ENABLE_AUTO_EXPOSURE : 0;
     if (getenv("PS3RECOMP_TU_FSR3_CHECK")) cd.flags |= FFX_FSR3UPSCALER_ENABLE_DEBUG_CHECKING;
     cd.fpMessage = fsr3_message;
     const FfxErrorCode e = ffxFsr3UpscalerContextCreate(&s_f.ctx, &cd);
@@ -211,7 +220,7 @@ static int fsr3_create(const ups_vk_dev* d, uint32_t dw, uint32_t dh)
         free(s_f.scratch); s_f.scratch = nullptr;
         return -1;
     }
-    s_f.ok = 1; s_f.dw = dw; s_f.dh = dh;
+    s_f.ok = 1; s_f.dw = dw; s_f.dh = dh; s_f.rw = rw; s_f.rh = rh;
     FfxFsr3UpscalerSharedResourceDescriptions sd;
     memset(&sd, 0, sizeof sd);
     if (ffxFsr3UpscalerGetSharedResourceDescriptions(&s_f.ctx, &sd) != FFX_OK) { fsr3_destroy(); return -1; }
@@ -227,6 +236,15 @@ static int fsr3_create(const ups_vk_dev* d, uint32_t dw, uint32_t dh)
     }
     fprintf(stderr, "[upscale] fsr3: FSR %d.%d.%d context for %ux%u\n", FFX_FSR3UPSCALER_VERSION_MAJOR,
             FFX_FSR3UPSCALER_VERSION_MINOR, FFX_FSR3UPSCALER_VERSION_PATCH, dw, dh);
+    return 0;
+}
+
+/* The context is made at the first dispatch: its internal images are sized by
+ * the render size (maxRenderSize), which create() does not know. */
+static int fsr3_create(const ups_vk_dev* d, uint32_t dw, uint32_t dh)
+{
+    fsr3_destroy();
+    s_f.dev = *d; s_f.dw = dw; s_f.dh = dh; s_f.want = 1;
     return 0;
 }
 
@@ -247,6 +265,12 @@ static FfxResource fsr3_res(const ups_img& i, const wchar_t* name, FfxResourceSt
 
 static int fsr3_dispatch(const ups_dispatch* p)
 {
+    if (s_f.want && (!s_f.ok || s_f.rw != p->render_w || s_f.rh != p->render_h)) {
+        const ups_vk_dev dv = s_f.dev;
+        const uint32_t dw = s_f.dw, dh = s_f.dh;
+        if (fsr3_build(&dv, dw, dh, p->render_w, p->render_h)) { s_f.want = 0; return -1; }
+        s_f.dev = dv; s_f.want = 1;
+    }
     if (!s_f.ok) return -1;
     FfxFsr3UpscalerDispatchDescription dd;
     memset(&dd, 0, sizeof dd);
@@ -264,6 +288,7 @@ static int fsr3_dispatch(const ups_dispatch* p)
     dd.reconstructedPrevNearestDepth = s_f.iface.fpGetResource(&s_f.iface, s_f.shared[2]);
     dd.jitterOffset.x = p->jitter_x;
     dd.jitterOffset.y = p->jitter_y;
+    if (getenv("UPS3_JX")) { dd.jitterOffset.x *= (float)atof(getenv("UPS3_JX")); dd.jitterOffset.y *= (float)atof(getenv("UPS3_JY")); }
     dd.motionVectorScale.x = p->mv_scale_x;
     dd.motionVectorScale.y = p->mv_scale_y;
     dd.renderSize.width = p->render_w;
@@ -291,6 +316,8 @@ static int fsr3_dispatch(const ups_dispatch* p)
     return 0;
 }
 
+static void fsr3_release(void) { fsr3_destroy(); s_f.want = 0; }
+
 extern "C" const ups_backend ups_backend_fsr3 = {
-    "FSR 3.1", nullptr, nullptr, fsr3_probe, fsr3_create, fsr3_dispatch, fsr3_destroy,
+    "FSR 3.1", fsr3_instance_setup, nullptr, fsr3_probe, fsr3_create, fsr3_dispatch, fsr3_release,
 };

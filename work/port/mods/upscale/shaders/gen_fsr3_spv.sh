@@ -17,10 +17,10 @@ SRC=$SDK/src/backends/vk/shaders/fsr3upscaler
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
-base="-DFFX_GPU=1 -DFFX_GLSL=1 -DFFX_HALF=0 -DFFX_SPD_NO_WAVE_OPERATIONS=1
+base="-DFFX_GPU=1 -DFFX_GLSL=1 -DFFX_HALF=0
  -DFFX_FSR3UPSCALER_OPTION_UPSAMPLE_SAMPLERS_USE_DATA_HALF=0 -DFFX_FSR3UPSCALER_OPTION_ACCUMULATE_SAMPLERS_USE_DATA_HALF=0
  -DFFX_FSR3UPSCALER_OPTION_REPROJECT_SAMPLERS_USE_DATA_HALF=1 -DFFX_FSR3UPSCALER_OPTION_POSTPROCESSLOCKSTATUS_SAMPLERS_USE_DATA_HALF=0
- -DFFX_FSR3UPSCALER_OPTION_UPSAMPLE_USE_LANCZOS_TYPE=2 -DFFX_FSR3UPSCALER_OPTION_REPROJECT_USE_LANCZOS_TYPE=0
+ -DFFX_FSR3UPSCALER_OPTION_UPSAMPLE_USE_LANCZOS_TYPE=2 -DFFX_FSR3UPSCALER_OPTION_REPROJECT_USE_LANCZOS_TYPE=1
  -DFFX_FSR3UPSCALER_OPTION_HDR_COLOR_INPUT=0 -DFFX_FSR3UPSCALER_OPTION_LOW_RESOLUTION_MOTION_VECTORS=1
  -DFFX_FSR3UPSCALER_OPTION_JITTERED_MOTION_VECTORS=0 -DFFX_FSR3UPSCALER_OPTION_INVERTED_DEPTH=0"
 # FfxFsr3UpscalerPass value, file, sharpening
@@ -29,10 +29,10 @@ for p in "0 prepare_inputs 0" "1 luma_pyramid 0" "2 shading_change_pyramid 0" "3
          "9 debug_view 0" "10 autogen_reactive 0"; do
     set -- $p
     # shellcheck disable=SC2086
-    glslangValidator -V --target-env vulkan1.0 -S comp -e main $base -DFFX_FSR3UPSCALER_OPTION_APPLY_SHARPENING=$3 \
+    glslangValidator -V --target-env vulkan1.1 -S comp -e main $base -DFFX_FSR3UPSCALER_OPTION_APPLY_SHARPENING=$3 \
         -I"$SDK/include/FidelityFX/gpu" -o "$tmp/p$1.spv" "$SRC/ffx_fsr3upscaler_$2_pass.glsl" >"$tmp/log" ||
         { cat "$tmp/log" >&2; exit 1; }
-    spirv-val --target-env vulkan1.0 "$tmp/p$1.spv"
+    spirv-val --target-env vulkan1.1 "$tmp/p$1.spv"
 done
 
 python3 -I - "$tmp" <<'PY'

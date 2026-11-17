@@ -16,6 +16,13 @@
 
 #include <stdio.h>
 
+/* The fallback is FSR 3.1, whose passes want Vulkan 1.1 on the instance. */
+static void fsr4_instance_setup(uint32_t* api, const char** ext, uint32_t* n, uint32_t cap, PFN_vkGetInstanceProcAddr gipa)
+{
+    (void)ext; (void)n; (void)cap; (void)gipa;
+    if (*api < VK_API_VERSION_1_1) *api = VK_API_VERSION_1_1;
+}
+
 static int fsr4_probe(const ups_vk_dev* d, char* why)
 {
     (void)d;
@@ -42,5 +49,5 @@ static int fsr4_dispatch(const ups_dispatch* p)
 static void fsr4_destroy(void) {}
 
 const ups_backend ups_backend_fsr4 = {
-    "FSR 4", NULL, NULL, fsr4_probe, fsr4_create, fsr4_dispatch, fsr4_destroy,
+    "FSR 4", fsr4_instance_setup, NULL, fsr4_probe, fsr4_create, fsr4_dispatch, fsr4_destroy,
 };
