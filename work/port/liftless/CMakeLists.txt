@@ -82,6 +82,8 @@ endif()
 add_library(infamous_port STATIC
     "${PORT_DIR}/main.cpp"
     "${PORT_DIR}/settings.cpp"
+    "${PORT_DIR}/modfmt.cpp"
+    "${PORT_DIR}/modfmt_ui.cpp"
     "${PORT_DIR}/ui.cpp"
     "${PORT_DIR}/stubs.cpp"
     "${PORT_DIR}/port_cpu_check.c"
@@ -90,6 +92,8 @@ add_library(infamous_port STATIC
     "${PORT_DIR}/ppu_native.cpp")
 target_include_directories(infamous_port PRIVATE ${PORT_INCLUDES})
 target_link_libraries(infamous_port PRIVATE ps3recomp_runtime)   # its usage requirements
+find_package(ZLIB REQUIRED)                                      # modfmt.cpp: the Mod Manager mods' zips
+target_link_libraries(infamous_port PRIVATE ${ZLIB_LIBRARIES})
 target_compile_options(infamous_port PRIVATE ${PORT_WARN})
 
 # The hand-written SPU kernels: x86-64 only (SSE/AVX intrinsics), built the
@@ -316,4 +320,10 @@ if(UNIX)
     add_executable(settings_test "${PORT_DIR}/tests/settings_test.cpp" "${PORT_DIR}/settings.cpp")
     target_include_directories(settings_test PRIVATE "${PORT_DIR}")
     add_test(NAME settings COMMAND settings_test)
+    # The Mod Manager format: mod.json/modular.json, picks, the zip checks and the install.
+    find_package(ZLIB REQUIRED)
+    add_executable(modfmt_test "${PORT_DIR}/tests/modfmt_test.cpp" "${PORT_DIR}/modfmt.cpp" "${PORT_DIR}/settings.cpp")
+    target_include_directories(modfmt_test PRIVATE "${PORT_DIR}")
+    target_link_libraries(modfmt_test PRIVATE ${ZLIB_LIBRARIES})
+    add_test(NAME modfmt COMMAND modfmt_test)
 endif()

@@ -71,6 +71,10 @@
 !/work/port/settings.cpp
 !/work/port/settings.h
 !/work/port/ui.cpp
+!/work/port/modfmt.cpp
+!/work/port/modfmt.h
+!/work/port/modfmt_ui.cpp
+!/work/port/modfmt_ui.h
 !/work/port/ui.h
 !/work/port/tests/
 /work/port/tests/*
@@ -103,6 +107,7 @@
 /work/tests/*
 !/work/tests/*.sh
 !/work/tests/autoplay.py
+!/work/tests/modfmt_tools/
 
 /work/patches/*
 !/work/patches/ps3recomp.patch

@@ -20,4 +20,19 @@
   (`libs/video/vulkan/fsr1/`, `libs/video/vulkan/smaa/`).
 - **[Dear ImGui](https://github.com/ocornut/imgui)** (MIT): the launcher and the
   in-game menu. `scripts/setup.sh` fetches it at a fixed tag.
+- **inFAMOUS Mod Manager** by **tiffsomniac** (0.2): the format of the community's
+  mods (`mod.json`, `modular.json`, whole `.xpps` files, `texture_patches/` and
+  `xpps_patches/`). The port reads the format; it does not use the Manager's
+  code.
+- **[SamiEnazi/infamous2-port](https://github.com/SamiEnazi/infamous2-port)**
+  (MIT, Copyright (c) 2026 Sami Enazi), again, for reading that format: the
+  PSARC reader, hiding a file from an archive's TOC so the game falls back to
+  the loose copy, the texture-patch and packed-file-patch name rules, the DXT
+  flip, the texture finder that refuses a patch made for another version of a
+  file, the packed-file replacement that fixes up the later offsets, the
+  `modular.json` options and default picks, and the zip checks (entry names,
+  programs, sizes, CRC, install through a hidden folder). Adapted in
+  `runtime/ppu/ppu_fs_modfmt.h` (patch `work/patches/ps3recomp.patch`) and in
+  `work/port/modfmt.cpp`, `work/port/modfmt_ui.cpp`, each adapted spot marked
+  in a comment. Their licence is the one above.
 - Written with AI assistance (Claude).

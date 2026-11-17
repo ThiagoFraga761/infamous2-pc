@@ -7,7 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
-#include <unistd.h>
+#include <sys/stat.h>\n#include <unistd.h>
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #c); fails++; } } while (0)
@@ -131,6 +131,10 @@ int main()
         port_mod_set(&a, "alpha", 1);
         CHECK(!strcmp(a.mods_on, "beta,alpha"));
         CHECK(port_mod_enabled(&a, "alpha") && port_mod_enabled(&a, "beta") && !port_mod_enabled(&a, "alp"));
+        port_mod_set(&a, "Red Jacket", 1);                    /* a name with a space is one name */
+        CHECK(port_mod_enabled(&a, "Red Jacket") && !port_mod_enabled(&a, "RedJacket") && !port_mod_enabled(&a, "Red"));
+        port_mod_set(&a, "Red Jacket", 0);
+        CHECK(!port_mod_enabled(&a, "Red Jacket") && !strcmp(a.mods_on, "beta,alpha"));
         const std::string p4 = std::string(dir) + "/modlist.ini";
         CHECK(port_settings_save(&a, p4.c_str()) == 0);
         port_settings b;
@@ -390,6 +394,34 @@ int main()
         CHECK(port_settings_load(&b, p8.c_str()) == 1);
         CHECK(b.coop_port == 47100 && b.coop_code[0] == 0 && b.coop_peer_code[0] == 0 && b.coop_volume == 100 && b.coop_mouse_sens == 100);
         remove(p8.c_str());
+    }
+
+    /* community mods: a mod's picks ([mod.pack.<folder>]) and the built-in switches round-trip;
+     * a mod with a mod.json goes through PS3_MODFMT_ROOTS, not the PS3_MODS overlay */
+    {
+        const std::string pm = std::string(dir) + "/packs.ini", md = std::string(dir) + "/mods";
+        mkdir(md.c_str(), 0755);
+        for (const char* d : { "Plain", "Manager" }) {
+            mkdir((md + "/" + d).c_str(), 0755);
+            mkdir((md + "/" + d + "/files").c_str(), 0755);
+        }
+        f = fopen((md + "/Manager/mod.json").c_str(), "w"); fputs("{\"game\":\"inf2\"}", f); fclose(f);
+        setenv("PS3_MODS_DIR", md.c_str(), 1);
+        unsetenv("PS3_MODS");
+        port_settings a; port_settings_defaults(&a);
+        port_mod_set(&a, "Plain", 1); port_mod_set(&a, "Manager", 1);
+        port_mod_opt_set("mod.pack.Manager", "pick", "red,glow");
+        port_mod_opt_set("mods", "coop", "0");
+        CHECK(port_settings_save(&a, pm.c_str()) == 0);
+        port_settings b;
+        port_mod_opt_set("mod.pack.Manager", "pick", "gone");
+        CHECK(port_settings_load(&b, pm.c_str()) == 1);
+        CHECK(port_mod_opt("mod.pack.Manager", "pick") && !strcmp(port_mod_opt("mod.pack.Manager", "pick"), "red,glow"));
+        CHECK(port_mod_opt("mods", "coop") && !strcmp(port_mod_opt("mods", "coop"), "0"));
+        port_settings_export(&b);
+        CHECK(getenv("PS3_MODS") && !strcmp(getenv("PS3_MODS"), (md + "/Plain").c_str()));   /* not Manager */
+        unsetenv("PS3_MODS");
+        remove(pm.c_str());
     }
 
     remove(path.c_str());

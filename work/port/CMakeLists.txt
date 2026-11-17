@@ -225,6 +225,8 @@ add_executable(${PROJECT_NAME}
     main.cpp
     crash_report.cpp        # a report for a fatal signal, beside the run's log
     settings.cpp
+    modfmt.cpp              # community mods in the Mod Manager's format (docs/MODS.md)
+    modfmt_ui.cpp
     ui.cpp
     stubs.cpp
     port_cpu_check.c
@@ -542,6 +544,10 @@ target_link_libraries(${PROJECT_NAME} PRIVATE
 # when the system has it (Fedora: libpng-devel); without it, a gradient. The
 # library's path only, and the define on ui.cpp alone: an include directory or
 # a definition on the target would change every lifted TU's compile command.
+# modfmt.cpp reads the zips of the Mod Manager's mods with zlib.
+find_package(ZLIB REQUIRED)
+# the library only: the imported target would add -isystem /usr/include and reorder the search (as for PNG below)
+target_link_libraries(${PROJECT_NAME} PRIVATE ${ZLIB_LIBRARIES})
 find_package(PNG QUIET)
 if(PNG_FOUND)
     target_link_libraries(${PROJECT_NAME} PRIVATE ${PNG_LIBRARIES})

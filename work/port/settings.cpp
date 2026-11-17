@@ -604,6 +604,9 @@ void port_settings_export(const port_settings* s)
         if (d.empty() || d.find('/') != std::string::npos || d.find('\\') != std::string::npos || d[0] == '.') continue;
         const std::string full = std::string(port_mods_dir()) + "/" + d;
         struct stat st;
+        /* A mod with a mod.json is the Mod Manager's format: its files and options go through
+         * PS3_MODFMT_ROOTS (modfmt.cpp), not this whole-file overlay. */
+        if (stat((full + "/mod.json").c_str(), &st) == 0) continue;
         if (stat((full + "/files").c_str(), &st) != 0) continue;
         if (!mods.empty()) mods += "|";
         mods += full;
@@ -667,11 +670,15 @@ int port_mods_scan(port_mod* out, int cap)
 
 int port_mod_enabled(const port_settings* s, const char* dir)
 {
-    const std::string list = std::string(",") + s->mods_on + ",";
-    std::string needle = std::string(",") + dir + ",";
-    std::string norm;
-    for (char c : list) if (c != ' ') norm += c;
-    return norm.find(needle) != std::string::npos;
+    /* entries are comma-separated and trimmed; a space inside a name ("Red Jacket") is part of it */
+    const std::string list = s->mods_on;
+    for (size_t p = 0; p < list.size();) {
+        size_t q = list.find(',', p);
+        if (q == std::string::npos) q = list.size();
+        if (trim(list.substr(p, q - p)) == dir) return 1;
+        p = q + 1;
+    }
+    return 0;
 }
 
 void port_mod_set(port_settings* s, const char* dir, int on)

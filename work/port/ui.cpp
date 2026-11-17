@@ -6,6 +6,8 @@
 #include "settings.h"
 #include "ui.h"
 #ifdef INFAMOUS_MOD_REMASTER
+#include "modfmt.h"
+#include "modfmt_ui.h"
 #include "mods/remaster/remaster_mod.h"
 #endif
 #ifdef INFAMOUS_MOD_UPSCALE
@@ -130,9 +132,13 @@ unsigned g_fps_frames = 0;
 bool g_styled = false;
 bool g_backup_failed = false;  /* "Play" refused: the saves could not be backed up */
 
+/* [mods] coop = 0|1 (1 when absent): the co-op mod's own switch, in the Mods tab. Off hides what
+ * leads to it (the start screen's JOGAR ONLINE, the F1 Online tab, the Wi-Fi icon and panel). */
+bool coop_mod_on() { const char* v = port_mod_opt("mods", "coop"); return !v || strcmp(v, "0") != 0; }
 #ifdef INFAMOUS_COOP
 bool coop_icon_wanted();
 void net_panel_body();
+void net_apply_opts();
 bool g_net_open = false;       /* the co-op panel (net_overlay, below) */
 #endif
 /* Whether the UI pass runs in game: the FPS counter, or the co-op Wi-Fi icon. */
@@ -478,41 +484,128 @@ void page_performance(port_settings& s)
          "(alguns frames; mais na primeira vez numa área nova). Vale na hora.");
 }
 
+/* The co-op mod's rows (Mods tab). Not built: where to get it. */
+void coop_block(port_settings& s)
+{
+#ifdef INFAMOUS_COOP
+    cr_status st; cr_get_status(&st);
+    bool on = coop_mod_on();
+    ImGui::BeginDisabled(st.state != CR_OFF);   /* not under a running session */
+    if (ImGui::Checkbox("Ligado##coop", &on)) { port_mod_opt_set("mods", "coop", on ? "1" : "0"); save(); ui_visible_refresh(); }
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    ImGui::TextDisabled(on ? "JOGAR ONLINE, o ícone de Wi-Fi e a aba Online" : "desligado: nada disso aparece");
+    ImGui::BeginDisabled(!on);
+    bool v = s.coop_split;
+    if (ImGui::Checkbox("Tela dividida ao hospedar##coop", &v)) { s.coop_split = v; save(); net_apply_opts(); }
+    hint("Hospedando, a tela dividida também aparece na janela de quem hospeda (o jogo reinicia quando a hospedagem começa).");
+    v = s.coop_icon;
+    if (ImGui::Checkbox("Ícone de Wi-Fi sempre visível##coop", &v)) { s.coop_icon = v; save(); ui_visible_refresh(); }
+    static const char* const q[] = { "Leve (540p30)", "Equilibrada (720p60)", "Alta (1080p60)" };
+    int qi = s.coop_quality < 0 ? 0 : s.coop_quality > 2 ? 2 : s.coop_quality;
+    if (ImGui::Combo("Vídeo para o amigo##coop", &qi, q, 3)) { s.coop_quality = qi; save(); net_apply_opts(); }
+    ImGui::EndDisabled();
+    hint("Hospedar e entrar: JOGAR ONLINE na tela inicial, ou o ícone de Wi-Fi no jogo (F2). docs/coop/.");
+#else
+    (void)s;
+    ImGui::TextDisabled("Não está neste build.");
+    hint("O co-op (tela dividida e online) é um mod de compilação: scripts/build.sh --coop, ou cmake -DINFAMOUS_COOP=ON "
+         "em work/port. As opções aparecem aqui quando o executável o tem. docs/coop/MOD_BUILD.md.");
+#endif
+}
+
+void coop_chars_block(port_settings& s)
+{
+#ifdef INFAMOUS_COOP
+    bool on = s.mod_coop_chars != 0;
+    if (ImGui::Checkbox("Ligado##chars", &on)) { s.mod_coop_chars = on; save(); }
+    ImGui::SameLine();
+    ImGui::TextDisabled(on ? "skins e aliados no co-op" : "desligado: o Cole do jogo para os dois");
+    ImGui::BeginDisabled(!on);
+    auto pick = [&](const char* label, char* cur, size_t cap, const char* const* ids, const char* const* names, int n) {
+        int idx = 0;
+        for (int i = 0; i < n; i++) if (!strcmp(ids[i], cur)) idx = i;
+        if (ImGui::BeginCombo(label, names[idx])) {
+            for (int i = 0; i < n; i++)
+                if (ImGui::Selectable(names[i], i == idx) && i != idx) { snprintf(cur, cap, "%s", ids[i]); save(); }
+            ImGui::EndCombo();
+        }
+    };
+    static const char* const ch_id[] = { "cole", "zeke", "zeke_classic", "kuo", "kuo_fbi", "kuo_prisoner", "nix", "nix_militia",
+                                         "john", "bertrand", "sara", "ice_soldier", "swamp_monster", "militia_heavy" };
+    static const char* const ch_nm[] = { "Cole", "Zeke (New Marais)", "Zeke (prólogo)", "Kuo", "Kuo (FBI)", "Kuo (prisioneiro)", "Nix",
+                                         "Nix (milícia)", "John", "Bertrand", "Sara", "Soldado de gelo", "Monstro do pântano", "Milícia pesada" };
+    pick("Personagem do P2 (p2_char)", s.coop_p2_char, sizeof s.coop_p2_char, ch_id, ch_nm, 14);
+    static const char* const sk_id[] = { "", "default", "kessler", "gold_amp", "jbintro" };
+    static const char* const sk_nm[] = { "Igual ao P1", "Padrão", "Kessler", "Amp dourado", "Introdução (JB)" };
+    pick("Skin do P2 (p2_skin)", s.coop_p2_skin, sizeof s.coop_p2_skin, sk_id, sk_nm, 5);
+    pick("Skin do P1 (p1_skin)", s.coop_p1_skin, sizeof s.coop_p1_skin, sk_id, sk_nm, 5);
+    static const char* const pw_id[] = { "auto", "cole", "ice", "fire" };
+    static const char* const pw_nm[] = { "Automático (Kuo gelo, Nix fogo)", "Os do P1", "Gelo", "Fogo" };
+    pick("Poderes do P2 (p2_powers)", s.coop_p2_powers, sizeof s.coop_p2_powers, pw_id, pw_nm, 4);
+    ImGui::EndDisabled();
+    hint("Valem na próxima vez que o jogo abrir (a skin do P1 recarrega o mundo). docs/coop/ALLIES.md, docs/coop/P2_POWERS.md.");
+#else
+    (void)s;
+    ImGui::TextDisabled("Não está neste build.");
+    hint("As skins e os aliados do co-op vêm com o mod de co-op: scripts/build.sh --coop, ou cmake -DINFAMOUS_COOP=ON. "
+         "As chaves ficam guardadas em user/settings.ini ([mods] coop_characters, [coop] p2_char...). docs/MODS.md.");
+#endif
+}
+
+/* The mods that are the port's own, each one a header with its state and its options. */
+void builtin_mods(port_settings& s)
+{
+    auto sw = [](const char* key, int def) { return port_mod_opt_int("mods", key, def, 0, 1) != 0; };
+    auto head = [](const char* name, const char* state) {
+        char b[160];
+        snprintf(b, sizeof b, "%s  [%s]###bi_%s", name, state, name);
+        return ImGui::CollapsingHeader(b);
+    };
+#ifdef INFAMOUS_COOP
+    const bool coop_built = true;
+#else
+    const bool coop_built = false;
+#endif
+    if (head("Co-op: tela dividida e online", !coop_built ? "fora do build" : coop_mod_on() ? "ligado" : "desligado")) coop_block(s);
+    if (head("Co-op: personagens e skins", !coop_built ? "fora do build" : s.mod_coop_chars ? "ligado" : "desligado")) coop_chars_block(s);
+#ifdef INFAMOUS_MOD_UPSCALE
+    if (head("Upscaler temporal", sw("upscale", 0) ? "ligado" : "desligado")) upscale_mod_ui(s, save);
+#else
+    if (head("Upscaler temporal", "fora do build")) {
+        ImGui::TextDisabled("Não está neste build.");
+        hint("cmake -DINFAMOUS_MOD_UPSCALE=ON em work/port (docs/UPSCALERS.md).");
+    }
+#endif
+#ifdef INFAMOUS_MOD_REMASTER
+    if (head("Remaster", sw("remaster", 1) ? "ligado" : "desligado")) remaster_mod_ui(s, save);
+#else
+    if (head("Remaster", "fora do build")) {
+        ImGui::TextDisabled("Não está neste build.");
+        hint("cmake -DINFAMOUS_MOD_REMASTER=ON em work/port (docs/REMASTER.md).");
+    }
+#endif
+    (void)sw;
+}
+
+/* PS3_UI_TAB=mods: the options open on the Mods tab (for a screenshot of it). */
+ImGuiTabItemFlags mods_tab_flags()
+{
+    static int pending = -1;
+    if (pending < 0) { const char* t = getenv("PS3_UI_TAB"); pending = t && !strcmp(t, "mods"); }
+    if (pending == 1) { pending = 2; return ImGuiTabItemFlags_SetSelected; }
+    return 0;
+}
+
 void page_mods(port_settings& s)
 {
     /* Partículas em resolução cheia and the anisotropic filter moved into the
      * remaster mod with the rest of what the PS3 did not draw. */
-#ifdef INFAMOUS_MOD_REMASTER
-    remaster_mod_ui(s, save);
+    ImGui::TextUnformatted("Mods incluídos no port");
+    builtin_mods(s);
     ImGui::Separator();
-#endif
-#ifdef INFAMOUS_MOD_UPSCALE
-    upscale_mod_ui(s, save);
-    ImGui::Separator();
-#endif
-    ImGui::TextUnformatted("Mods instalados");
-    static port_mod mods[64];
-    static int nmods = -1;
-    if (nmods < 0 || ImGui::Button("Procurar de novo")) nmods = port_mods_scan(mods, 64);
-    if (!nmods) {
-        hint("Nenhum mod na pasta mods/. Cada mod é uma pasta com files/ espelhando o USRDIR do "
-             "jogo e, se quiser, um mod.ini (name, author, version, description). "
-             "Detalhes em docs/MODS.md.");
-    }
-    for (int i = 0; i < nmods; i++) {
-        bool on = port_mod_enabled(&s, mods[i].dir);
-        char label[200];
-        snprintf(label, sizeof label, "%s%s%s##%s", mods[i].name, mods[i].version[0] ? "  v" : "",
-                 mods[i].version, mods[i].dir);
-        if (ImGui::Checkbox(label, &on)) { port_mod_set(&s, mods[i].dir, on); save(); }
-        if (mods[i].description[0] || mods[i].author[0]) {
-            char d[400];
-            snprintf(d, sizeof d, "%s%s%s", mods[i].description, mods[i].author[0] ? "  -- " : "", mods[i].author);
-            hint(d);
-        }
-    }
-    hint("Os mods ligados por último têm prioridade quando dois trocam o mesmo arquivo. "
-         "As opções desta aba valem a partir da próxima vez que o jogo abrir.");
+    community_mods_ui(s, save);
+    hint("As opções desta aba valem a partir da próxima vez que o jogo abrir, salvo onde está dito que valem na hora.");
 }
 
 void page_controller(port_settings& s)
@@ -804,11 +897,25 @@ void page_kbm(port_settings& s)
     ImGui::EndTabBar();
 }
 
+/* The mods as the next start will take them: the folders handed to the file layer, the
+ * built-in switches and the co-op characters. Compared with the one at start. */
+std::string g_mods_boot, g_mods_now;
+std::string mods_signature(const port_settings& s)
+{
+    std::string t = modfmt::roots_env(&s) + "|";
+    for (const char* k : { "remaster", "upscale", "coop" }) { const char* v = port_mod_opt("mods", k); t += std::string(v ? v : "-") + ","; }
+    for (const char* k : { "method", "quality" }) { const char* v = port_mod_opt("mod.upscale", k); t += std::string(v ? v : "-") + ","; }
+    t += std::to_string(s.mod_coop_chars) + "," + s.coop_p2_char + "," + s.coop_p2_skin + "," + s.coop_p1_skin + "," + s.coop_p2_powers;
+    return t;
+}
+
 /* What changed since the game started and needs a restart. */
 std::string restart_note(const port_settings& s)
 {
     std::string n;
     auto add = [&](const char* w) { n += n.empty() ? "" : ", "; n += w; };
+    { static unsigned f; if (!(f++ % 30) || g_mods_now.empty()) g_mods_now = mods_signature(s); }
+    if (g_mods_now != g_mods_boot) add("mods");
     if (s.scale != g_boot.scale) add("resolução");
     if (s.display != g_boot.display || strcmp(s.display_name, g_boot.display_name)) add("monitor");
     if (strcmp(s.voice, g_boot.voice) || strcmp(s.text, g_boot.text)) add("idioma");
@@ -835,11 +942,11 @@ void draw_menu()
         if (ImGui::BeginTabItem("Vídeo")) { page_video(s); ImGui::EndTabItem(); }
         if (ImGui::BeginTabItem("Idioma")) { page_language(s); ImGui::EndTabItem(); }
         if (ImGui::BeginTabItem("Desempenho")) { page_performance(s); ImGui::EndTabItem(); }
-        if (ImGui::BeginTabItem("Mods")) { page_mods(s); ImGui::EndTabItem(); }
+        if (ImGui::BeginTabItem("Mods", nullptr, mods_tab_flags())) { page_mods(s); ImGui::EndTabItem(); }
         if (ImGui::BeginTabItem("Controle e saves")) { page_controller(s); ImGui::EndTabItem(); }
         if (ImGui::BeginTabItem("Teclado e mouse")) { page_kbm(s); ImGui::EndTabItem(); }
 #ifdef INFAMOUS_COOP
-        if (ImGui::BeginTabItem("Online")) { net_panel_body(); ImGui::EndTabItem(); }
+        if (coop_mod_on() && ImGui::BeginTabItem("Online")) { net_panel_body(); ImGui::EndTabItem(); }
 #endif
         ImGui::EndTabBar();
     }
@@ -1134,7 +1241,7 @@ void draw_start()
         }
         if (!g_saves.empty() && menu_item("##load", "CARREGAR JOGO", nullptr)) go_page(MENU_LOAD);
 #ifdef INFAMOUS_COOP
-        if (menu_item("##online", "JOGAR ONLINE", "Hospedar ou entrar no mundo de um amigo")) g_net_open = true;
+        if (coop_mod_on() && menu_item("##online", "JOGAR ONLINE", "Hospedar ou entrar no mundo de um amigo")) g_net_open = true;
 #endif
         if (menu_item("##options", "OPÇÕES", nullptr)) go_page(MENU_OPTIONS);
         if (menu_item("##quit", "SAIR", nullptr)) {
@@ -1168,7 +1275,7 @@ void draw_start()
             if (ImGui::BeginTabItem("Vídeo")) { page_video(s); ImGui::EndTabItem(); }
             if (ImGui::BeginTabItem("Idioma")) { page_language(s); ImGui::EndTabItem(); }
             if (ImGui::BeginTabItem("Desempenho")) { page_performance(s); ImGui::EndTabItem(); }
-            if (ImGui::BeginTabItem("Mods")) { page_mods(s); ImGui::EndTabItem(); }
+            if (ImGui::BeginTabItem("Mods", nullptr, mods_tab_flags())) { page_mods(s); ImGui::EndTabItem(); }
             if (ImGui::BeginTabItem("Controle e saves")) { page_controller(s); ImGui::EndTabItem(); }
             if (ImGui::BeginTabItem("Teclado e mouse")) { page_kbm(s); ImGui::EndTabItem(); }
             ImGui::EndTabBar();
@@ -1242,7 +1349,7 @@ const char* net_host_code()
 bool coop_icon_wanted()
 {
     cr_status st; cr_get_status(&st);
-    return port_settings_get()->coop_icon || st.state != CR_OFF;
+    return st.state != CR_OFF || (coop_mod_on() && port_settings_get()->coop_icon);
 }
 
 /* The settings into the session (preset, split, overlay, video port). */
@@ -1488,6 +1595,8 @@ void net_toggle_ingame()
 /* Each UI frame of the game's window (start screen and in game). */
 void net_overlay()
 {
+    { cr_status st0; cr_get_status(&st0);
+      if (!coop_mod_on() && st0.state == CR_OFF) { g_net_open = false; return; } }
     if (!coop_icon_wanted()) {
         if (g_net_open && !g_start) net_toggle_ingame();
         if (!g_start) return;
@@ -1526,6 +1635,10 @@ void net_overlay()
 void draw(void*)
 {
     if (!g_styled) { style(); g_styled = true; }
+    /* PS3_UI_MENU=1: the F1 menu opens by itself in game (for a screenshot of it). */
+    { static int once = -1;
+      if (once < 0) { const char* m = getenv("PS3_UI_MENU"); once = m && m[0] == '1'; }
+      if (once == 1 && !g_start) { once = 2; rsx_ui_set_menu_open(1); } }
     /* Frames presented over half a second. */
     g_fps_t += rsx_ui_frame_dt();
     if (g_fps_t >= 0.5) {
@@ -1577,6 +1690,7 @@ static void load_backdrop(const char* eboot)
 void port_ui_init(int argc, char** argv)
 {
     g_boot = *port_settings_get();
+    g_mods_boot = mods_signature(g_boot);
     g_argc = argc; g_argv = argv;
     rsx_ui_set_draw(draw, nullptr);
     ui_visible_refresh();

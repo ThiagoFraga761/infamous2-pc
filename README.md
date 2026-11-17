@@ -286,7 +286,7 @@ Tudo fica gravado em `user/settings.ini`.
 | **Vídeo** | Resolução (720p, 1440p, 4K, 5K com supersampling) · Anti-aliasing (desligado, FXAA, SMAA 1x) · Ampliar para a janela (bilinear, FSR 1) · Reduzir para a janela (bilinear, média por área) · Nitidez (automática, ou de 0 a 1) · Tela cheia · VSync · Esticar a imagem (sem barras) · Campo de visão (do jogo até +30%) · Monitor (com mais de um) |
 | **Idioma** | Dublagem e legendas/textos, separados (dá para misturar) |
 | **Desempenho** | Predefinição (Desempenho 720p, Equilibrado 1440p, Qualidade 4K) · Limite de FPS (sem limite, 30, 40, 60, 80, 120, 240, taxa do monitor) · Contador de FPS na tela · Thread de gravação Vulkan |
-| **Mods** | Partículas em resolução cheia · Filtro anisotrópico (do jogo, 2x a 16x) · Mods instalados ([docs/MODS.md](docs/MODS.md)) |
+| **Mods** | Os mods do port (co-op, personagens, upscaler, remaster) com liga/desliga e opções · Mods da comunidade: adicionar de um zip, opções, ordem, desinstalar ([docs/MODS.md](docs/MODS.md)) |
 | **Controle e saves** | Controle detectado e teste de botões · Abrir a pasta dos saves · Fazer backup dos saves · Abrir a pasta dos logs |
 | **Teclado e mouse** | Jogar com teclado e mouse · Sensibilidade do mouse (0,10–5,00) · Inverter o eixo vertical · Início do giro (0–60%) · Lista de teclas |
 
@@ -412,6 +412,17 @@ Gráficos acima do PS3, cada item com o custo medido:
 
 O preset recomendado custa cerca de 1% do fps. Veja
 [docs/REMASTER.md](docs/REMASTER.md).
+
+### Mods da comunidade
+
+Além dos mods do próprio port, a aba **Mods** (F1) lê os mods do **inFAMOUS Mod
+Manager** do tiffsomniac: arquivos `.xpps` inteiros, patches de textura, patches
+xpps e mods com opções (`mod.json`, `modular.json`). **Adicionar um mod de um zip**
+confere o zip inteiro (sem caminho absoluto nem `..`, sem programas, com limites
+de tamanho) e instala em `mods/<nome>/`; a aba também liga, desliga, ordena e
+desinstala. O formato é do tiffsomniac e a leitura foi adaptada do
+[SamiEnazi/infamous2-port](https://github.com/SamiEnazi/infamous2-port) (MIT);
+veja os Créditos e [docs/MODS.md](docs/MODS.md).
 
 ## Idioma
 
@@ -555,6 +566,17 @@ disco.
 - **[FidelityFX FSR 1](https://github.com/GPUOpen-Effects/FidelityFX-FSR)**
   (AMD, MIT) e **[SMAA](https://github.com/iryoku/smaa)** (MIT): os shaders da
   cadeia de pós, incluídos no patch do ps3recomp.
+- **inFAMOUS Mod Manager**, de **tiffsomniac**: o formato dos mods da
+  comunidade (`mod.json`, `modular.json`, arquivos `.xpps` inteiros, patches de
+  textura e patches xpps) que o port lê em **Mods > Mods da comunidade**. O
+  formato é dele; o port não usa o código do Manager.
+- **[SamiEnazi/infamous2-port](https://github.com/SamiEnazi/infamous2-port)**
+  (MIT), de novo: a leitura desse formato (esconder o arquivo do TOC dos
+  `.psarc`, leitura do PSARC, o flip dos blocos DXT e a achada de texturas, o
+  reajuste das tabelas de um arquivo empacotado trocado, as opções do
+  `modular.json`, e as checagens do zip: zip-slip, programas, limites),
+  adaptada em `runtime/ppu/ppu_fs_modfmt.h` (no patch) e em
+  `work/port/modfmt.cpp`, com um comentário em cada trecho.
 - Veja também [CREDITS.md](CREDITS.md). Feito com assistência de IA (Claude).
 
 O código deste repositório é MIT ([LICENSE](LICENSE)). inFAMOUS 2 é
@@ -752,7 +774,7 @@ work/play.sh --title    # straight to inFAMOUS 2's new-game screen
   - **Language:** voices and text, separately.
   - **Performance:** presets, FPS limit (none, 30–240, display rate), FPS
     counter, recording thread.
-  - **Mods:** full-resolution particles, anisotropic filter, installed mods.
+  - **Mods:** the port's own mods (co-op, characters, upscaler, remaster) with a switch and their options; community mods (add from a zip, options, order, uninstall).
   - **Controller and saves:** test buttons, save folder and backup, logs.
   - **Keyboard and mouse:** on/off, sensitivity, invert Y, stick start
     deflection, key list.
@@ -853,6 +875,17 @@ Graphics beyond the PS3, each item with its measured cost:
 The recommended preset costs about 1% of the frame rate. See
 [docs/REMASTER.md](docs/REMASTER.md).
 
+### Community mods
+
+Besides the port's own mods, the **Mods** tab (F1) reads tiffsomniac's
+**inFAMOUS Mod Manager** mods: whole `.xpps` files, texture patches, xpps patches
+and mods with options (`mod.json`, `modular.json`). **Add a mod from a zip**
+checks the whole zip (no absolute path or `..`, no programs, size limits) and
+installs it into `mods/<name>/`; the tab also turns mods on and off, orders them
+and uninstalls them. The format is tiffsomniac's and the reading of it was
+adapted from [SamiEnazi/infamous2-port](https://github.com/SamiEnazi/infamous2-port)
+(MIT); see the Credits and [docs/MODS.md](docs/MODS.md).
+
 ## Language
 
 The disc carries every region's voices and text, and the game picks a pair
@@ -942,6 +975,17 @@ by frame time, not average. Before that:
   lv2, and the tool used to decrypt the executable.
 - **FidelityFX FSR 1** (AMD, MIT) and **SMAA** (MIT): the post chain's
   shaders, carried in the ps3recomp patch.
+- **inFAMOUS Mod Manager**, by **tiffsomniac**: the format of the community's
+  mods (`mod.json`, `modular.json`, whole `.xpps` files, texture patches and
+  xpps patches) that the port reads in **Mods > Community mods**. The format
+  is his; the port does not use the Manager's code.
+- **[SamiEnazi/infamous2-port](https://github.com/SamiEnazi/infamous2-port)**
+  (MIT), again: how that format is read (hiding the file from the `.psarc`
+  TOC, the PSARC reader, the DXT block flip and the texture finder, the table
+  fix-ups when a packed file is replaced, the `modular.json` options, and the
+  zip checks: zip-slip, programs, limits), adapted in
+  `runtime/ppu/ppu_fs_modfmt.h` (in the patch) and `work/port/modfmt.cpp`,
+  with a comment at each adapted spot.
 - See [CREDITS.md](CREDITS.md). Written with AI assistance (Claude).
 
 The code in this repository is MIT ([LICENSE](LICENSE)). inFAMOUS 2 is

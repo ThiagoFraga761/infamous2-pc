@@ -32,6 +32,7 @@
  * table. It comes first: everything below is written against that struct. */
 #include "settings.h"
 #include "ui.h"
+#include "modfmt.h"
 #ifdef INFAMOUS_MOD_UPSCALE
 #include "mods/upscale/upscale_mod.h"
 #endif
@@ -945,6 +946,7 @@ int main(int argc, char** argv)
       const int had = port_settings_load(ps, port_settings_path());
       port_settings_from_env(ps);
       port_settings_export(ps);
+      modfmt::export_env(ps);   /* the Mod Manager mods' folders for the file layer (modfmt.cpp) */
       printf("[settings] %s %s: scale %d, voices %s, text %s, VSync %s\n",
              had ? "read" : "defaults, no", port_settings_path(), ps->scale, ps->voice, ps->text,
              ps->vsync ? "on" : "off");

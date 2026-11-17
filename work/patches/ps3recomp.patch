@@ -54072,7 +54072,7 @@ index cf7f206a..34ca4b85 100644
  }
  
 diff --git a/runtime/ppu/ppu_fs.cpp b/runtime/ppu/ppu_fs.cpp
-index e8f6c2bd..2bfa887f 100644
+index e8f6c2bd..58b8430d 100644
 --- a/runtime/ppu/ppu_fs.cpp
 +++ b/runtime/ppu/ppu_fs.cpp
 @@ -13,6 +13,12 @@
@@ -54088,7 +54088,7 @@ index e8f6c2bd..2bfa887f 100644
  #include "ppu_recomp.h"      /* ppu_context */
  #include "../../libs/filesystem/edat.h"
  #include "ps3emu/nid.h"      /* ps3_compute_nid */
-@@ -45,6 +51,7 @@ extern "C" void     ps3_hle_register_ctx(uint32_t nid, const char* name, void (*
+@@ -45,10 +51,16 @@ extern "C" void     ps3_hle_register_ctx(uint32_t nid, const char* name, void (*
  extern "C" void     vm_write32(uint64_t a, uint32_t v);
  extern "C" void     vm_write64(uint64_t a, uint64_t v);
  #include "../platform/win32_backtrace.h"   /* RtlCaptureStackBackTrace / GetModuleHandleA on POSIX */
@@ -54096,10 +54096,20 @@ index e8f6c2bd..2bfa887f 100644
  
  /* Host root that the PS3 mount points map into (dir containing PS3_GAME). */
  extern "C" const char* ppu_vfs_root = ".";
-@@ -87,7 +94,111 @@ extern "C" void ps3_vfs_ps3game_fallback(char* path, size_t cap);
+ 
++/* PS3_MODFMT_ROOTS: community mods in the inFAMOUS Mod Manager's format (whole
++ * .xpps files, texture patches, packed-file patches), served as the loose files
++ * the game falls back to once the archives' TOC hides them (see the header). */
++#include "ppu_fs_modfmt.h"
++
+ /* CELL_FS return / mode / flag constants. */
+ #define CELL_OK              0
+ #define CELL_FS_ENOENT       (-2147418106)   /* 0x80010006 -- was -2147418090, which is 0x80010016 = CELL_ENOTCONN, not ENOENT */
+@@ -87,7 +99,112 @@ extern "C" void ps3_vfs_ps3game_fallback(char* path, size_t cap);
  
  /* Translate a guest path to a host path under ppu_vfs_root. Known PS3 mount
   * prefixes are stripped; the rest is appended to the root. */
+-static void host_path(char* out, size_t cap, const char* guest)
 +static void host_path_raw(char* out, size_t cap, const char* guest);
 +
 +/* PS3_VOICE_LANG / PS3_TEXT_LANG=<pack>: the game opens cache/psarc/<lang>.psarc
@@ -54197,10 +54207,11 @@ index e8f6c2bd..2bfa887f 100644
 +    }
 +}
 +
- static void host_path(char* out, size_t cap, const char* guest)
++static void host_path(char* out, size_t cap, const char* guest, bool mods_ok = false)
 +{
 +    host_path_raw(out, cap, guest);
 +    lang_redirect(out, cap);
++    if (mods_ok) modfmt::redirect(guest, out, cap);   /* a Manager mod's file or build, by name */
 +    mod_overlay(out, cap);
 +}
 +
@@ -54208,7 +54219,7 @@ index e8f6c2bd..2bfa887f 100644
  {
      const char* rel = guest;
      /* /dev_hdd0 overlays the installed game-update dir (a disc title patched to
-@@ -95,7 +206,7 @@ static void host_path(char* out, size_t cap, const char* guest)
+@@ -95,7 +212,7 @@ static void host_path(char* out, size_t cap, const char* guest)
       * /dev_hdd0/game/<title>/), mirroring the PS3/RPCS3 layout: base data on
       * /dev_bdvd (disc), update data on /dev_hdd0. Set PS3_HDD0_ROOT to the host
       * dir that /dev_hdd0 maps into (the one containing game/<title>/). */
@@ -54217,10 +54228,13 @@ index e8f6c2bd..2bfa887f 100644
      if (!hdd0_init) { hdd0_root = getenv("PS3_HDD0_ROOT"); hdd0_init = 1; }
      if (hdd0_root && strncmp(guest, "/dev_hdd0/", 10) == 0) {
          snprintf(out, cap, "%s/%s", hdd0_root, guest + 10);
-@@ -175,6 +286,24 @@ static void cellFsOpen(ppu_context* ctx)
+@@ -173,7 +290,25 @@ static void cellFsOpen(ppu_context* ctx)
+     guest_strcpy(gpath, (uint32_t)ctx->gpr[3], sizeof gpath);
+     uint32_t flags  = (uint32_t)ctx->gpr[4];
      uint32_t fd_ptr = (uint32_t)ctx->gpr[5];
-     host_path(hpath, sizeof hpath, gpath);
- 
+-    host_path(hpath, sizeof hpath, gpath);
++    host_path(hpath, sizeof hpath, gpath, (flags & 0x3) == CELL_FS_O_RDONLY);
++
 +    /* PS3RECOMP_TEST_SKIP_MOVIES=<substring>[,<substring>...]: test runs only. A file whose guest path holds
 +     * one of the substrings is reported missing (ENOENT), so an intro movie the title treats as optional
 +     * is skipped (e.g. "splash_" for inFAMOUS 2's boot logo movie). */
@@ -54238,11 +54252,26 @@ index e8f6c2bd..2bfa887f 100644
 +          }
 +          p = e ? e + 1 : nullptr;
 +      } }
-+
+ 
      /* NPDRM: see the note in sys_fs.c -- an EDAT is decrypted once into a cache
       * file and that is opened in its place. */
-     { char dec_path[1200];
-@@ -370,6 +499,17 @@ static inline void fs_prefault(uint32_t buf, uint64_t len)
+@@ -225,6 +360,7 @@ static void cellFsOpen(ppu_context* ctx)
+     if (fd < 0) { fclose(f); ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
+     if (fd_ptr) vm_write32(fd_ptr, (uint32_t)fd);
+     g_fd_usm[fd] = (strstr(gpath, ".usm") != nullptr) ? 1 : 0;
++    if (acc == CELL_FS_O_RDONLY) modfmt::on_open(fd, hpath);   /* an archive: the files mods change hidden from its TOC */
+     /* FS_CALLER=1: name the guest function that opened each file. A title whose
+      * streaming layer opens a file and never reads it (You Don't Know Jack's
+      * movies) is diagnosed from the opener: its sibling read path is the one
+@@ -344,6 +480,7 @@ static void cellFsClose(ppu_context* ctx)
+         fprintf(stderr, "[fs] close fd=%d  (by %s)\n", fd, w); }
+     if (fd >= 0 && fd < FS_MAX && g_files[fd]) {
+         if (g_fd_usm[fd] && getenv("PS3_FSLOG_READS")) fprintf(stderr, "[USMRD] CLOSE usm fd=%d\n", fd);
++        modfmt::on_close(fd);
+         fclose(g_files[fd]); g_files[fd] = nullptr; g_fd_usm[fd] = 0;
+     }
+     ctx->gpr[3] = CELL_OK;
+@@ -370,6 +507,17 @@ static inline void fs_prefault(uint32_t buf, uint64_t len)
      for (uint64_t o = 0; o < len; o += 0x1000) p[o] = p[o];
      p[len - 1] = p[len - 1];
  }
@@ -54260,7 +54289,7 @@ index e8f6c2bd..2bfa887f 100644
  
  static void cellFsRead(ppu_context* ctx)
  {
-@@ -381,34 +521,36 @@ static void cellFsRead(ppu_context* ctx)
+@@ -381,34 +529,37 @@ static void cellFsRead(ppu_context* ctx)
      uint64_t raw_nbytes = ctx->gpr[5];
      long fpos_before = ftell(g_files[fd]);
      if (ppu_vm_size && (uint64_t)buf + nbytes > ppu_vm_size) nbytes = ppu_vm_size - buf;
@@ -54268,6 +54297,7 @@ index e8f6c2bd..2bfa887f 100644
      fs_prefault(buf, nbytes);
      size_t n = fread(vm_base + buf, 1, (size_t)nbytes, g_files[fd]);   /* raw bytes, no swap */
 +    gwt_host_write_end(wt);
++    if (fpos_before >= 0) modfmt::apply(fd, (uint64_t)fpos_before, vm_base + buf, n);
      /* PS3_FSLOG_EOF=<fd>,<bytes>: report end-of-file past <bytes> on one descriptor.
       * The intro cinematic is 28 seconds and this port renders it at a few frames
       * a second, so it cannot be watched to its end -- truncating the stream makes
@@ -54302,7 +54332,7 @@ index e8f6c2bd..2bfa887f 100644
  #endif
      /* Per-fd totals, not just the first 50 lines. The flat cap made "this file is
       * opened and never read" unfalsifiable: reads on a later-opened fd fall off
-@@ -420,19 +562,32 @@ static void cellFsRead(ppu_context* ctx)
+@@ -420,19 +571,32 @@ static void cellFsRead(ppu_context* ctx)
        tot+=n;
        if (fd>=0 && fd<64) { per_fd[fd]+=n; cnt_fd[fd]++; }
        int first_for_fd = (fd>=0 && fd<64 && cnt_fd[fd]==1);
@@ -54337,7 +54367,7 @@ index e8f6c2bd..2bfa887f 100644
              uint32_t a = sp + i*4; uint32_t w = (vm_base[a]<<24)|(vm_base[a+1]<<16)|(vm_base[a+2]<<8)|vm_base[a+3];
              if (w >= 0x10000u && w < 0x600000u) fprintf(stderr, "[TOC]   ra 0x%08X (@sp+0x%X)\n", w, i*4);
          }
-@@ -448,7 +603,7 @@ static void cellFsWrite(ppu_context* ctx)
+@@ -448,7 +612,7 @@ static void cellFsWrite(ppu_context* ctx)
      uint64_t nbytes = ctx->gpr[5];
      uint32_t nwr_ptr = (uint32_t)ctx->gpr[6];
      if (fd < 0 || fd >= FS_MAX || !g_files[fd]) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
@@ -54346,7 +54376,7 @@ index e8f6c2bd..2bfa887f 100644
      size_t n = fwrite(vm_base + buf, 1, (size_t)nbytes, g_files[fd]);
      /* DIAGNOSTIC (PS3_FSLOG_BT=1): dump the guest back-chain when the game logs the
       * render-config failure, to locate setScreenRenderTargetInternal & the config obj. */
-@@ -493,7 +648,7 @@ static void cellFsWrite(ppu_context* ctx)
+@@ -493,7 +657,7 @@ static void cellFsWrite(ppu_context* ctx)
   * granularity. */
  static void fs_report_block_size(ppu_context* ctx, uint32_t sec_ptr, uint32_t blk_ptr)
  {
@@ -54355,7 +54385,7 @@ index e8f6c2bd..2bfa887f 100644
      if (!bs) {
          const char* e = getenv("PS3_FS_BLOCK_SIZE");
          bs = (e && *e) ? (uint64_t)strtoull(e, nullptr, 0) : 4096ull;
-@@ -545,14 +700,18 @@ static void cellFsLseek(ppu_context* ctx)
+@@ -545,14 +709,18 @@ static void cellFsLseek(ppu_context* ctx)
   * DLFileDeviceStream, stat@obj+0xD8) then have the trailing blksize clobber the
   * field right after the stat (the fd at obj+0x10c), which later fails lseek.
   * Layout: mode@0 uid@4 gid@8 atime@0x0C mtime@0x14 ctime@0x1C size@0x24 blksize@0x2C. */
@@ -54378,7 +54408,16 @@ index e8f6c2bd..2bfa887f 100644
      vm_write64(sb + 0x24, size);         /* size */
      vm_write64(sb + 0x2C, 0x200);        /* blksize */
  }
-@@ -571,7 +730,7 @@ static void cellFsStat(ppu_context* ctx)
+@@ -562,7 +730,7 @@ static void cellFsStat(ppu_context* ctx)
+     char gpath[1024], hpath[1100];
+     guest_strcpy(gpath, (uint32_t)ctx->gpr[3], sizeof gpath);
+     uint32_t sb = (uint32_t)ctx->gpr[4];
+-    host_path(hpath, sizeof hpath, gpath);
++    host_path(hpath, sizeof hpath, gpath, true);
+     struct stat st;
+     if (stat(hpath, &st) != 0) {
+         if (getenv("PS3_FSLOG")) fprintf(stderr, "[fs] stat '%s' -> ENOENT\n", gpath);
+@@ -571,7 +739,7 @@ static void cellFsStat(ppu_context* ctx)
      if (getenv("PS3_FSLOG")) fprintf(stderr, "[fs] stat '%s' -> OK (size=%lld)\n", gpath, (long long)st.st_size);
      uint32_t mode = (st.st_mode & S_IFDIR) ? (CELL_FS_S_IFDIR | 0x1FF)
                                             : (CELL_FS_S_IFREG | 0x1B6);
@@ -54387,7 +54426,7 @@ index e8f6c2bd..2bfa887f 100644
      if (getenv("PS3_FSLOG") && strstr(gpath,".toc")) fprintf(stderr,"[FSDBG] cellFsStat('%s') -> size=0x%llX\n",gpath,(unsigned long long)st.st_size);
      ctx->gpr[3] = CELL_OK;
  }
-@@ -599,8 +758,9 @@ static void cellFsFstat(ppu_context* ctx)
+@@ -599,8 +767,9 @@ static void cellFsFstat(ppu_context* ctx)
            if (c > 0 && sz > c) {
                fprintf(stderr, "[fs] fstat fd=%d size %ld -> capped %ld (FS_FSTAT_CAP)\n", fd, sz, c);
                sz = c; } } }
@@ -54399,7 +54438,7 @@ index e8f6c2bd..2bfa887f 100644
      ctx->gpr[3] = CELL_OK;
  }
  
-@@ -755,11 +915,13 @@ static void cellFsAioRead(ppu_context* ctx)
+@@ -755,11 +924,14 @@ static void cellFsAioRead(ppu_context* ctx)
      int32_t err = CELL_FS_ENOENT;
      if (fd >= 0 && fd < FS_MAX && g_files[fd]) {
          if (ppu_vm_size && (uint64_t)buf + size > ppu_vm_size) size = ppu_vm_size - buf;
@@ -54411,9 +54450,674 @@ index e8f6c2bd..2bfa887f 100644
          if (HOST_FSEEK64(g_files[fd], offset) == 0)
              n = fread(vm_base + buf, 1, (size_t)size, g_files[fd]);
 +        gwt_host_write_end(wt);
++        modfmt::apply(fd, offset, vm_base + buf, n);
          err = CELL_OK;
      }
      if (getenv("PS3_FSLOG"))
+diff --git a/runtime/ppu/ppu_fs_modfmt.h b/runtime/ppu/ppu_fs_modfmt.h
+new file mode 100644
+index 00000000..6adf290c
+--- /dev/null
++++ b/runtime/ppu/ppu_fs_modfmt.h
+@@ -0,0 +1,658 @@
++/*
++ * ps3recomp - community mods in the inFAMOUS Mod Manager's format, served under
++ * the guest (included once, by ppu_fs.cpp)
++ *
++ * The format is tiffsomniac's "inFAMOUS Mod Manager" (0.2): whole .xpps files,
++ * texture patches (<files>/texture_patches/<target>.xpps/<offset>_..._<W>x<H>_
++ * <DXTn>_m<mips>.dds) and packed-file patches (<files>/xpps_patches/<target>
++ * .xpps/file_<i>_<abs>[_offset_<o>].bin). The mechanism below -- hide the
++ * file from the archives' TOC, then answer the loose open with the mod's file or
++ * a cached build of the original with the patches written in -- and the PSARC
++ * reader, the DXT flip, the texture finder and the packed-file resize are
++ * ADAPTED from SamiEnazi/infamous2-port (MIT, Copyright (c) 2026 Sami Enazi),
++ * engine/runtime/ppu/ppu_fs_mods.h, which reads the same format. This version
++ * is smaller on purpose: the port (work/port/modfmt.cpp) reads mod.json and
++ * modular.json, decides which mods and options are on and in what order, and
++ * hands this file only the folders to apply:
++ *
++ *   PS3_MODFMT_ROOTS=<dir>|<dir>|...   in order, later wins; each dir is walked
++ *   PS3_MODFMT_CACHE=<dir>             where patched files are built
++ *
++ * A whole .xpps/.xpp under a root replaces the game file of that name (by file
++ * name, any subfolder); the patch folders edit it. Log lines: "[modfmt]" and
++ * "[fs] mod file:".
++ */
++#ifndef PPU_FS_MODFMT_H
++#define PPU_FS_MODFMT_H
++
++#include <algorithm>
++#include <atomic>
++#include <filesystem>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <map>
++#include <memory>
++#include <mutex>
++#include <set>
++#include <string>
++#include <tuple>
++#include <vector>
++#include <ctype.h>
++
++extern "C" int stbi_zlib_decode_buffer(char* obuffer, int olen, const char* ibuffer, int ilen);
++
++namespace modfmt {
++
++namespace fs = std::filesystem;
++typedef std::vector<uint8_t> Bytes;
++
++static std::string lower(std::string s) { for (char& c : s) c = (char)tolower((unsigned char)c); return s; }
++static bool ends_i(const std::string& s, const char* suf)
++{
++    const size_t n = strlen(suf);
++    return s.size() >= n && lower(s.substr(s.size() - n)) == suf;
++}
++static uint32_t be32(const uint8_t* p) { return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]; }
++static void put_be32(uint8_t* p, uint32_t v) { p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v; }
++static int imax(int a, int b) { return a > b ? a : b; }
++static const uint64_t kMaxFile = 512ull << 20;   /* a mod's file bigger than this is refused */
++
++static bool read_all(const std::string& p, Bytes& out, uint64_t at = 0)
++{
++    FILE* f = fopen(p.c_str(), "rb");
++    if (!f) return false;
++    fseek(f, 0, SEEK_END);
++    const long long sz = ftell(f);
++    if (sz < 0 || (uint64_t)sz > kMaxFile || (uint64_t)sz < at) { fclose(f); return false; }
++    fseek(f, (long)at, SEEK_SET);
++    out.resize((size_t)((uint64_t)sz - at));
++    const bool ok = fread(out.data(), 1, out.size(), f) == out.size();
++    fclose(f);
++    return ok;
++}
++static bool write_all(const std::string& p, const Bytes& d)
++{
++    std::error_code ec;
++    fs::create_directories(fs::path(p).parent_path(), ec);
++    const std::string tmp = p + ".tmp";
++    FILE* f = fopen(tmp.c_str(), "wb");
++    if (!f) return false;
++    const bool ok = fwrite(d.data(), 1, d.size(), f) == d.size();
++    fclose(f);
++    if (!ok) return false;
++    fs::rename(tmp, p, ec);
++    return !ec;
++}
++
++/* ---- PSARC (the game's archives) -- adapted from SamiEnazi/infamous2-port ---- */
++struct Psarc {
++    FILE* f = nullptr;
++    std::string path;
++    uint32_t toclen = 0, esz = 0, n = 0, bsz = 0;
++    int nb = 2;
++    size_t nblocks = 0;
++    Bytes toc;                       /* the TOC after the 32-byte header */
++    std::vector<std::string> names;  /* entry i's name, lower case, no leading '/' */
++    ~Psarc() { if (f) fclose(f); }
++    uint64_t rd(const uint8_t* q, int k) const { uint64_t v = 0; for (int i = 0; i < k; i++) v = (v << 8) | q[i]; return v; }
++    const uint8_t* rec(uint32_t i) const { return toc.data() + (size_t)i * esz; }
++    bool entry(uint32_t i, Bytes& out)
++    {
++        if (i >= n) return false;
++        const uint8_t* r = rec(i);
++        uint64_t blk = rd(r + 16, 4);
++        const uint64_t usz = rd(r + 20, 5), off = rd(r + 25, 5);
++        if (usz > (2ull << 30)) return false;
++        out.clear();
++        out.reserve((size_t)usz);
++        Bytes in(bsz), dec(bsz);
++        const size_t tab = (size_t)n * esz;
++        if (fseeko(f, (off_t)off, SEEK_SET) != 0) return false;
++        while (out.size() < usz) {
++            if (blk >= nblocks) return false;
++            const uint32_t c = (uint32_t)rd(toc.data() + tab + blk * (size_t)nb, nb);
++            blk++;
++            const uint32_t take = c ? c : bsz;
++            if (take > bsz || fread(in.data(), 1, take, f) != take) return false;
++            const size_t want = (size_t)(usz - out.size()) < bsz ? (size_t)(usz - out.size()) : bsz;
++            int got = -1;
++            if (c && in[0] == 0x78) got = stbi_zlib_decode_buffer((char*)dec.data(), (int)bsz, (const char*)in.data(), (int)take);
++            if (got > 0) out.insert(out.end(), dec.data(), dec.data() + ((size_t)got < want ? (size_t)got : want));
++            else out.insert(out.end(), in.data(), in.data() + (take < want ? take : want));
++        }
++        return true;
++    }
++    bool open(const std::string& p)
++    {
++        path = p;
++        f = fopen(p.c_str(), "rb");
++        if (!f) return false;
++        uint8_t h[32];
++        if (fread(h, 1, 32, f) != 32 || memcmp(h, "PSAR", 4) || memcmp(h + 8, "zlib", 4)) return false;
++        toclen = be32(h + 12); esz = be32(h + 16); n = be32(h + 20); bsz = be32(h + 24);
++        if (esz != 30 || n < 2 || n > 1000000 || toclen < 32 + n * esz || toclen > (64u << 20) || !bsz || bsz > (16u << 20))
++            return false;
++        toc.resize(toclen - 32);
++        if (fread(toc.data(), 1, toc.size(), f) != toc.size()) return false;
++        nb = bsz <= 0x10000 ? 2 : bsz <= 0x1000000 ? 3 : 4;
++        nblocks = (toc.size() - (size_t)n * esz) / (size_t)nb;
++        Bytes list;
++        if (!entry(0, list)) return false;
++        names.assign(n, std::string());
++        uint32_t idx = 1;
++        for (size_t s = 0; s < list.size() && idx < n; idx++) {
++            size_t q = s;
++            while (q < list.size() && list[q] != '\n') q++;
++            std::string nm((const char*)list.data() + s, q - s);
++            if (!nm.empty() && nm.back() == '\r') nm.pop_back();
++            if (!nm.empty() && nm[0] == '/') nm.erase(0, 1);
++            names[idx] = lower(nm);
++            s = q + 1;
++        }
++        return true;
++    }
++    int find(const std::string& lname) const
++    {
++        for (uint32_t i = 1; i < n; i++) if (names[i] == lname) return (int)i;
++        return -1;
++    }
++};
++
++/* ---- the Manager's patch formats -- adapted from SamiEnazi/infamous2-port ---- */
++static int dxt_block(const std::string& fmt) { return fmt == "DXT1" ? 8 : 16; }
++static size_t dxt_size(int w, int h, const std::string& fmt, int mips)
++{
++    size_t total = 0;
++    for (int i = 0; i < mips; i++) {
++        total += (size_t)imax(1, (w + 3) / 4) * (size_t)imax(1, (h + 3) / 4) * (size_t)dxt_block(fmt);
++        w = imax(1, w / 2); h = imax(1, h / 2);
++    }
++    return total;
++}
++static void flip_dxt1(uint8_t* b) { std::swap(b[4], b[7]); std::swap(b[5], b[6]); }
++static void flip_dxt3(uint8_t* b)
++{
++    uint8_t t[8]; memcpy(t, b, 8);
++    memcpy(b + 0, t + 6, 2); memcpy(b + 2, t + 4, 2); memcpy(b + 4, t + 2, 2); memcpy(b + 6, t + 0, 2);
++    flip_dxt1(b + 8);
++}
++static void flip_dxt5(uint8_t* b)
++{
++    uint64_t bits = 0;
++    for (int i = 0; i < 6; i++) bits |= (uint64_t)b[2 + i] << (8 * i);
++    uint8_t px[16], fl[16];
++    for (int j = 0; j < 16; j++) px[j] = (uint8_t)((bits >> (3 * j)) & 7);
++    for (int r = 0; r < 4; r++) for (int c = 0; c < 4; c++) fl[r * 4 + c] = px[(3 - r) * 4 + c];
++    bits = 0;
++    for (int j = 0; j < 16; j++) bits |= (uint64_t)fl[j] << (3 * j);
++    for (int i = 0; i < 6; i++) b[2 + i] = (uint8_t)(bits >> (8 * i));
++    flip_dxt1(b + 8);
++}
++/* The exporter's vertical flip of every mip (its own inverse). */
++static void flip_payload(uint8_t* data, int w, int h, const std::string& fmt, int mips)
++{
++    const int bs = dxt_block(fmt);
++    size_t at = 0;
++    for (int i = 0; i < mips; i++) {
++        const int bw = imax(1, (w + 3) / 4), bh = imax(1, (h + 3) / 4);
++        const size_t len = (size_t)bw * bh * bs;
++        Bytes tmp(len);
++        for (int y = 0; y < bh; y++)
++            for (int x = 0; x < bw; x++) {
++                uint8_t* d = tmp.data() + ((size_t)y * bw + x) * bs;
++                memcpy(d, data + at + ((size_t)(bh - 1 - y) * bw + x) * bs, (size_t)bs);
++                if (fmt == "DXT1") flip_dxt1(d); else if (fmt == "DXT3") flip_dxt3(d); else flip_dxt5(d);
++            }
++        memcpy(data + at, tmp.data(), len);
++        at += len;
++        w = imax(1, w / 2); h = imax(1, h / 2);
++    }
++}
++static bool is_hex8(const std::string& s, size_t at)
++{
++    if (at + 8 > s.size()) return false;
++    for (size_t i = at; i < at + 8; i++) if (!isxdigit((unsigned char)s[i])) return false;
++    return true;
++}
++/* (?:^|_)(?:data)?([0-9a-f]{8})_.*?(\d+)x(\d+)_(DXT[135])_m(\d+)\.dds$ -- the Manager's name. */
++static bool parse_tex_name(const std::string& nm, uint32_t& off, int& w, int& h, std::string& fmt, int& mips)
++{
++    const std::string s = lower(nm);
++    if (!ends_i(s, ".dds")) return false;
++    size_t q = s.size() - 4, m_end = q;
++    while (q > 0 && isdigit((unsigned char)s[q - 1])) q--;
++    if (q == m_end || q < 2 || s.compare(q - 2, 2, "_m")) return false;
++    mips = atoi(s.substr(q, m_end - q).c_str());
++    q -= 2;
++    if (q < 5 || s.compare(q - 4, 3, "dxt") || (s[q - 1] != '1' && s[q - 1] != '3' && s[q - 1] != '5') || s[q - 5] != '_') return false;
++    fmt = std::string("DXT") + s[q - 1];
++    q -= 5;
++    const size_t h_end = q;
++    while (q > 0 && isdigit((unsigned char)s[q - 1])) q--;
++    if (q == h_end || q < 1 || s[q - 1] != 'x') return false;
++    h = atoi(s.substr(q, h_end - q).c_str());
++    const size_t x_at = q - 1;
++    size_t wq = x_at;
++    while (wq > 0 && isdigit((unsigned char)s[wq - 1])) wq--;
++    if (wq == x_at) return false;
++    for (size_t i = 0; i < s.size(); i++) {
++        if (i && s[i - 1] != '_') continue;
++        size_t hx = std::string::npos;
++        if (!s.compare(i, 4, "data") && is_hex8(s, i + 4) && i + 12 < s.size() && s[i + 12] == '_') hx = i + 4;
++        else if (is_hex8(s, i) && i + 8 < s.size() && s[i + 8] == '_') hx = i;
++        if (hx == std::string::npos) continue;
++        const size_t region = hx + 9;
++        if (region >= x_at) continue;
++        const size_t ws = (size_t)imax((int)region, (int)wq);
++        w = atoi(s.substr(ws, x_at - ws).c_str());
++        off = (uint32_t)strtoul(s.substr(hx, 8).c_str(), nullptr, 16);
++        return true;
++    }
++    return false;
++}
++/* ^file_(\d+)_([0-9a-f]{8})(?:_offset_([0-9a-f]{8}))?\.bin$ */
++static bool parse_xp_name(const std::string& nm, int& index, uint32_t& abs, bool& chunk, uint32_t& choff)
++{
++    const std::string s = lower(nm);
++    if (s.compare(0, 5, "file_") || !ends_i(s, ".bin")) return false;
++    size_t q = 5;
++    const size_t d0 = q;
++    while (q < s.size() && isdigit((unsigned char)s[q])) q++;
++    if (q == d0 || q >= s.size() || s[q] != '_' || !is_hex8(s, q + 1)) return false;
++    index = atoi(s.substr(d0, q - d0).c_str());
++    abs = (uint32_t)strtoul(s.substr(q + 1, 8).c_str(), nullptr, 16);
++    q += 9;
++    chunk = false; choff = 0;
++    if (q == s.size() - 4) return true;
++    if (s.compare(q, 8, "_offset_") || !is_hex8(s, q + 8) || q + 16 != s.size() - 4) return false;
++    chunk = true;
++    choff = (uint32_t)strtoul(s.substr(q + 8, 8).c_str(), nullptr, 16);
++    return true;
++}
++
++struct XpFile { uint32_t size, off; size_t size_at, off_at; };
++struct XpChunk { uint32_t size, off, file_index, file_count; size_t size_at, off_at; };
++struct XpLayout {
++    uint32_t data_off = 0, data_size = 0;
++    uint64_t tables_end = 48;
++    std::vector<XpChunk> chunks; std::vector<XpFile> files;
++};
++static bool xp_layout(const Bytes& d, XpLayout& L, std::string& err)
++{
++    if (d.size() < 48 || memcmp(d.data(), "PACK", 4)) { err = "not an XPPS/XPP PACK file"; return false; }
++    const uint32_t tab = be32(&d[24]);
++    L.data_off = be32(&d[40]); L.data_size = be32(&d[44]);
++    if ((uint64_t)tab + 24 > d.size()) { err = "its table header is out of range"; return false; }
++    const uint32_t nc = be32(&d[tab + 4]), nf = be32(&d[tab + 12]);
++    const uint64_t c0 = (uint64_t)tab + 24, f0 = c0 + (uint64_t)nc * 28;
++    if (f0 + (uint64_t)nf * 16 > d.size()) { err = "its file table is out of range"; return false; }
++    L.tables_end = f0 + (uint64_t)nf * 16;
++    for (uint32_t i = 0; i < nc; i++) {
++        const size_t r = (size_t)(c0 + (uint64_t)i * 28);
++        L.chunks.push_back({ be32(&d[r + 4]), be32(&d[r + 8]), be32(&d[r + 20]), be32(&d[r + 24]), r + 4, r + 8 });
++    }
++    for (uint32_t i = 0; i < nf; i++) {
++        const size_t r = (size_t)(f0 + (uint64_t)i * 16);
++        L.files.push_back({ be32(&d[r + 4]), be32(&d[r + 8]), r + 4, r + 8 });
++    }
++    return true;
++}
++/* The textures of an XPPS file as xpps-texture-tools' exporter finds them
++ * (offset from the data start, w, h, format, mips): a texture patch is written
++ * only where THIS copy of the file has a texture of exactly that shape. */
++typedef std::tuple<uint32_t, int, int, std::string, int> TexKey;
++static std::set<TexKey> xp_textures(const Bytes& d)
++{
++    std::set<TexKey> out;
++    if (d.size() < 48 || memcmp(d.data(), "PACK", 4)) return out;
++    const uint32_t tab = be32(&d[24]), start = be32(&d[40]);
++    if ((uint64_t)tab + 24 > d.size()) return out;
++    const uint32_t nc = be32(&d[tab + 4]), nf = be32(&d[tab + 12]);
++    const uint64_t f0 = (uint64_t)tab + 24 + (uint64_t)nc * 28;
++    if (f0 + (uint64_t)nf * 16 > d.size()) return out;
++    struct PF { uint32_t i, off, size; };
++    std::vector<PF> files;
++    for (uint32_t i = 0; i < nf; i++) files.push_back({ i, be32(&d[(size_t)(f0 + i * 16ull + 8)]), be32(&d[(size_t)(f0 + i * 16ull + 4)]) });
++    std::vector<PF> banks;
++    for (const PF& f : files) if (f.size >= 65536) banks.push_back(f);
++    std::stable_sort(banks.begin(), banks.end(), [](const PF& a, const PF& b) { return a.size > b.size; });
++    auto pow2 = [](uint32_t v) { return v == 16 || v == 32 || v == 64 || v == 128 || v == 256 || v == 512 || v == 1024; };
++    auto bitlen = [](uint32_t v) { int n = 0; while (v) { n++; v >>= 1; } return n; };
++    std::set<TexKey> seen;
++    for (const PF& bank : banks)
++        for (const PF& f : files) {
++            if (f.i == bank.i || f.size < 82 || f.size > 65536) continue;
++            const uint64_t b = (uint64_t)start + f.off;
++            if (b + f.size > d.size()) continue;
++            const uint8_t* p = &d[(size_t)b];
++            struct C { uint32_t doff, w, h, m, fc; } cands[2];
++            int nc2 = 0;
++            cands[nc2++] = { be32(p + 32), (uint32_t)((p[56] << 8) | p[57]), (uint32_t)((p[58] << 8) | p[59]), p[80], p[81] };
++            if (f.size >= 100) cands[nc2++] = { be32(p + 64), be32(p + 36), be32(p + 40), be32(p + 44), be32(p + 48) };
++            for (int k = 0; k < nc2; k++) {
++                const C& c = cands[k];
++                const char* fmt = c.fc == 3 ? "DXT1" : c.fc == 4 ? "DXT3" : c.fc == 5 ? "DXT5" : nullptr;
++                if (!fmt || !pow2(c.w) || !pow2(c.h)) continue;
++                if (!(c.m > 0 && (int)c.m <= bitlen(c.w > c.h ? c.w : c.h)) || c.doff < bank.off) continue;
++                if (c.doff - bank.off >= bank.size) continue;
++                const TexKey key((uint32_t)c.doff, (int)c.w, (int)c.h, std::string(fmt), (int)c.m);
++                if (seen.count(key)) break;
++                seen.insert(key);
++                const PF* owner = nullptr;
++                for (const PF& x : files) if (x.off <= c.doff && (uint64_t)c.doff < (uint64_t)x.off + x.size) { owner = &x; break; }
++                const int64_t avail = owner ? (int64_t)owner->size - ((int64_t)c.doff - bank.off) : (int64_t)d.size() - ((int64_t)start + c.doff);
++                int mm = (int)c.m;
++                while (mm > 1 && (int64_t)dxt_size((int)c.w, (int)c.h, fmt, mm) > avail) mm--;
++                out.insert(TexKey((uint32_t)c.doff, (int)c.w, (int)c.h, std::string(fmt), mm));
++                break;
++            }
++        }
++    return out;
++}
++
++/* ---- what the roots hold ---------------------------------------------------- */
++struct Tex { std::string path, name; uint32_t off = 0; int w = 0, h = 0, mips = 0; std::string fmt; };
++struct Xp { std::string path, name; int index = 0; uint32_t abs = 0, choff = 0; bool chunk = false; };
++struct Target {
++    std::string base_path, base_root;   /* a whole file of a mod (the last one wins) */
++    std::vector<Tex> tex;
++    std::vector<Xp> xp;
++    std::string host, by;               /* what the game is given, once built */
++};
++static struct {
++    std::once_flag once;
++    std::mutex mx;
++    std::map<std::string, Target> serve;   /* lower-case game file name -> target */
++    std::string cache;
++} g;
++
++static void scan_root(const std::string& root)
++{
++    std::error_code ec;
++    for (fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end; it.increment(ec)) {
++        if (it.depth() > 8) { it.disable_recursion_pending(); continue; }
++        if (it->is_symlink(ec)) { it.disable_recursion_pending(); continue; }   /* links in a mod are ignored */
++        if (!it->is_regular_file(ec)) continue;
++        const fs::path rel = fs::relative(it->path(), root, ec);
++        std::vector<std::string> parts;
++        for (const fs::path& p : rel) parts.push_back(p.string());
++        const std::string name = parts.back(), path = it->path().string();
++        std::error_code e2;
++        if (fs::file_size(it->path(), e2) > kMaxFile) { fprintf(stderr, "[modfmt] %s is over 512 MB: not used\n", path.c_str()); continue; }
++        size_t pf = parts.size();
++        bool is_tex = false;
++        for (size_t i = 0; i + 2 < parts.size(); i++) {
++            const std::string c = lower(parts[i]);
++            if (c == "texture_patches" || c == "xpps_patches") { pf = i; is_tex = c == "texture_patches"; break; }
++        }
++        if (pf < parts.size()) {   /* <patch folder>/<target>/<patch file> (a deeper file is not one) */
++            if (pf + 3 != parts.size()) continue;
++            const std::string target = lower(parts[pf + 1]);
++            if (is_tex) {
++                Tex t; t.path = path; t.name = name;
++                if (!parse_tex_name(name, t.off, t.w, t.h, t.fmt, t.mips) || t.w <= 0 || t.h <= 0 || t.mips <= 0 || t.mips > 16) {
++                    fprintf(stderr, "[modfmt] %s: not a texture patch name: skipped\n", name.c_str()); continue;
++                }
++                std::vector<Tex>& v = g.serve[target].tex;
++                v.erase(std::remove_if(v.begin(), v.end(), [&](const Tex& o) { return o.off == t.off; }), v.end());   /* later mod wins */
++                v.push_back(t);
++            } else {
++                Xp x; x.path = path; x.name = name;
++                if (!parse_xp_name(name, x.index, x.abs, x.chunk, x.choff)) { fprintf(stderr, "[modfmt] %s: not a packed-file patch name: skipped\n", name.c_str()); continue; }
++                g.serve[target].xp.push_back(x);
++            }
++        } else if (ends_i(name, ".xpps") || ends_i(name, ".xpp")) {
++            Target& t = g.serve[lower(name)];
++            t.base_path = path; t.base_root = root;
++        }
++    }
++}
++
++struct Arc { std::string path; int prio; };
++static int arc_prio(const std::string& name)
++{
++    const std::string s = lower(name);
++    if (!s.compare(0, 5, "patch")) return 100 + atoi(s.c_str() + 5);
++    if (s == "infamous2.psarc_s") return 2;
++    if (s == "infamous1.psarc_s") return 1;
++    return 0;
++}
++/* The game's big archives, highest first (patchN, then infamous2, infamous1). */
++static std::vector<Arc> archives()
++{
++    std::vector<Arc> a;
++    std::set<std::string> seen;
++    std::vector<std::string> roots;
++    if (const char* h = getenv("PS3_HDD0_ROOT")) roots.push_back(std::string(h) + "/game");
++    roots.push_back(std::string(ppu_vfs_root ? ppu_vfs_root : ".") + "/PS3_GAME/USRDIR");
++    for (const std::string& r : roots) {
++        std::error_code ec;
++        for (fs::recursive_directory_iterator it(r, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end; it.increment(ec)) {
++            if (it.depth() > 6 || !it->is_regular_file(ec) || !ends_i(it->path().filename().string(), ".psarc_s")) continue;
++            const std::string p = it->path().string();
++            if (seen.insert(lower(p)).second) a.push_back({ p, arc_prio(it->path().filename().string()) });
++        }
++    }
++    std::stable_sort(a.begin(), a.end(), [](const Arc& x, const Arc& y) { return x.prio > y.prio; });
++    return a;
++}
++
++/* The game file `name` with the patches written in (base: a mod's whole file,
++ * else the original out of the highest archive that has it). */
++static bool build(const std::string& name, const Target& t, std::string& out_path, std::string& err)
++{
++    out_path = g.cache + "/" + name;
++    Bytes d;
++    std::string from = "the mod's file";
++    if (!t.base_path.empty()) { if (!read_all(t.base_path, d)) { err = "cannot read " + t.base_path; return false; } }
++    else {
++        bool got = false;
++        for (const Arc& a : archives()) {
++            Psarc p;
++            if (!p.open(a.path)) continue;
++            const int idx = p.find(name);
++            if (idx < 0) continue;
++            if (!p.entry((uint32_t)idx, d)) { err = "cannot read " + name + " out of " + a.path; return false; }
++            from = fs::path(a.path).filename().string();
++            got = true;
++            break;
++        }
++        if (!got) { err = name + " is not in the game's archives"; return false; }
++    }
++    if (!t.tex.empty()) {
++        if (d.size() < 48 || memcmp(d.data(), "PACK", 4)) { err = name + " is not an XPPS/XPP PACK file"; return false; }
++        const uint64_t ds = be32(&d[40]);
++        const std::set<TexKey> known = xp_textures(d);
++        for (const Tex& x : t.tex)
++            if (!known.count(TexKey(x.off, x.w, x.h, x.fmt, x.mips))) {
++                err = x.name + " was made for another version of " + name + ": this game's copy has no such texture there";
++                return false;
++            }
++        for (const Tex& x : t.tex) {
++            Bytes pl;
++            if (!read_all(x.path, pl, 128)) { err = "cannot read " + x.path; return false; }
++            if (pl.size() != dxt_size(x.w, x.h, x.fmt, x.mips)) { err = x.name + " is not the size its name says"; return false; }
++            const uint64_t at = ds + x.off;
++            if (at + pl.size() > d.size()) { err = x.name + " would patch outside " + name; return false; }
++            flip_payload(pl.data(), x.w, x.h, x.fmt, x.mips);
++            memcpy(d.data() + at, pl.data(), pl.size());
++        }
++    }
++    if (!t.xp.empty()) {
++        XpLayout L;
++        if (!xp_layout(d, L, err)) { err = name + ": " + err; return false; }
++        for (const Xp& x : t.xp) {
++            Bytes pl;
++            if (!read_all(x.path, pl)) { err = "cannot read " + x.path; return false; }
++            int fi = -1;
++            if (x.index >= 0 && x.index < (int)L.files.size()) fi = x.index;
++            else {
++                int hits = 0;
++                for (size_t i = 0; i < L.files.size(); i++)
++                    if ((uint64_t)L.data_off + L.files[i].off == x.abs) { fi = (int)i; hits++; }
++                if (hits != 1) { err = x.name + " does not match any file entry in " + name; return false; }
++            }
++            XpFile& F = L.files[(size_t)fi];
++            const uint64_t a0 = (uint64_t)L.data_off + F.off, a1 = a0 + F.size;
++            if (a1 > d.size()) { err = x.name + " points outside " + name; return false; }
++            if (x.chunk) {
++                if ((uint64_t)x.choff + pl.size() > F.size) { err = x.name + " points outside file_" + std::to_string(fi) + " in " + name; return false; }
++                memcpy(d.data() + a0 + x.choff, pl.data(), pl.size());
++                continue;
++            }
++            /* the whole packed file: later files, the chunk holding it, the chunks after it and the data size move */
++            if (a0 < L.tables_end) { err = x.name + " would replace a part of " + name + " that holds its tables"; return false; }
++            const int64_t delta = (int64_t)pl.size() - (int64_t)F.size;
++            Bytes nd;
++            nd.reserve((size_t)((int64_t)d.size() + delta));
++            nd.insert(nd.end(), d.begin(), d.begin() + (ptrdiff_t)a0);
++            nd.insert(nd.end(), pl.begin(), pl.end());
++            nd.insert(nd.end(), d.begin() + (ptrdiff_t)a1, d.end());
++            d.swap(nd);
++            bool in_range = true;
++            auto put = [&](uint64_t at, uint32_t v) { if (at + 4 > d.size()) { in_range = false; return; } put_be32(&d[(size_t)at], v); };
++            const uint32_t old_off = F.off;
++            F.size = (uint32_t)pl.size();
++            put(F.size_at, F.size);
++            if (delta) {
++                for (size_t i = (size_t)fi + 1; i < L.files.size(); i++) {
++                    L.files[i].off = (uint32_t)((int64_t)L.files[i].off + delta);
++                    put(L.files[i].off_at, L.files[i].off);
++                }
++                int ci = -1;
++                for (size_t i = 0; i < L.chunks.size(); i++)
++                    if ((int64_t)L.chunks[i].file_index <= fi && fi < (int64_t)L.chunks[i].file_index + L.chunks[i].file_count) { ci = (int)i; break; }
++                if (ci >= 0) {
++                    L.chunks[(size_t)ci].size = (uint32_t)((int64_t)L.chunks[(size_t)ci].size + delta);
++                    put(L.chunks[(size_t)ci].size_at, L.chunks[(size_t)ci].size);
++                }
++                for (size_t i = 0; i < L.chunks.size(); i++)
++                    if ((int)i != ci && L.chunks[i].off > old_off) {
++                        L.chunks[i].off = (uint32_t)((int64_t)L.chunks[i].off + delta);
++                        put(L.chunks[i].off_at, L.chunks[i].off);
++                    }
++                L.data_size = (uint32_t)((int64_t)L.data_size + delta);
++                put(44, L.data_size);
++            }
++            if (!in_range) { err = x.name + ": a table entry of " + name + " lies outside it"; return false; }
++        }
++    }
++    if (!write_all(out_path, d)) { err = "cannot write " + out_path; return false; }
++    fprintf(stderr, "[modfmt] built %s (%zu bytes: %zu texture patch(es), %zu xpps patch(es) on %s)\n", name.c_str(), d.size(),
++            t.tex.size(), t.xp.size(), from.c_str());
++    return true;
++}
++
++static void init_once()
++{
++    const char* e = getenv("PS3_MODFMT_ROOTS");
++    if (!e || !*e) return;
++    const char* c = getenv("PS3_MODFMT_CACHE");
++    g.cache = c && *c ? c : "user/modcache";
++    std::lock_guard<std::mutex> lk(g.mx);
++    for (const char* p = e; *p;) {
++        const char* q = strchr(p, '|');
++        const size_t n = q ? (size_t)(q - p) : strlen(p);
++        if (n) { const std::string r(p, n); fprintf(stderr, "[modfmt] root: %s\n", r.c_str()); scan_root(r); }
++        p = q ? q + 1 : p + n;
++    }
++    for (auto it = g.serve.begin(); it != g.serve.end();) {
++        Target& t = it->second;
++        /* the Manager's order: by packed file, then offset, then name (a whole file before a chunk of it) */
++        std::stable_sort(t.xp.begin(), t.xp.end(), [](const Xp& a, const Xp& b) {
++            if (a.index != b.index) return a.index < b.index;
++            if (a.abs != b.abs) return a.abs < b.abs;
++            return lower(a.name) < lower(b.name); });
++        std::stable_sort(t.tex.begin(), t.tex.end(), [](const Tex& a, const Tex& b) {
++            return a.off != b.off ? a.off < b.off : lower(a.name) < lower(b.name); });
++        if (t.tex.empty() && t.xp.empty()) {
++            if (t.base_path.empty()) { it = g.serve.erase(it); continue; }
++            t.host = t.base_path; t.by = t.base_root;
++        } else {
++            std::string err;
++            if (build(it->first, t, t.host, err)) t.by = t.base_root.empty() ? "patches" : t.base_root;
++            else { fprintf(stderr, "[modfmt] %s: %s: left as the game's\n", it->first.c_str(), err.c_str()); it = g.serve.erase(it); continue; }
++        }
++        ++it;
++    }
++    fprintf(stderr, "[modfmt] %zu game file(s) changed by mods\n", g.serve.size());
++}
++static bool active() { std::call_once(g.once, init_once); return !g.serve.empty(); }
++
++/* A guest open (read-only) or stat of a loose file under USRDIR whose name a
++ * mod changes: the mod's file (or the build) instead. */
++static void redirect(const char* guest, char* out, size_t cap)
++{
++    if (!active() || !strstr(guest, "/USRDIR/")) return;
++    const char* b = strrchr(guest, '/');
++    std::string host, by;
++    {
++        std::lock_guard<std::mutex> lk(g.mx);
++        auto it = g.serve.find(lower(b + 1));
++        if (it == g.serve.end()) return;
++        host = it->second.host; by = it->second.by;
++    }
++    if (host.size() >= cap) return;
++    snprintf(out, cap, "%s", host.c_str());
++    static int said;
++    if (said++ < 64) fprintf(stderr, "[fs] mod file: '%s' from %s\n", b + 1, by.c_str());
++}
++
++/* Per-fd TOC patches: the archive's records of the files mods change get an MD5
++ * one larger in the read buffer (never on disk), so the game's lookup misses
++ * and it asks for the loose file instead. Adapted from SamiEnazi/infamous2-port. */
++struct Patch { uint64_t off; uint8_t bytes[16]; };
++enum { kFdMax = 256 };
++static std::vector<Patch> g_patch[kFdMax];
++static std::atomic<uint8_t> g_has[kFdMax];
++static std::mutex g_patch_mx;
++
++static void on_close(int fd)
++{
++    if (fd < 0 || fd >= kFdMax || !g_has[fd].load(std::memory_order_acquire)) return;
++    std::lock_guard<std::mutex> lk(g_patch_mx);
++    g_patch[fd].clear();
++    g_has[fd].store(0, std::memory_order_release);
++}
++static void on_open(int fd, const char* hpath)
++{
++    if (fd < 0 || fd >= kFdMax || !active()) return;
++    const std::string hp = hpath;
++    if (!ends_i(hp, ".psarc") && !ends_i(hp, ".psarc_s")) return;
++    Psarc p;
++    if (!p.open(hp)) return;
++    std::vector<Patch> add;
++    std::string hidden;
++    {
++        std::lock_guard<std::mutex> lk(g.mx);
++        for (uint32_t i = 1; i < p.n; i++) {
++            if (!g.serve.count(p.names[i])) continue;
++            Patch lp; lp.off = 32 + (uint64_t)i * p.esz;
++            memcpy(lp.bytes, p.rec(i), 16);
++            for (int k = 15; k >= 0 && ++lp.bytes[k] == 0; k--) { }
++            add.push_back(lp);
++            hidden += (hidden.empty() ? "" : ", ") + p.names[i];
++        }
++    }
++    if (add.empty()) return;
++    std::lock_guard<std::mutex> lk(g_patch_mx);
++    g_patch[fd] = add;
++    g_has[fd].store(1, std::memory_order_release);
++    fprintf(stderr, "[modfmt] %s: %zu file(s) hidden, the mods' are read instead: %s\n", fs::path(hp).filename().string().c_str(), add.size(), hidden.c_str());
++}
++static void apply(int fd, uint64_t off, uint8_t* buf, size_t n)
++{
++    if (fd < 0 || fd >= kFdMax || !n || !g_has[fd].load(std::memory_order_acquire)) return;
++    std::lock_guard<std::mutex> lk(g_patch_mx);
++    for (const Patch& p : g_patch[fd]) {
++        const uint64_t lo = p.off > off ? p.off : off;
++        const uint64_t hi = (p.off + 16) < (off + n) ? (p.off + 16) : (off + n);
++        if (lo < hi) memcpy(buf + (lo - off), p.bytes + (lo - p.off), (size_t)(hi - lo));
++    }
++}
++
++}  // namespace modfmt
++
++#endif
 diff --git a/runtime/ppu/ppu_hle.cpp b/runtime/ppu/ppu_hle.cpp
 index acbaf126..03159da6 100644
 --- a/runtime/ppu/ppu_hle.cpp
@@ -58598,6 +59302,177 @@ index 092654c3..cd613a26 100644
      ctx->gpr[11] = SC_PPU_THREAD_JOIN;
      ctx->gpr[3]  = tid;
      ctx->gpr[4]  = SMOKE_SC_EXITSTAT;     /* s64* exit status (out) */
+diff --git a/runtime/ppu/tests/test_modfmt.cpp b/runtime/ppu/tests/test_modfmt.cpp
+new file mode 100644
+index 00000000..85f6ec5b
+--- /dev/null
++++ b/runtime/ppu/tests/test_modfmt.cpp
+@@ -0,0 +1,165 @@
++/* ppu_fs_modfmt.h on a synthetic XPPS and PSARC (no game data): a whole file,
++ * a texture patch (flipped back as the exporter flips them), a chunk patch and
++ * a packed-file replacement that moves the later files, a texture made for
++ * another version (refused), and the TOC hiding of an archive's entry.
++ *   c++ -std=c++20 -I../.. test_modfmt.cpp -lz -o /tmp/tm && /tmp/tm */
++#include <atomic>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <zlib.h>
++
++extern "C" const char* ppu_vfs_root = "/nonexistent";
++extern "C" int stbi_zlib_decode_buffer(char* o, int olen, const char* in, int ilen)
++{
++    uLongf n = (uLongf)olen;
++    return uncompress((Bytef*)o, &n, (const Bytef*)in, (uLong)ilen) == Z_OK ? (int)n : -1;
++}
++#include "../ppu_fs_modfmt.h"
++
++using namespace modfmt;
++static int fails;
++#define CHECK(c) do { if (!(c)) { printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #c); fails++; } } while (0)
++
++static void w32(Bytes& d, size_t at, uint32_t v) { put_be32(&d[at], v); }
++
++/* A PACK with a 64 KB bank (file 0), a 128-byte texture header (file 1) and a 16-byte tail (file 2); file 1
++ * describes a 16x16 DXT1 texture at 0x100 of the bank. */
++static Bytes make_xpps()
++{
++    const uint32_t tab = 48, data_off = 160, bank = 65536, hdr = 128, tail = 16;
++    Bytes d(data_off + bank + hdr + tail, 0);
++    memcpy(d.data(), "PACK", 4);
++    w32(d, 24, tab); w32(d, 40, data_off); w32(d, 44, bank + hdr + tail);
++    w32(d, tab + 4, 1);          /* one chunk */
++    w32(d, tab + 12, 3);         /* three files */
++    const size_t c0 = tab + 24, f0 = c0 + 28;
++    w32(d, c0 + 4, bank + hdr + tail); w32(d, c0 + 8, 0); w32(d, c0 + 20, 0); w32(d, c0 + 24, 3);
++    w32(d, f0 + 4, bank); w32(d, f0 + 8, 0);
++    w32(d, f0 + 16 + 4, hdr); w32(d, f0 + 16 + 8, bank);
++    w32(d, f0 + 32 + 4, tail); w32(d, f0 + 32 + 8, bank + hdr);
++    uint8_t* h = &d[data_off + bank];
++    put_be32(h + 32, 0x100);                 /* texture data offset inside the bank */
++    h[56] = 0; h[57] = 16; h[58] = 0; h[59] = 16;   /* 16 x 16 */
++    h[80] = 1; h[81] = 3;                    /* 1 mip, DXT1 */
++    return d;
++}
++static void put(const std::string& p, const Bytes& d) { write_all(p, d); }
++
++int main()
++{
++    char tmpl[] = "/tmp/tmf.XXXXXX";
++    if (!mkdtemp(tmpl)) return 2;
++    const std::string R = tmpl;
++
++    /* ---- name parsers ---- */
++    uint32_t off; int w, h, mips; std::string fmt;
++    CHECK(parse_tex_name("data00000100_t_16x16_DXT1_m1.dds", off, w, h, fmt, mips) && off == 0x100 && w == 16 && h == 16 && fmt == "DXT1" && mips == 1);
++    CHECK(parse_tex_name("00000F00_hero_color_512x256_DXT5_m10.DDS", off, w, h, fmt, mips) && off == 0xF00 && w == 512 && h == 256 && fmt == "DXT5" && mips == 10);
++    CHECK(!parse_tex_name("hero_512x256_DXT5_m10.dds", off, w, h, fmt, mips));
++    CHECK(!parse_tex_name("data00000100_t_16x16_DXT2_m1.dds", off, w, h, fmt, mips));
++    int idx; uint32_t abs, co; bool chunk;
++    CHECK(parse_xp_name("file_1_00000200.bin", idx, abs, chunk, co) && idx == 1 && abs == 0x200 && !chunk);
++    CHECK(parse_xp_name("file_12_0000ABCD_offset_00000010.bin", idx, abs, chunk, co) && idx == 12 && chunk && co == 0x10);
++    CHECK(!parse_xp_name("file_1_00000200_offset_zz.bin", idx, abs, chunk, co));
++    CHECK(!parse_xp_name("other.bin", idx, abs, chunk, co));
++
++    /* ---- the synthetic XPPS is read as the Manager's exporter reads it ---- */
++    const Bytes base = make_xpps();
++    CHECK(xp_textures(base).count(TexKey(0x100, 16, 16, "DXT1", 1)) == 1);
++    XpLayout L; std::string err;
++    CHECK(xp_layout(base, L, err) && L.files.size() == 3 && L.chunks.size() == 1 && L.tables_end == 48 + 24 + 28 + 48);
++
++    /* ---- a mod: whole file + texture patch + chunk patch + packed-file replacement ---- */
++    const std::string M = R + "/mod/files";
++    put(M + "/sub/test.xpps", base);
++    Bytes pay(128);                               /* a 16x16 DXT1 payload: 16 blocks of 8 bytes */
++    for (size_t i = 0; i < pay.size(); i++) pay[i] = (uint8_t)(i * 7 + 3);
++    Bytes dds(128, 0);
++    memcpy(dds.data(), "DDS ", 4);
++    dds.insert(dds.end(), pay.begin(), pay.end());
++    put(M + "/texture_patches/test.xpps/data00000100_t_16x16_DXT1_m1.dds", dds);
++    put(M + "/xpps_patches/test.xpps/file_2_00010100_offset_00000004.bin", Bytes{ 1, 2, 3, 4 });   /* tail, after it moved */
++    Bytes bigger(200, 0xAB);
++    put(M + "/xpps_patches/test.xpps/file_1_00010000.bin", bigger);   /* the header replaced: 72 bytes longer */
++    /* a texture made for another version: its offset is not where this copy has one */
++    put(R + "/mod2/texture_patches/other.xpps/data00000110_t_16x16_DXT1_m1.dds", dds);
++    put(R + "/mod2/other.xpps", base);
++
++    setenv("PS3_MODFMT_ROOTS", (M + "|" + R + "/mod2").c_str(), 1);
++    setenv("PS3_MODFMT_CACHE", (R + "/cache").c_str(), 1);
++    CHECK(active());
++
++    char out[1100];
++    snprintf(out, sizeof out, "%s", "/x");
++    redirect("/dev_bdvd/PS3_GAME/USRDIR/test.xpps", out, sizeof out);
++    CHECK(strstr(out, "/cache/test.xpps"));
++    Bytes got;
++    CHECK(read_all(out, got) && got.size() == base.size() + 72);
++    /* the texture at data_off + 0x100, flipped back; the chunk bytes in file 1 (which moved by delta) */
++    const uint32_t delta = 72;
++    Bytes tex(got.begin() + 160 + 0x100, got.begin() + 160 + 0x100 + 128);
++    flip_payload(tex.data(), 16, 16, "DXT1", 1);
++    CHECK(tex == pay);
++    CHECK(got[160 + 65536 + 200 + 4] == 1 && got[160 + 65536 + 200 + 7] == 4);   /* the tail's chunk patch, past the longer header */
++    CHECK(got[160 + 65536] == 0xAB && got[160 + 65536 + 199] == 0xAB);
++    XpLayout N; CHECK(xp_layout(got, N, err));
++    CHECK(N.files[1].size == 200 && N.files[2].off == 65536 + 200 && N.files[2].size == 16);
++    CHECK(N.data_size == 65536 + 128 + 16 + delta && N.chunks[0].size == 65536 + 128 + 16 + delta);
++
++    /* made for another version: left as the game's (not served) */
++    snprintf(out, sizeof out, "%s", "/x");
++    redirect("/dev_bdvd/PS3_GAME/USRDIR/other.xpps", out, sizeof out);
++    CHECK(!strcmp(out, "/x"));
++    /* only under USRDIR, only a name a mod changes */
++    snprintf(out, sizeof out, "%s", "/x");
++    redirect("/dev_bdvd/PS3_GAME/USRDIR/unrelated.xpps", out, sizeof out);
++    CHECK(!strcmp(out, "/x"));
++    redirect("/tmp/test.xpps", out, sizeof out);
++    CHECK(!strcmp(out, "/x"));
++
++    /* ---- an archive's TOC: the served name's MD5 is one larger as it is read ---- */
++    {
++        const std::string names = "/test.xpps\n/keep.xpps";
++        const uint32_t esz = 30, n = 3, bsz = 65536, toclen = 32 + n * esz + 2 * 3;
++        Bytes a(toclen, 0);
++        memcpy(a.data(), "PSAR", 4); memcpy(a.data() + 8, "zlib", 4);
++        w32(a, 12, toclen); w32(a, 16, esz); w32(a, 20, n); w32(a, 24, bsz);
++        auto ent = [&](uint32_t i, uint8_t md5_last, uint32_t blk, uint64_t usz, uint64_t o) {
++            uint8_t* r = &a[32 + i * esz];
++            memset(r, 0x11 * (int)(i + 1), 16); r[15] = md5_last;
++            put_be32(r + 16, blk);
++            for (int k = 0; k < 5; k++) { r[20 + k] = (uint8_t)(usz >> (8 * (4 - k))); r[25 + k] = (uint8_t)(o >> (8 * (4 - k))); }
++        };
++        ent(0, 0, 0, names.size(), toclen);
++        ent(1, 0xFF, 1, 4, toclen + names.size());          /* test.xpps: the last byte of the MD5 carries into the next */
++        ent(2, 0x05, 2, 4, toclen + names.size() + 4);
++        const size_t tab = (size_t)n * esz;
++        Bytes blocks = { 0, (uint8_t)names.size(), 0, 4, 0, 4 };   /* three 2-byte block sizes (the name list's, then 4 and 4) */
++        memcpy(&a[32 + tab], blocks.data(), blocks.size());
++        for (char c : names) a.push_back((uint8_t)c);
++        for (int i = 0; i < 8; i++) a.push_back(0x55);
++        put(R + "/game/test.psarc_s", a);
++        Psarc p;
++        CHECK(p.open(R + "/game/test.psarc_s") && p.names[1] == "test.xpps" && p.names[2] == "keep.xpps");
++        on_open(7, (R + "/game/test.psarc_s").c_str());
++        CHECK(g_has[7].load() == 1 && g_patch[7].size() == 1);
++        Bytes rd(a.begin(), a.begin() + 200);
++        apply(7, 0, rd.data(), rd.size());                      /* a read of the TOC, from 0 */
++        CHECK(memcmp(&rd[32 + esz], &a[32 + esz], 16) != 0);     /* test.xpps: hidden */
++        CHECK(rd[32 + esz + 14] == a[32 + esz + 14] + 1 && rd[32 + esz + 15] == 0x00);
++        CHECK(!memcmp(&rd[32 + 2 * esz], &a[32 + 2 * esz], 16)); /* keep.xpps: untouched */
++        Bytes part(a.begin() + 32 + esz + 8, a.begin() + 32 + esz + 24);   /* a read that starts in the middle of the record */
++        apply(7, 32 + esz + 8, part.data(), part.size());
++        CHECK(part[6] == a[32 + esz + 14] + 1 + 0 && part[7] == 0x00);
++        on_close(7);
++        CHECK(g_has[7].load() == 0);
++    }
++
++    char cmd[256];
++    snprintf(cmd, sizeof cmd, "rm -rf %s", R.c_str());
++    if (system(cmd)) { }
++    printf(fails ? "test_modfmt: %d FAILED\n" : "test_modfmt: all passed\n", fails);
++    return fails ? 1 : 0;
++}
 diff --git a/runtime/ppu/tests/test_vmx_moves.c b/runtime/ppu/tests/test_vmx_moves.c
 new file mode 100644
 index 00000000..24218a20
