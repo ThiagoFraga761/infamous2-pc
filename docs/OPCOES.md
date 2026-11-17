@@ -105,6 +105,11 @@ Exemplo, 3440×1440 Hor+:
 PS3RECOMP_RES_SCALE=2 PS3RECOMP_RT_ASPECT=3440x1440 PS3RECOMP_ASPECT=3440x1440 work/play.sh
 ```
 
+32:9 (5120×1440, issue #1) usa as mesmas variáveis: `PS3RECOMP_RES_SCALE=2 PS3RECOMP_RT_ASPECT=5120x1440 PS3RECOMP_ASPECT=5120x1440`,
+ou só **F1 > Vídeo > Ultrawide** num monitor 32:9 (o formato sai do monitor). Os alvos saem a 5120×1440
+(4× na largura, 2× na altura), dentro do limite do Vulkan. Medido em 17/11 numa janela 2560×720 (aspecto 32:9):
+mundo preenchendo o quadro, ~27 fps na rua de Floodtown; o HUD ainda fica nas bordas, igual ao 21:9.
+
 ## 3. Desempenho
 
 | Variável | `settings.ini` | Padrão | Efeito |
