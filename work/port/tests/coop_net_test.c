@@ -491,28 +491,37 @@ static void test_loopback(void) {
 
     s = mk(0, 5.0f);
     t0 = coop_net_now_ms();
+    unsigned pubs = 0;
     for (;;) {   /* both sides publish at ~250 Hz; the 60 Hz cap must hold */
         uint32_t el = coop_net_now_ms() - t0;
         if (el >= 1000) break;
         s.x = 5.0f * (float)el / 1000.0f; s.buttons = (uint16_t)(el & 0xFFFF); s.anim_clip = 42;
         coop_net_publish(&s); coop_net_publish_h(b, &s);
+        pubs++;
         msleep(4);
     }
+    /* a busy runner oversleeps the 4 ms (40 ms seen on macOS): then every publish goes out and
+     * the floor is what was published, the 60 Hz ceiling stays */
+    const unsigned long long floor_sent = pubs >= 50 ? 40 : pubs * 4 / 5;
+    const float last_x = s.x;
     msleep(150);
     coop_net_stats(&sa); coop_net_stats_h(b, &sb);
     printf("  A: sent=%llu rx=%llu lost=%llu ooo=%llu rtt=%d ms | B: sent=%llu rx=%llu lost=%llu ooo=%llu rtt=%d ms\n",
            (unsigned long long)sa.sent, (unsigned long long)sa.received, (unsigned long long)sa.lost, (unsigned long long)sa.out_of_order, sa.rtt_ms,
            (unsigned long long)sb.sent, (unsigned long long)sb.received, (unsigned long long)sb.lost, (unsigned long long)sb.out_of_order, sb.rtt_ms);
-    CHECK(sa.sent >= 40 && sa.sent <= 62, "A rate cap: sent=%llu in 1.0 s", (unsigned long long)sa.sent);
-    CHECK(sb.sent >= 40 && sb.sent <= 62, "B rate cap: sent=%llu", (unsigned long long)sb.sent);
-    CHECK(sb.received >= 30 && sb.rejected == 0, "B rx=%llu", (unsigned long long)sb.received);
+    CHECK(sa.sent >= floor_sent && sa.sent <= 62, "A rate cap: sent=%llu in 1.0 s (%u publishes)", (unsigned long long)sa.sent, pubs);
+    CHECK(sb.sent >= floor_sent && sb.sent <= 62, "B rate cap: sent=%llu", (unsigned long long)sb.sent);
+    CHECK(sb.received >= sa.sent * 2 / 3 && sb.received >= floor_sent * 2 / 3 && sb.rejected == 0,
+          "B rx=%llu", (unsigned long long)sb.received);
     CHECK(sb.lost == 0, "loopback A->B lost=%llu", (unsigned long long)sb.lost);
     CHECK(sa.lost > 0 && sa.lost <= sb.sent / 5 + 2, "drop hook (every 5th) seen by A as loss=%llu", (unsigned long long)sa.lost);
     CHECK(sa.rtt_ms >= 0 && sa.rtt_ms < 60, "A rtt=%d", sa.rtt_ms);
     CHECK(sb.rtt_ms >= 0 && sb.rtt_ms < 60, "B rtt=%d", sb.rtt_ms);
     CHECK(coop_net_remote_h(b, &o, coop_net_now_ms()) == 1, "B has remote state");
     CHECK(o.anim_clip == 42 && o.vx == 5.0f && o.hero_id == 7, "fields intact over the wire");
-    CHECK(o.x > 2.0f && o.x < 5.5f, "B remote x=%f", (double)o.x);
+    /* the last x sent plus at most COOP_NET_EXTRAP_MAX_MS of velocity */
+    CHECK(o.x > 2.0f && o.x <= last_x + 5.0f * (float)COOP_NET_EXTRAP_MAX_MS / 1000.0f + 0.01f,
+          "B remote x=%f (last sent %f)", (double)o.x, (double)last_x);
 
     {   /* idle keepalive: nobody publishes for 2.3 s -> ~1 Hz packets, link stays alive */
         uint64_t before = sb.sent;
