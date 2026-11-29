@@ -14,7 +14,7 @@ recognised by a `mod.json`.
 
 ## Layout
 
-```
+```text
 mods/
   my-mod/
     mod.ini          optional
