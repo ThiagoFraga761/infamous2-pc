@@ -190,6 +190,19 @@ if(INFAMOUS_COOP)
     target_link_libraries(infamous_coop PRIVATE ps3recomp_runtime)
     target_compile_definitions(infamous_coop PRIVATE INFAMOUS_COOP=1)
     target_compile_options(infamous_coop PRIVATE ${PORT_WARN})
+    # coop_video.c / coop_audio.c include <SDL2/SDL.h>; the toolkit links SDL2 PRIVATE off
+    # Windows, so its include path (Homebrew's /opt/homebrew/include on macOS) is asked for here
+    find_package(SDL2 QUIET)
+    if(TARGET SDL2::SDL2)
+        target_link_libraries(infamous_coop PRIVATE SDL2::SDL2)
+        get_target_property(_sdl_inc SDL2::SDL2 INTERFACE_INCLUDE_DIRECTORIES)
+    endif()
+    foreach(_d IN LISTS _sdl_inc SDL2_INCLUDE_DIRS)   # .../include/SDL2 -> .../include for <SDL2/SDL.h>
+        if(_d MATCHES "/SDL2/?$")
+            get_filename_component(_d "${_d}" DIRECTORY)
+            target_include_directories(infamous_coop PRIVATE "${_d}")
+        endif()
+    endforeach()
     set_property(SOURCE "${PORT_DIR}/main.cpp" "${PORT_DIR}/ui.cpp" APPEND PROPERTY
                  COMPILE_DEFINITIONS INFAMOUS_COOP=1)
     if(SPU_NATIVE)
