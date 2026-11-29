@@ -77642,10 +77642,10 @@ index 00000000..0e3bd9b9
 +}
 diff --git a/runtime/spu/tests/test_spu_clock.c b/runtime/spu/tests/test_spu_clock.c
 new file mode 100644
-index 00000000..8b863fd4
+index 00000000..ddb6ecc3
 --- /dev/null
 +++ b/runtime/spu/tests/test_spu_clock.c
-@@ -0,0 +1,164 @@
+@@ -0,0 +1,174 @@
 +/* Differential test of runtime/spu/spu_clock.h against clock_gettime.
 + *   gcc -O1 -pthread -Iruntime/spu runtime/spu/tests/test_spu_clock.c -o /tmp/test_spu_clock && /tmp/test_spu_clock
 + *   (and once more with SPU_FAST_CLOCK=0)
@@ -77668,6 +77668,7 @@ index 00000000..8b863fd4
 +#include <stdlib.h>
 +#include <unistd.h>
 +#include <x86intrin.h>
++#include <cpuid.h>
 +
 +static uint64_t mono(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000000000ull + t.tv_nsec; }
 +static volatile int g_fail;
@@ -77716,6 +77717,11 @@ index 00000000..8b863fd4
 +    return (double)(t1 - t0) / 2000000.0;
 +}
 +static uint64_t no_clock(void) { return 0; }
++/* Under a hypervisor (a CI runner) the TSC is calibrated against a clock the
++ * host can stall for a vCPU: 10-15 ppm and a few hundred us of offset were
++ * seen on GitHub's runners with nothing wrong in the clock. The margins of 2)
++ * and 3) widen 5x there; monotonicity stays strict everywhere. */
++static int under_hypervisor(void) { unsigned a, b, c, d; return __get_cpuid(1, &a, &b, &c, &d) && (c >> 31) & 1; }
 +
 +int main(void)
 +{
@@ -77729,6 +77735,9 @@ index 00000000..8b863fd4
 +     * ticks, each clock against its own base (a constant offset between the
 +     * clocks is no error). */
 +    const uint64_t db = f0;
++    const int vm = under_hypervisor();
++    const double ppm_max = vm ? 50.0 : 10.0;
++    const int64_t off_max = vm ? 500000 : 100000;
 +    int dec_bad = 0;
 +    for (int k = 0; k < 100; k++) {
 +        usleep(20000);
@@ -77737,20 +77746,21 @@ index 00000000..8b863fd4
 +        const uint64_t m = mono(), f = spu_clock_ns(), m2 = mono();
 +        const int64_t t = dec_ticks(f, db), lo = dec_ticks(m, m0b), hi = dec_ticks(m2, m0);
 +        const int64_t dt = t < lo ? t - lo : t > hi ? t - hi : 0;
-+        /* 2 ticks of jitter, and the rate within 10 ppm */
-+        const int64_t tol = 2 + t / 100000;
++        /* 2 ticks of jitter, and the rate within 10 ppm (50 under a hypervisor) */
++        const int64_t tol = 2 + t / (vm ? 20000 : 100000);
 +        if (dt > tol || dt < -tol) { if (dec_bad++ < 5) fprintf(stderr, "decrementer: %lld ticks apart at %d\n", (long long)dt, k); }
 +    }
 +    const uint64_t m1 = mono(), f1 = spu_clock_ns();
 +    const double ppm = ((double)(f1 - f0) / (double)(m1 - m0) - 1.0) * 1e6;
 +    for (int i = 0; i < 5; i++) pthread_join(th[i], NULL);
-+    printf("fast=%d rate error %.3f ppm, decrementer mismatches %d\n", spu_clock_fast(), ppm, dec_bad);
++    printf("fast=%d rate error %.3f ppm, decrementer mismatches %d%s\n", spu_clock_fast(), ppm, dec_bad,
++           vm ? " (hypervisor: 5x margins)" : "");
 +    int64_t mo = 0; for (int i = 0; i < 5; i++) if (g_maxoff[i] > mo) mo = g_maxoff[i];
 +    if (off && off[0] == '0') { if (spu_clock_fast()) { puts("FAIL: TSC with SPU_FAST_CLOCK=0"); return 1; } }
 +    else {
 +        if (!spu_clock_fast()) { puts("FAIL: never switched to the TSC"); return 1; }
-+        if (ppm > 10 || ppm < -10) { puts("FAIL: rate"); return 1; }
-+        if (mo > 100000) { puts("FAIL: offset"); return 1; }
++        if (ppm > ppm_max || ppm < -ppm_max) { puts("FAIL: rate"); return 1; }
++        if (mo > off_max) { puts("FAIL: offset"); return 1; }
 +    }
 +    if (g_fail || dec_bad) { puts("FAIL"); return 1; }
 +
