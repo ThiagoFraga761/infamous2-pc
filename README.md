@@ -125,8 +125,9 @@ down.</sub>
 | **Easy to report bugs** | Stalls and slow frames write a "black box" you can attach to an issue. |
 
 What changed in each version is in the [changelog](CHANGELOG.md). In short,
-v0.2.0 brought fewer stutters (new shaders and textures are built off the
-frame), native Edge jobs on by default, and CI on Linux, Windows and macOS.
+v0.3.0 brings the game to Windows (tested on a ROG Xbox Ally X), FSR 4, mods
+installed from a zip, keyboard and mouse button prompts and skippable
+cutscenes; v0.2.0 brought fewer stutters and CI on Linux, Windows and macOS.
 
 ## Quick start
 

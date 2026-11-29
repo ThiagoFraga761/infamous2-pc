@@ -125,9 +125,9 @@ As de Empire City foram renderizadas em 2× (2560×1440) e reduzidas.</sub>
 | **Fácil de reportar bugs** | Travadas e frames lentos geram uma "caixa-preta" que você anexa à issue. |
 
 O que mudou em cada versão está no [changelog](CHANGELOG.md). Em resumo, a
-v0.2.0 trouxe menos engasgos (shaders e texturas novos saem do caminho do
-frame), jobs nativos de Edge ligados por padrão e CI no Linux, no Windows e no
-macOS.
+v0.3.0 leva o jogo ao Windows (testado num ROG Xbox Ally X), com FSR 4, mods
+instalados de um zip, ícones de teclado e mouse e cutscenes que dá para pular;
+a v0.2.0 trouxe menos engasgos e CI no Linux, no Windows e no macOS.
 
 ## Início rápido
 

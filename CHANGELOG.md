@@ -8,6 +8,50 @@ O projeto segue [versionamento semântico](https://semver.org/lang/pt-BR/). Até
 a 1.0, uma versão menor (0.x) pode mudar opções e o formato do
 `settings.ini`.
 
+## [0.3.0] — 2026-11-29
+
+Windows, FSR 4, mods e controles. Continua sem arquivos do jogo; os anexos são
+kits de build (código-fonte e toolkit com o patch) e o cliente JOIN.
+
+### Windows
+
+- O jogo compila (MinGW-w64) e roda no Windows 10/11, testado num ROG Xbox
+  Ally X: `scripts/build-windows.sh` e o lançador `Jogar.exe`.
+- Corrigidos crashes só do Windows: TLS ignorado pelo MinGW, `setjmp` que
+  desenrolava a pilha, dado `weak` em header que o GNU ld espalhava pela
+  `.data` (`g_rsx_hs`), fontes do sistema.
+- Travamento numa espera de label: o DMA do SPU agora escreve cada linha de
+  128 bytes com o cabeçalho por último.
+- Thread principal 14–16% mais rápida (lwmutex no espaço do usuário).
+
+### Gráficos
+
+- FSR 4 como método de upscaling (DLLs do AMD FidelityFX SDK, MIT); no Linux
+  via `ffx-vk-linux`. FSR 1 continua o padrão no Ally.
+- Regras de NaN do PS3 e leitura do próprio pixel para drivers AMD.
+- Patches de shader para a água.
+
+### Engasgos
+
+- O pico de ~470 ms vinha da SDL enumerando USB pelo libusb com o lock dos
+  controles: `SDL_HIDAPI_LIBUSB=0`.
+
+### Mods e interface
+
+- Kit de criação de mods, mods do inFAMOUS Mod Manager (arquivos inteiros,
+  patches de textura e xpps) e "Adicionar mod de um zip".
+- Página de skins: troca em qualquer ponto seguro, com prévia.
+- Ícones de teclado e mouse quando o jogador usa teclado e mouse.
+- Pular cutscenes pelo menu de pausa (mod `skipcut`).
+- Esc segurado não fecha mais o jogo.
+
+### CI
+
+- O repositório passa a incluir fontes que o allowlist do `.gitignore`
+  deixava de fora (o port não compilava num clone limpo).
+- Testes de co-op medem o tempo real em vez de supor o do `Sleep`.
+- Ações do GitHub nas versões com Node 24.
+
 ## [0.2.0] — 2026-11-08
 
 Menos engasgos e CI nos três sistemas. Continua sem arquivos do jogo nem
