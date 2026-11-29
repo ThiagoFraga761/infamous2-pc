@@ -15,6 +15,7 @@
 #  include <ws2tcpip.h>
 #  include <windows.h>
 static void msleep(unsigned ms) { Sleep(ms); }
+static double now_s(void) { return (double)GetTickCount64() / 1000.0; }
 typedef SOCKET raw_sock;
 static void raw_close(raw_sock s) { closesocket(s); }
 #else
@@ -24,6 +25,7 @@ static void raw_close(raw_sock s) { closesocket(s); }
 #  include <sys/socket.h>
 #  include <unistd.h>
 static void msleep(unsigned ms) { struct timespec t = { (time_t)(ms / 1000u), (long)(ms % 1000u) * 1000000L }; nanosleep(&t, NULL); }
+static double now_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + (double)t.tv_nsec / 1e9; }
 typedef int raw_sock;
 static void raw_close(raw_sock s) { close(s); }
 #endif
@@ -311,6 +313,7 @@ static void test_input(void)
     CHECK(wait_state(c, CR_CONNECTED, 2000), "auto client connected");
     msleep(100);
     const int n0 = rx_count();
+    const double w0 = now_s();
     for (int i = 0; i < 100; i++) {   /* pushes at ~100 Hz; one tap shorter than a sample */
         cs_sample p; memset(&p, 0, sizeof p); p.lx = p.ly = p.rx = p.ry = 128;
         if (i == 50) { p.buttons = 0x0010; cs_pad(c, &p); p.buttons = 0; }
@@ -318,12 +321,14 @@ static void test_input(void)
         msleep(10);
     }
     const int got = rx_count() - n0;
+    const double win = now_s() - w0;   /* >= 1.0 s; a busy runner oversleeps it (3 s seen on macOS) */
     int up = 0;
     pthread_mutex_lock(&g_rx.mu);
     for (int i = 0; i < g_rx.n; i++) if (g_rx.smp[i].buttons & 0x0010) up++;
     pthread_mutex_unlock(&g_rx.mu);
-    /* ~1.0-1.2 s of pushing; the sleeps run long on a busy machine */
-    CHECK(got >= 100 && got <= 175, "samples in the pushing window: %d (120/s expected)", got);
+    /* 120 a second over the window actually measured, not the one the sleeps asked for */
+    CHECK(got >= (int)(120.0 * win * 0.8) && got <= (int)(120.0 * win * 1.25) + 6,
+          "samples in the pushing window: %d in %.2f s (120/s expected)", got, win);
     CHECK(up >= 1, "a tap between two samples still arrives (%d)", up);
     cs_close(c); cs_close(h);
 }
