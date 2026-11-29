@@ -63,6 +63,7 @@ int main()
         unsetenv("PS3RECOMP_DOWNSCALE"); unsetenv("PS3RECOMP_SHARPEN");
         unsetenv("PS3RECOMP_KBM"); unsetenv("PS3RECOMP_KBM_SENS");
         unsetenv("PS3RECOMP_KBM_INVERT_Y"); unsetenv("PS3RECOMP_KBM_DEADZONE");
+        unsetenv("PS3RECOMP_KBM_MAP"); unsetenv("PS3RECOMP_KBM_PROMPTS");   /* exported above too */
         unsetenv("PS3RECOMP_VK_PIPE_SKIP");
         port_settings b;
         CHECK(port_settings_load(&b, p2.c_str()) == 1);

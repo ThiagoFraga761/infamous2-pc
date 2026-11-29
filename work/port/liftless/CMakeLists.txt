@@ -128,14 +128,15 @@ if(INFAMOUS_MOD_UPSCALE AND PS3RECOMP_RSX_VULKAN)
     set(_ups "${PORT_DIR}/mods/upscale")
     set(_ups_ffx "${_ups}/third_party/fsr2/ffx_fsr2.cpp" "${_ups}/third_party/fsr2/vk/ffx_fsr2_vk.cpp")
     add_library(infamous_upscale STATIC
-        "${_ups}/upscale_mod.c" "${_ups}/upscale_vk.c" "${_ups}/upscale_xess.c" "${_ups}/upscale_fsr4.c"
-        "${_ups}/upscale_fsr2.cpp" "${_ups}/upscale_dlss.cpp" ${_ups_ffx})
+        "${_ups}/upscale_mod.c" "${_ups}/upscale_vk.c" "${_ups}/upscale_xess.c"
+        "${_ups}/upscale_fsr2.cpp" "${_ups}/upscale_dlss.cpp" "${_ups}/upscale_fsr4.cpp" ${_ups_ffx})
     file(STRINGS "${PORT_DIR}/settings.h" _ups_api REGEX "port_mod_opt_set")
     if(_ups_api)
         target_sources(infamous_upscale PRIVATE "${_ups}/upscale_ui.cpp")
-        # Not in settings_test, which builds settings.cpp without the mod.
+        # Only in infamous_port (a static library, never linked here): the tests and
+        # the JOIN client compile settings.cpp too and do not link the mod.
         set_property(SOURCE "${PORT_DIR}/settings.cpp" "${PORT_DIR}/ui.cpp" APPEND PROPERTY COMPILE_DEFINITIONS
-                     "$<$<NOT:$<STREQUAL:$<TARGET_PROPERTY:NAME>,settings_test>>:INFAMOUS_MOD_UPSCALE=1>")
+                     "$<$<STREQUAL:$<TARGET_PROPERTY:NAME>,infamous_port>:INFAMOUS_MOD_UPSCALE=1>")
     endif()
     target_include_directories(infamous_upscale PRIVATE ${PORT_INCLUDES} "${_ups}" "${PS3RECOMP_VULKAN_INCLUDE_DIR}"
                                "${PS3RECOMP_DIR}/libs/thirdparty/imgui")

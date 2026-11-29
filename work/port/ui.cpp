@@ -5,9 +5,9 @@
  * the others at the next start. */
 #include "settings.h"
 #include "ui.h"
-#ifdef INFAMOUS_MOD_REMASTER
-#include "modfmt.h"
+#include "modfmt.h"       /* community mods: always built, with or without the remaster */
 #include "modfmt_ui.h"
+#ifdef INFAMOUS_MOD_REMASTER
 #include "mods/remaster/remaster_mod.h"
 #endif
 #ifdef INFAMOUS_MOD_UPSCALE

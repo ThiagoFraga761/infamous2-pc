@@ -83056,7 +83056,7 @@ index 2e760ea5..a8906eb1 100644
  
  #ifdef _WIN32
 diff --git a/runtime/syscalls/sys_ppu_thread.c b/runtime/syscalls/sys_ppu_thread.c
-index fb3906ae..5b238976 100644
+index fb3906ae..d8bfea84 100644
 --- a/runtime/syscalls/sys_ppu_thread.c
 +++ b/runtime/syscalls/sys_ppu_thread.c
 @@ -9,13 +9,35 @@
@@ -83286,14 +83286,14 @@ index fb3906ae..5b238976 100644
 +/* The guest function a host return address is in (ppu_loader.cpp). That file
 + * belongs to a game build, not to the toolkit's own library, which links
 + * without it (ps3recomp_host, the toolkit's CI): the reference is weak. */
-+#if defined(__APPLE__)
-+/* Mach-O resolves an undefined weak reference at link time only with a flag,
-+ * so the toolkit carries a weak default the game's strong definition wins over. */
++#if defined(__GNUC__) && !defined(_WIN32)
++/* A weak default the game's strong definition wins over (Mach-O and ELF).
++ * An undefined weak reference was not enough on ELF: cellFs.c's PS3_FSLOG_BT
++ * path names the function with a plain extern, and ps3recomp_host (the CI's
++ * host binary, no ppu_loader.cpp) failed to link. Not on PE: weak data and
++ * functions in several objects are resolved wrongly by GNU ld there. */
 +__attribute__((weak)) uint32_t ppu_prof_resolve_host(void* ra) { (void)ra; return 0; }
 +static unsigned prof_resolve(uintptr_t ra) { return ra ? ppu_prof_resolve_host((void*)ra) : 0; }
-+#elif defined(__GNUC__) && !defined(_WIN32)
-+extern uint32_t ppu_prof_resolve_host(void* ra) __attribute__((weak));
-+static unsigned prof_resolve(uintptr_t ra) { return ra && ppu_prof_resolve_host ? ppu_prof_resolve_host((void*)ra) : 0; }
 +#else
 +extern uint32_t ppu_prof_resolve_host(void* ra);
 +static unsigned prof_resolve(uintptr_t ra) { return ra ? ppu_prof_resolve_host((void*)ra) : 0; }
