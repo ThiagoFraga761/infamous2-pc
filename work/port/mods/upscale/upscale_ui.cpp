@@ -30,6 +30,9 @@ const int k_n_methods = UPSCALE_M_N;
 const char* const k_quality[] = { "native", "quality", "balanced", "performance", "ultra_performance" };
 const char* const k_quality_names[] = { "Nativo (só AA, 1x)", "Qualidade (1.5x)", "Equilibrado (1.7x)",
                                         "Desempenho (2x)", "Ultra desempenho (3x)" };
+/* FSR 4's network: AMD's choice for the GPU, or FSR 4 Lite (Linux bridge; smaller, faster, its own picture). */
+const char* const k_fsr4_model[] = { "auto", "lite" };
+const char* const k_fsr4_model_names[] = { "Automático (o da AMD para a placa)", "FSR 4 Lite (mais leve)" };
 const char* const k_debug_names[] = { "Desligada", "Vetores de movimento", "Erro de reprojeção", "Profundidade",
                                       "Máscara do HUD" };
 
@@ -39,6 +42,7 @@ struct Opts {
     int sharpness = 50;   /* percent */
     int debug = 0;
     int jitter = 1;
+    int fsr4_model = 0;   /* index into k_fsr4_model */
 };
 
 int on() { return port_mod_opt_int("mods", "upscale", 0, 0, 1); }
@@ -57,6 +61,7 @@ Opts read()
     o.sharpness = port_mod_opt_int(SEC, "sharpness", 50, 0, 100);
     o.debug = port_mod_opt_int(SEC, "mv_debug", 0, 0, 4);
     o.jitter = port_mod_opt_int(SEC, "jitter", 1, 0, 1);
+    o.fsr4_model = find(port_mod_opt(SEC, "fsr4_model"), k_fsr4_model, 2, 0);
     return o;
 }
 
@@ -68,6 +73,7 @@ void write(const Opts& o)
     snprintf(b, sizeof b, "%d", o.sharpness); port_mod_opt_set(SEC, "sharpness", b);
     snprintf(b, sizeof b, "%d", o.debug); port_mod_opt_set(SEC, "mv_debug", b);
     snprintf(b, sizeof b, "%d", o.jitter); port_mod_opt_set(SEC, "jitter", b);
+    port_mod_opt_set(SEC, "fsr4_model", k_fsr4_model[o.fsr4_model]);
 }
 
 } // namespace
@@ -83,6 +89,10 @@ extern "C" void upscale_mod_export(const port_settings* s)
     snprintf(b, sizeof b, "%.2f", o.sharpness / 100.0); port_settings_put("PS3RECOMP_TU_SHARPNESS", b);
     if (o.debug) { snprintf(b, sizeof b, "%d", o.debug); port_settings_put("PS3RECOMP_VK_MV_DEBUG", b); }
     if (!o.jitter) port_settings_put("PS3RECOMP_TU_JITTER", "0");
+    if (o.fsr4_model) port_settings_put("PS3RECOMP_TU_FSR4_MODEL", k_fsr4_model[o.fsr4_model]);
+    /* Where AMD's FSR SDK DLLs are, when not in <game>/fsr4 (docs/UPSCALERS.md). */
+    const char* dir = port_mod_opt(SEC, "fsr4_dir");
+    if (dir && *dir) port_settings_put("PS3RECOMP_FSR4_DIR", dir);
     /* The rows the window gives the picture, for the quality preset: the
      * monitor's in full screen, else what the scale opens the window at. */
     int out_h = 720 * (s->scale > 0 ? s->scale : 1);
@@ -128,6 +138,12 @@ void upscale_mod_ui(port_settings& s, void (*save)())
         }
         ImGui::EndCombo();
     }
+#ifndef _WIN32 /* the Windows DLL picks the model itself: the choice does nothing there */
+    if (o.method == UPSCALE_M_FSR4) {
+        int fm = o.fsr4_model;
+        if (ImGui::Combo("Modelo do FSR 4##ups", &fm, k_fsr4_model_names, 2)) { o.fsr4_model = fm; changed = true; }
+    }
+#endif
     int q = o.quality;
     if (ImGui::Combo("Qualidade##ups", &q, k_quality_names, 5)) { o.quality = q; changed = true; }
     int sh = o.sharpness;
@@ -140,7 +156,9 @@ void upscale_mod_ui(port_settings& s, void (*save)())
     ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyle().Colors[ImGuiCol_TextDisabled]);
     ImGui::TextWrapped("Vale na próxima vez que o jogo abrir. A qualidade escolhe a resolução em que o jogo "
                        "desenha (a janela dividida por 1.5x, 1.7x...), e o upscaler reconstrói a imagem da janela "
-                       "juntando os quadros. DLSS só roda em placa NVIDIA RTX e XeSS precisa da biblioteca da "
+                       "juntando os quadros. FSR 4 só roda em placa AMD (RDNA 2 ou mais nova) e carrega as DLLs do "
+                       "FSR SDK 2.4 da pasta fsr4/ ao lado do jogo (no Linux, pela ponte ffx-vk-linux); sem elas "
+                       "cai pro FSR 3.1. DLSS só roda em placa NVIDIA RTX e XeSS precisa da biblioteca da "
                        "Intel; os dois só entram numa build feita com o SDK de cada um (docs/UPSCALERS.md).");
     ImGui::PopStyleColor();
 }

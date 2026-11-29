@@ -54,6 +54,14 @@ typedef struct ups_backend {
     int  (*create)(const ups_vk_dev* d, uint32_t display_w, uint32_t display_h);
     int  (*dispatch)(const ups_dispatch* p);
     void (*destroy)(void);
+    /* Optional, last so the other backends' initializers need not name it: the
+     * device about to be created, with its core features (have -> want) and a
+     * pNext chain (*pnext, kept alive by the backend) as well as extensions.
+     * Runs after device_setup. FSR 4 uses it for the Vulkan 1.1-1.3 features
+     * AMD's compute shaders declare. */
+    void (*device_features)(VkPhysicalDevice phys, VkInstance inst, PFN_vkGetInstanceProcAddr gipa,
+                            const VkPhysicalDeviceFeatures* have, VkPhysicalDeviceFeatures* want,
+                            const char** ext, uint32_t* n, uint32_t cap, void** pnext);
 } ups_backend;
 
 extern const ups_backend ups_backend_fsr2;   /* NULL-able through UPS_HAVE_* below */

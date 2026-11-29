@@ -31,7 +31,7 @@ the mod is the only thing that sets them from `settings.ini`.
 | `shadow_scale` | 1..4: the 1024x1024 shadow map at S x the resolution scale | `PS3RECOMP_SHADOW_SCALE` | 2 |
 | `shadow_pcf` | 2 (the RSX's 2x2), 3, 5 | `PS3RECOMP_SHADOW_PCF` | 5 |
 | `reflect_scale` | 1..2: the 256x256 water reflection | `PS3RECOMP_REFLECT_SCALE` | 2 |
-| `draw_distance` | 100..400 (% of the game's) | `PS3RECOMP_LOD_SCALE` | 100 |
+| `draw_distance` | 25..400 (% of the game's; below 100 = fewer draws, for a GPU-bound machine) | `PS3RECOMP_LOD_SCALE` | 100 |
 | `texture_pack` | 0/1: `user/texpack/` | `PS3RECOMP_TEXPACK_DIR` | 1 |
 | `texture_dump` | 0/1: `user/texdump/` | `PS3RECOMP_TEXPACK_DUMP` | 0 |
 | `shader_mods` | 0/1: `user/shaders/`, then the mod's `mods/remaster/shaders/` | `PS3RECOMP_SHADER_MODS` | 1 |
@@ -117,6 +117,14 @@ of 2^62 and above (the game's "always" values) are left alone, so k never
 pushes one into the overflow that makes a job fall back. Logged as
 `[bc11] draw distance x1.50`. 207's per-box LOD levels come precomputed from
 the PPU and are not scaled.
+
+k below 1 (down to 0.25, `draw_distance = 25..99`) runs the same arithmetic
+the other way: LODs switch and small props drop out closer to the camera. Not
+measured yet (needs the device): expect fewer draws on the GPU and the RSX
+thread, and nearer pop-in; op 19's "inside radius" tests shrink too, so a
+volume the game uses to decide what is visible indoors may stop containing
+the camera at the low end. A size-to-distance ratio within 2^4 of overflowing
+is left alone (`lod_scale_ratio_ok`).
 
 ## Texture packs (`rsx_remaster_texpack.c`)
 

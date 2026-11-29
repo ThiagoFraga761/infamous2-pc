@@ -33,6 +33,7 @@
 #include "settings.h"
 #include "ui.h"
 #include "modfmt.h"
+#include "modpatch.h"
 #ifdef INFAMOUS_MOD_UPSCALE
 #include "mods/upscale/upscale_mod.h"
 #endif
@@ -123,7 +124,12 @@ uint8_t* vm_base = nullptr;
  * name -- the lift's symbols have C++ linkage. */
 extern "C" void coop_start(void);
 /* a lifted function that ends in a tail jump leaves it in g_trampoline_fn for its caller to run */
+#if defined(__MINGW32__)   /* the slot lives in ppu_trampoline_tls.cpp (lifted code's compiler: clang's TLS, not GCC's emulated one) */
+extern "C" __attribute__((const)) void (**ppu_trampoline_slot(void))(void*);
+#  define g_trampoline_fn (*ppu_trampoline_slot())
+#else
 extern "C" PPU_THREAD_LOCAL void (*g_trampoline_fn)(void*);
+#endif
 #define COOP_DRAIN(c) do { while (g_trampoline_fn) { void (*tf_)(void*) = g_trampoline_fn; g_trampoline_fn = 0; tf_((void*)(c)); } } while (0)
 extern "C" void coop_call_set_pos(struct ppu_context* c) { func_0046C884(c); COOP_DRAIN(c); }
 extern "C" void coop_call_set_heading(struct ppu_context* c) { func_0046EE28(c); COOP_DRAIN(c); }
@@ -908,14 +914,34 @@ static void env_default(const char* name, const char* value)
 
 extern "C" void port_crash_report_install(void);   /* crash_report.cpp */
 extern "C" void port_crash_report_ready(void);
+extern "C" void port_watch_emutls_start(void);   /* watch_emutls.c, PS3_WATCH_EMUTLS */
+extern "C" void port_prof_main_start(void);     /* prof_main.c, PS3_PROF_MAIN */
 
 int main(int argc, char** argv)
 {
 #ifndef _WIN32
+    /* Before any SDL init: no libusb HIDAPI backend. SDL re-enumerates its
+     * devices every ~2 s from the event pump, reading every USB device's
+     * config descriptor from sysfs (~450 ms here) with the joystick lock
+     * held, and cellPadGetInfo2 on the main PPU thread waits on that lock:
+     * a ~470 ms frame every 2.5 s (26/11, eu-stack of both threads). Pads
+     * still come through hidraw/evdev. SDL_HIDAPI_LIBUSB=1 restores it. */
+    setenv("SDL_HIDAPI_LIBUSB", "0", 0);
     log_pump_start();
+#else
+    /* Before any window: per-monitor DPI aware, or at 150% scaling SDL sees a
+     * 1920x1080 screen as 1280x720 and Windows stretches the picture. */
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    /* No EcoQoS: the hot threads spin rather than sleep, and on a hybrid CPU
+     * (Ryzen Z2: Zen 5 + Zen 5c) a throttled process lands them on the small
+     * cores at low clocks. */
+    { PROCESS_POWER_THROTTLING_STATE pt = { PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                                            PROCESS_POWER_THROTTLING_EXECUTION_SPEED, 0 };
+      SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &pt, sizeof pt); }
 #endif
     /* First of all the signal handlers, so it is the last in their chains. */
     port_crash_report_install();
+    port_watch_emutls_start();
 #ifdef INFAMOUS_COOP
     /* JOIN mode (online co-op in the host's world, docs/coop/REMOTE_SESSION.md): a thin client,
      * no ELF, no game. --join ip[:port], --join=..., or PS3RECOMP_COOP_JOIN (the panel's
@@ -1020,13 +1046,11 @@ int main(int argc, char** argv)
      * lighting (native_passes.c); each falls back to the SPU on any frame the
      * GPU cannot do. =0 turns one off, =2 compares the GPU's result with the
      * SPU's instead. */
-#ifndef _WIN32
     /* RSX local memory write tracking (runtime/memory/guest_wtrack.h): a
      * texture whose pages nobody wrote is not hashed again. =2 verifies it
-     * (hashes anyway and logs "[wtrack] MISSED"), =0 turns it off. Linux
-     * only: it is built on mprotect and SIGSEGV. */
+     * (hashes anyway and logs "[wtrack] MISSED"), =0 turns it off. Linux:
+     * mprotect and SIGSEGV; Windows: VirtualProtect and a vectored handler. */
     env_default("PS3RECOMP_WTRACK", "1");
-#endif
     env_default("PS3RECOMP_NATIVE_SSAO", "1");
     env_default("PS3RECOMP_NATIVE_LIGHTING", "1");
     /* Before any SPU runs: it may gate lifted SPU functions. */
@@ -1039,6 +1063,7 @@ int main(int argc, char** argv)
      * thing. POSIX timers are already fine-grained. */
     timeBeginPeriod(1);
     setvbuf(stdout, NULL, _IONBF, 0);   /* unbuffered: do not lose prints on a kill */
+    setvbuf(stderr, NULL, _IONBF, 0);   /* the freeze of 25/11 left its cause in a stderr buffer */
 #endif
 
     printf("=== ps3recomp game runner ===\n");
@@ -1126,6 +1151,8 @@ int main(int argc, char** argv)
         return 1;
     }
 
+    modpatch::on_elf_loaded(argv[1]);   /* mods' data patches (modpatch.cpp): the ELF is in memory, no guest code ran yet */
+
     ppu_recomp_register();   /* lifted function table -> address map */
     ps3_load_prx_modules();  /* this game's lifted system PRX, if it has any */
     ppu_hle_init();          /* firmware import NID -> HLE handlers */
@@ -1160,6 +1187,7 @@ int main(int argc, char** argv)
     printf("\n[boot] dispatching entry OPD 0x%08X (stack top 0x%08X)\n\n",
            entry, STACK_TOP);
 
+    port_prof_main_start();   /* this thread runs the guest main thread */
     int rc = ppu_run(entry, STACK_TOP);
     printf("\n[boot] ppu_run returned %d (entry function unwound)\n", rc);
 
@@ -1170,3 +1198,4 @@ int main(int argc, char** argv)
      * got anywhere. */
     return g_sys_process_exit_called ? (int)g_sys_process_exit_code : 0;
 }
+

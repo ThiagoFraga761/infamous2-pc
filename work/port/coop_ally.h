@@ -20,6 +20,7 @@
 #define COOP_ALLY_H
 
 #include <stdint.h>
+#include <stddef.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -47,6 +48,20 @@ int coop_ally_joints_cover(const uint32_t* have, uint32_t n_have, const uint32_t
  * the feature is off, the ally's pack is in and its record checked, or it gave up (the
  * clone is then Cole). Returns 0 while the pack is still loading. */
 int coop_ally_ready(struct ppu_context* c, uint32_t hero);
+/* P1's skin without any co-op session (PS3RECOMP_COOP_P1_SKIN alone): lists the hero site's skins once, then
+ * asks the game for the one named. 1 = nothing to wait for, 0 = the world is reloading with the new skin. */
+int coop_ally_solo_skin(struct ppu_context* c, uint32_t hero);
+
+/* ---- the F1 menu's Skins page: P1's skin while the game runs ----
+ * The game thread keeps a snapshot of the hero site's skin table (name, unlocked in this save, worn now) and takes
+ * requests from the UI thread: the game's own change, which reloads the world in place (2-3 s of black, Cole stays
+ * where he is). A locked skin is refused, as the game does, unless PS3RECOMP_COOP_P1_SKIN_FORCE=1 (tests). */
+typedef struct coop_skin_info { char name[24]; int open; int current; } coop_skin_info;
+enum { SKIN_IDLE = 0, SKIN_ASKED, SKIN_CHANGING, SKIN_LOCKED, SKIN_UNKNOWN, SKIN_SAME };
+int  coop_skins_snapshot(coop_skin_info* out, int cap);     /* count; 0 = no hero yet (loading) */
+void coop_skin_request(const char* name);                   /* UI thread */
+int  coop_skin_state(char* name, size_t cap);               /* SKIN_*, and the skin it is about */
+void coop_skins_tick(struct ppu_context* c, uint32_t hero); /* game thread, once a frame */
 
 /* Around make_site_clone's func_00158998: point the hero file's entry 0 at the ally copy
  * of the hero record, then put it back. swap_in returns 1 when it swapped. */

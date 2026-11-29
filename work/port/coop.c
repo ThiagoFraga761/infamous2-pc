@@ -2772,6 +2772,7 @@ static int puppet_tick(ppu_context* c)
     p2_file_feed();
     uint32_t hero = g_hero;
     if (!hero || coop_tid() != g_game_tid) return 0;   /* one thread only: set_pos races the world update otherwise */
+    coop_skins_tick(c, hero);   /* the F1 menu's Skins page */
     if (g_clone_mode) { t_in_puppet = 1; coop_ally_tick(c, hero, g_puppet_ref); t_in_puppet = 0; }   /* the ally body (ALLIES.md 10); before the teardown frees the clone */
     if (g_td_v2 || g_td_c2) { t_in_puppet = 1; coop_teardown(c); t_in_puppet = 0; }
     menu2_tick(c);
@@ -2914,10 +2915,35 @@ static void* probe(void* arg)
     return NULL;
 }
 
+/* PS3RECOMP_COOP_P1_SKIN without the co-op observers: the hero's constructor tells us who the hero is and the
+ * game's per-frame tick (the one puppet_tick takes) asks for the skin once the world has run a few seconds. No
+ * clone, no second player: the skin menu of the start screen and its preview job use this. */
+static int g_solo_skin_done;
+static int solo_skin_tick(ppu_context* c)
+{
+    const uint32_t hero = g_hero;
+    static uint32_t last_hero;
+    if (!hero) return 0;
+    if (hero != last_hero) { last_hero = hero; g_game_tid = coop_tid(); }   /* the thread that ticks it, not the one that built it */
+    if (coop_tid() != g_game_tid) return 0;
+    if (ms_now_c() - g_hero_ms < 3000u) return 0;           /* the world is still building */
+    coop_skins_tick(c, hero);                               /* the F1 menu's Skins page */
+    if (g_solo_skin_done || ms_now_c() - g_hero_ms < 8000u) return 0;
+    if (coop_ally_solo_skin(c, hero)) g_solo_skin_done = 1;   /* 0: the world reloads; the new hero starts the wait again */
+    return 0;
+}
+
 /* Registered before main, like the other native entries: the table is read
  * when the first guest function runs. */
 __attribute__((constructor)) static void coop_register(void)
 {
+    { const char* sk = getenv("PS3RECOMP_COOP_P1_SKIN"); const char* pr = getenv("PS3RECOMP_COOP_PROBE"); const char* md = getenv("PS3RECOMP_COOP_MODE");
+      if (!(pr && pr[0] == '1') && !(md && md[0])) {
+          if (sk && sk[0]) fprintf(stderr, "[coop skin] solo: the game's skin change for P1 (PS3RECOMP_COOP_P1_SKIN=%s)\n", sk);
+          ppu_native_register(0x0014E914u, on_hero_ctor);
+          ppu_native_register(0x000DF64Cu, solo_skin_tick);
+          return;
+      } }
     { const char* m = getenv("PS3RECOMP_COOP_MODE");
       if (m && !strcmp(m, "stream")) { g_mode = 1; coop_setenv("PS3RECOMP_COOP_PROBE", "1"); coop_setenv("PS3RECOMP_COOP_PUPPET", "1"); coop_setenv("PS3RECOMP_COOP_CLONE", "1"); coop_setenv("PS3RECOMP_COOP_SKILLS", "1"); }
       else if (m && !strcmp(m, "net")) { g_mode = 2; coop_setenv("PS3RECOMP_COOP_PROBE", "1"); coop_setenv("PS3RECOMP_COOP_PUPPET", "1"); coop_setenv("PS3RECOMP_COOP_CLONE", "1"); coop_setenv("PS3RECOMP_COOP_SKILLS", "1"); } }

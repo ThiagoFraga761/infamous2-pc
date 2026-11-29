@@ -115,9 +115,11 @@ fps_cap="${fps_cap:-60}"
 # session of 07/11 had 90-125 ms frames and nothing in the log to say why.
 # Two frames at the limit by default (33 ms at 60, 25 ms at 120 or with no
 # limit); it costs a clock read per hook and ~6 us per present.
-# PS3RECOMP_VK_HITCH=-1 turns it off; PS3RECOMP_VK_HITCH_SCHED=0 keeps the
-# line but drops the /proc sampling.
-if [ -z "${PS3RECOMP_VK_HITCH:-}" ]; then
+# PS3RECOMP_VK_HITCH_SCHED=0 keeps the line but drops the /proc sampling.
+# Off unless PLAY_HITCH=1 (or PS3RECOMP_VK_HITCH set): with it and the sched
+# watch it turns on, the city ran at a median 99 fps against 152 without
+# (26/11, autoplay A/B). PLAY_HITCH=1 when a hitch needs explaining.
+if [ -z "${PS3RECOMP_VK_HITCH:-}" ] && [ "${PLAY_HITCH:-0}" = 1 ]; then
     hitch_ms=25
     if [ "$fps_cap" -gt 0 ] 2>/dev/null && [ $((2000 / fps_cap)) -gt 25 ]; then
         hitch_ms=$((2000 / fps_cap))

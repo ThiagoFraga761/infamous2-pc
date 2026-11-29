@@ -225,6 +225,7 @@ add_executable(${PROJECT_NAME}
     main.cpp
     crash_report.cpp        # a report for a fatal signal, beside the run's log
     settings.cpp
+    modpatch.cpp            # data patches of mods (docs/MODDING.md)
     modfmt.cpp              # community mods in the Mod Manager's format (docs/MODS.md)
     modfmt_ui.cpp
     ui.cpp
@@ -232,6 +233,8 @@ add_executable(${PROJECT_NAME}
     port_cpu_check.c
     native_passes.c
     re_trace.c
+    watch_emutls.c          # PS3_WATCH_EMUTLS: hardware write watchpoints (diagnostic)
+    prof_main.c             # PS3_PROF_MAIN: sampling profiler of the main PPU thread (diagnostic)
     ppu_native.cpp          # native stand-ins for lifted PPU code (tools/ppu_native_entries.py)
     ${PS3RECOMP_SCAFFOLD}
     ${HLE_NID_TABLE}
@@ -374,7 +377,23 @@ else()
 endif()
 
 # ---------------------------------------------------------------------------
-# The temporal upscaler mod (optional, off by default; docs/UPSCALERS.md)
+# The skip-cutscenes mod (optional, on by default; docs/MODS.md)
+# ---------------------------------------------------------------------------
+# Hold START to end a Bink video, the game's own "Pular vídeo" in the pause
+# menu of every cutscene, no boot logo video: through the game's own ways of
+# ending them (rpi/skip-cutscenes/REQUEST.md). Switched by [mods] skipcut. The
+# define goes on its hooked sources only (settings.cpp's export, ui.cpp's Mods
+# tab and hint), in the block after ui.cpp's own properties below.
+option(INFAMOUS_MOD_SKIPCUT "Build the skip-cutscenes mod (port/mods/skipcut)" ON)
+if(INFAMOUS_MOD_SKIPCUT)
+    target_sources(${PROJECT_NAME} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/mods/skipcut/skipcut_mod.cpp")
+    message(STATUS "Skip-cutscenes:  ON")
+else()
+    message(STATUS "Skip-cutscenes:  off (-DINFAMOUS_MOD_SKIPCUT=ON builds it)")
+endif()
+
+# ---------------------------------------------------------------------------
+# The temporal upscaler mod (optional, on by default, off at run time until [mods] upscale = 1; docs/UPSCALERS.md)
 # ---------------------------------------------------------------------------
 # Motion vectors from the depth buffer and the game's camera, projection
 # jitter, and FSR 2 (vendored, MIT: mods/upscale/third_party/fsr2) in the
@@ -383,7 +402,7 @@ endif()
 # (libs/video/rsx_upscale_hooks.h) and do nothing until this mod installs
 # them, which it does when `[mods] upscale = 1`. Vulkan only. The define goes
 # on main.cpp, settings.cpp and ui.cpp alone, as for the other mods.
-option(INFAMOUS_MOD_UPSCALE "Build the temporal upscaler mod (port/mods/upscale)" OFF)
+option(INFAMOUS_MOD_UPSCALE "Build the temporal upscaler mod (port/mods/upscale)" ON)
 set(INFAMOUS_UPSCALE_DLSS_SDK "" CACHE PATH "The NVIDIA DLSS SDK (include/nvsdk_ngx_vk.h, lib/...): builds the DLSS path")
 set(INFAMOUS_UPSCALE_DLSS_LIB "" CACHE FILEPATH "NGX's static library, when not under the SDK's lib/ (libnvsdk_ngx.a)")
 set(INFAMOUS_UPSCALE_XESS_SDK "" CACHE PATH "The Intel XeSS SDK (inc/xess/xess_vk.h): builds the XeSS path, the library loads at run time")
@@ -393,8 +412,10 @@ if(INFAMOUS_MOD_UPSCALE AND NOT PS3RECOMP_RSX_VULKAN)
 endif()
 if(INFAMOUS_MOD_UPSCALE)
     set(_ups "${CMAKE_CURRENT_SOURCE_DIR}/mods/upscale")
-    set(_ups_c "${_ups}/upscale_mod.c" "${_ups}/upscale_vk.c" "${_ups}/upscale_xess.c" "${_ups}/upscale_fsr4.c")
-    set(_ups_cxx "${_ups}/upscale_fsr2.cpp" "${_ups}/upscale_dlss.cpp")
+    set(_ups_c "${_ups}/upscale_mod.c" "${_ups}/upscale_vk.c" "${_ups}/upscale_xess.c")
+    # FSR 4 (upscale_fsr4.cpp) loads AMD's DLLs (and, on Linux, the ffx-vk-linux
+    # bridge) at run time: nothing is linked, so with the mod off it costs nothing.
+    set(_ups_cxx "${_ups}/upscale_fsr2.cpp" "${_ups}/upscale_dlss.cpp" "${_ups}/upscale_fsr4.cpp")
     # Its settings and Mods-tab block need the built-in mods' keys in settings.h
     # (port_mod_opt); without them the mod is switched by PS3RECOMP_MOD_UPSCALE alone.
     file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/settings.h" _ups_api REGEX "port_mod_opt_set")
@@ -423,7 +444,10 @@ if(INFAMOUS_MOD_UPSCALE)
                  "${_ups_sdk}/src/components" "${_ups_sdk}/src/backends/shared" "${_ups_sdk}/src/backends/vk")
     set_property(SOURCE ${_ups_ffx3} "${_ups}/upscale_fsr3.cpp" APPEND PROPERTY COMPILE_OPTIONS
                  -include "${_ups}/upscale_fsr3_compat.h" -w)
-    set(_ups_status "FSR 2.2, FSR 3.1")
+    set(_ups_status "FSR 2.2, FSR 3.1, FSR 4 (AMD's DLLs loaded at run time)")
+    if(NOT WIN32)
+        target_link_libraries(${PROJECT_NAME} PRIVATE ${CMAKE_DL_LIBS})
+    endif()
     if(INFAMOUS_UPSCALE_DLSS_SDK)
         set(_ngx_lib "${INFAMOUS_UPSCALE_DLSS_LIB}")
         if(NOT _ngx_lib)
@@ -582,6 +606,11 @@ if(INFAMOUS_MOD_REMASTER)
     set_property(SOURCE settings.cpp ui.cpp APPEND PROPERTY COMPILE_DEFINITIONS
                  "$<$<STREQUAL:$<TARGET_PROPERTY:NAME>,${PROJECT_NAME}>:INFAMOUS_MOD_REMASTER=1>")
 endif()
+if(INFAMOUS_MOD_SKIPCUT)
+    # As above: the game's target only.
+    set_property(SOURCE settings.cpp ui.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+                 "$<$<STREQUAL:$<TARGET_PROPERTY:NAME>,${PROJECT_NAME}>:INFAMOUS_MOD_SKIPCUT=1>")
+endif()
 if(INFAMOUS_MOD_UPSCALE)
     # As above: the game's target only (the JOIN client builds settings.cpp and ui.cpp too).
     set_property(SOURCE main.cpp APPEND PROPERTY COMPILE_DEFINITIONS
@@ -607,6 +636,7 @@ if(WIN32)
         user32
         gdi32
         winmm
+        synchronization   # WaitOnAddress / WakeByAddressSingle: the futex of rsx_be_thread.c
     )
 endif()
 
@@ -673,6 +703,41 @@ else()
     if(PORT_PPU_MARCH AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
         list(APPEND _ppu_opts "-march=${PORT_PPU_MARCH}")
     endif()
+    # Profile-guided optimisation of the lifted code (clang only: tools/ppu_cxx.sh
+    # hands these units to clang++; PORT_PPU_GCC=1 builds ignore it). Front-end
+    # instrumentation (-fprofile-instr-*), not the IR-level -fprofile-generate: the
+    # counters key on the source's own control flow, so one profile collected on
+    # Linux also applies to the MinGW build. docs/NOTES.md, "PGO of the lifted code".
+    #   off  nothing (default when there is no profile)
+    #   gen  instrumented build: run scripts/pgo-collect.sh, it writes pgo/ppu.profdata
+    #   use  -fprofile-instr-use=PORT_PPU_PGO_FILE
+    #   auto use when the profile file exists, else off
+    set(PORT_PPU_PGO "auto" CACHE STRING "PGO of the lifted PPU sources: off | gen | use | auto")
+    set(PORT_PPU_PGO_FILE "${CMAKE_CURRENT_SOURCE_DIR}/pgo/ppu.profdata" CACHE FILEPATH
+        "The merged clang profile the 'use' mode reads")
+    set(_pgo "${PORT_PPU_PGO}")
+    if(_pgo STREQUAL "auto")
+        if(EXISTS "${PORT_PPU_PGO_FILE}" AND "$ENV{PORT_PPU_GCC}" STREQUAL "")
+            set(_pgo "use")
+        else()
+            set(_pgo "off")
+        endif()
+    endif()
+    if(_pgo STREQUAL "gen")
+        list(APPEND _ppu_opts "-fprofile-instr-generate")
+        execute_process(COMMAND clang --print-resource-dir OUTPUT_VARIABLE _clang_res
+                        OUTPUT_STRIP_TRAILING_WHITESPACE)
+        target_sources(${PROJECT_NAME} PRIVATE pgo_dump.c)
+        target_link_libraries(${PROJECT_NAME} PRIVATE
+            "${_clang_res}/lib/x86_64-redhat-linux-gnu/libclang_rt.profile.a")
+    elseif(_pgo STREQUAL "use")
+        if(NOT EXISTS "${PORT_PPU_PGO_FILE}")
+            message(FATAL_ERROR "PORT_PPU_PGO=use but ${PORT_PPU_PGO_FILE} does not exist")
+        endif()
+        list(APPEND _ppu_opts "-fprofile-instr-use=${PORT_PPU_PGO_FILE}")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${PORT_PPU_PGO_FILE}")
+    endif()
+    message(STATUS "PPU PGO:         ${_pgo}")
     set_source_files_properties(${RECOMP_SOURCES} PROPERTIES COMPILE_OPTIONS "${_ppu_opts}"
         COMPILE_DEFINITIONS PPU_INLINE_STORES)
 endif()

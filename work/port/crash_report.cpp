@@ -321,6 +321,48 @@ extern "C" void port_crash_report_ready(void)
 }
 
 #else
-extern "C" void port_crash_report_install(void) {}
+/* Windows: no signals. A top-level filter prints what the process knows about its own death -- the exception, the
+ * registers, and every word of the stack that points into the exe as an offset from its base, which `nm -n` turns
+ * into the call path (the build has no PDB). Then the system handles it as before. */
+#include <windows.h>
+#include <stdint.h>
+#include <stdio.h>
+static LONG WINAPI win_crash_filter(EXCEPTION_POINTERS* ep)
+{
+    static volatile LONG once = 0;
+    if (InterlockedExchange(&once, 1)) return EXCEPTION_CONTINUE_SEARCH;
+    const EXCEPTION_RECORD* er = ep->ExceptionRecord;
+    const CONTEXT* c = ep->ContextRecord;
+    const uintptr_t base = (uintptr_t)GetModuleHandleA(NULL);
+    const IMAGE_NT_HEADERS* nt = (const IMAGE_NT_HEADERS*)(base + ((const IMAGE_DOS_HEADER*)base)->e_lfanew);
+    const uintptr_t size = nt->OptionalHeader.SizeOfImage;
+    fprintf(stderr, "\n[crash] exception 0x%08lX at rip=0x%llX (exe+0x%llX) in thread %lu\n", (unsigned long)er->ExceptionCode,
+            (unsigned long long)c->Rip, (unsigned long long)(c->Rip - base), (unsigned long)GetCurrentThreadId());
+    {
+        HMODULE hm = NULL;
+        char mn[260] = "?";
+        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)c->Rip, &hm) && hm)
+            GetModuleFileNameA(hm, mn, sizeof mn);
+        fprintf(stderr, "[crash] rip module %s +0x%llX\n", mn, (unsigned long long)(c->Rip - (uintptr_t)hm));
+    }
+    if (er->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && er->NumberParameters >= 2)
+        fprintf(stderr, "[crash] %s of 0x%llX\n", er->ExceptionInformation[0] == 0 ? "read" : er->ExceptionInformation[0] == 1 ? "write" : "execute",
+                (unsigned long long)er->ExceptionInformation[1]);
+    fprintf(stderr, "[crash] rsp=0x%llX (rsp & 15 = %llu) rbp=0x%llX rax=0x%llX rcx=0x%llX rdx=0x%llX rbx=0x%llX rsi=0x%llX rdi=0x%llX\n",
+            (unsigned long long)c->Rsp, (unsigned long long)(c->Rsp & 15), (unsigned long long)c->Rbp, (unsigned long long)c->Rax,
+            (unsigned long long)c->Rcx, (unsigned long long)c->Rdx, (unsigned long long)c->Rbx, (unsigned long long)c->Rsi, (unsigned long long)c->Rdi);
+    MEMORY_BASIC_INFORMATION mbi;
+    if (VirtualQuery((const void*)c->Rsp, &mbi, sizeof mbi) && mbi.State == MEM_COMMIT) {
+        const uintptr_t end = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+        uintptr_t n = 0;
+        for (uintptr_t a = c->Rsp & ~(uintptr_t)7; a + 8 <= end && n < 4096; a += 8, n++) {
+            const uintptr_t v = *(const uintptr_t*)a;
+            if (v >= base && v < base + size) fprintf(stderr, "[crash]   rsp+0x%llX: exe+0x%llX\n", (unsigned long long)(a - c->Rsp), (unsigned long long)(v - base));
+        }
+    }
+    fflush(stderr);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+extern "C" void port_crash_report_install(void) { SetUnhandledExceptionFilter(win_crash_filter); }
 extern "C" void port_crash_report_ready(void) {}
 #endif

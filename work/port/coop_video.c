@@ -775,7 +775,7 @@ static struct {
     uint32_t        idr_deferred;
     volatile int    aux_ok;           /* the socket is up for cv_host_send_aux */
     uint32_t        foreign;          /* datagrams from another IP, or without the seal */
-} s_host = { .sock = COOP_BAD_SOCK, .peer_mu = PTHREAD_MUTEX_INITIALIZER,
+} s_vhost = { .sock = COOP_BAD_SOCK, .peer_mu = PTHREAD_MUTEX_INITIALIZER,
              .store_mu = PTHREAD_MUTEX_INITIALIZER, .st = { .mu = PTHREAD_MUTEX_INITIALIZER },
              .remote_lat_ms = -1, .rtt_ms = -1, .idr_gap_us = 200000u };
 
@@ -787,10 +787,10 @@ void cv_test_set_send_loss(float f) { s_test_loss = f < 0 ? 0 : f > 1 ? 1 : f; }
 
 static void host_sendto_now(const uint8_t* p, size_t n)
 {
-    pthread_mutex_lock(&s_host.peer_mu);
-    const cv_addr to = s_host.peer;
-    pthread_mutex_unlock(&s_host.peer_mu);
-    sendto(s_host.sock, (const char*)p, (int)n, 0, (const struct sockaddr*)&to.ss, (int)to.len);
+    pthread_mutex_lock(&s_vhost.peer_mu);
+    const cv_addr to = s_vhost.peer;
+    pthread_mutex_unlock(&s_vhost.peer_mu);
+    sendto(s_vhost.sock, (const char*)p, (int)n, 0, (const struct sockaddr*)&to.ss, (int)to.len);
 }
 
 /* ---- tests: an emulated bottleneck between the host and the socket -------------------------
@@ -825,7 +825,7 @@ static void* link_main(void* arg)
         }
         pthread_mutex_unlock(&s_link.mu);
         if (quit) break;
-        if (have) { if (s_host.sock != COOP_BAD_SOCK) host_sendto_now(pk.d, pk.n); }
+        if (have) { if (s_vhost.sock != COOP_BAD_SOCK) host_sendto_now(pk.d, pk.n); }
         else coop_sleep_us(100);
     }
     return NULL;
@@ -885,16 +885,16 @@ static void link_push(const uint8_t* p, size_t n)
 static void host_sendto(const uint8_t* p, size_t n)
 {
     if (s_test_loss > 0 && (float)(rnd32() % 1000000u) < s_test_loss * 1e6f) return;
-    pthread_mutex_lock(&s_host.st.mu);
-    s_host.st.bytes += n + 28;    /* + IP/UDP headers */
-    pthread_mutex_unlock(&s_host.st.mu);
+    pthread_mutex_lock(&s_vhost.st.mu);
+    s_vhost.st.bytes += n + 28;    /* + IP/UDP headers */
+    pthread_mutex_unlock(&s_vhost.st.mu);
     if (s_link.on) { link_push(p, n); return; }
     host_sendto_now(p, n);
 }
 
 int cv_host_send_aux(const uint8_t* p, size_t n)
 {
-    if (!s_host.aux_ok || !p || n < 4 || n > CV_DGRAM) return -1;
+    if (!s_vhost.aux_ok || !p || n < 4 || n > CV_DGRAM) return -1;
     host_sendto(p, n);
     return 0;
 }
@@ -940,26 +940,26 @@ CV_MAYBE_UNUSED static void host_send_au(const uint8_t* data, int size, int key)
     if (size <= 0) return;
     if ((uint32_t)size > CV_MAX_FRAME) {
         CV_LOG("access unit of %d bytes over the %u cap: dropped, IDR next\n", size, CV_MAX_FRAME);
-        s_host.idr = 1;
+        s_vhost.idr = 1;
         return;
     }
-    pthread_mutex_lock(&s_host.store_mu);
-    cv_sent* f = &s_host.store[s_host.next_id % CV_STORE];
+    pthread_mutex_lock(&s_vhost.store_mu);
+    cv_sent* f = &s_vhost.store[s_vhost.next_id % CV_STORE];
     if (f->cap < (size_t)size) {
         uint8_t* nb = (uint8_t*)realloc(f->data, (size_t)size);
-        if (!nb) { pthread_mutex_unlock(&s_host.store_mu); return; }
+        if (!nb) { pthread_mutex_unlock(&s_vhost.store_mu); return; }
         f->data = nb;
         f->cap = (size_t)size;
     }
     memcpy(f->data, data, (size_t)size);
-    f->id = s_host.next_id++;
+    f->id = s_vhost.next_id++;
     f->bytes = (uint32_t)size;
     f->pts = s_cur_pts;
     f->flags = key ? CV_F_KEY : 0;
     f->ndata = (uint16_t)((size + CV_PAYLOAD - 1) / CV_PAYLOAD);
-    f->group = (uint8_t)s_host.fec;
+    f->group = (uint8_t)s_vhost.fec;
     const cv_sent snap = *f;          /* data stays put: only this thread rewrites store entries */
-    pthread_mutex_unlock(&s_host.store_mu);
+    pthread_mutex_unlock(&s_vhost.store_mu);
 
     uint8_t p[CV_DGRAM];
     const uint16_t ngroups = snap.group ? (uint16_t)((snap.ndata + snap.group - 1) / snap.group) : 0;
@@ -971,32 +971,32 @@ CV_MAYBE_UNUSED static void host_send_au(const uint8_t* data, int size, int key)
         if (snap.group && ((i + 1) % snap.group == 0 || i + 1 == snap.ndata))
             host_sendto(p, frag_build(p, CV_T_PARITY, &snap, (uint16_t)(i / snap.group), 0)), sent++;
         /* an IDR is ~100 datagrams: in bursts of 16, 1 ms apart, so a home router's queue keeps up */
-        if (s_host.pace && ++sent % 16 == 0 && sent < total) coop_sleep_us(1000);
+        if (s_vhost.pace && ++sent % 16 == 0 && sent < total) coop_sleep_us(1000);
     }
-    pthread_mutex_lock(&s_host.st.mu);
-    s_host.st.frames++;
-    s_host.st.frames_total++;
-    if (key) s_host.st.keyframes++;
-    pthread_mutex_unlock(&s_host.st.mu);
+    pthread_mutex_lock(&s_vhost.st.mu);
+    s_vhost.st.frames++;
+    s_vhost.st.frames_total++;
+    if (key) s_vhost.st.keyframes++;
+    pthread_mutex_unlock(&s_vhost.st.mu);
     if (key) {
         /* IDRs close together (a burst of loss asking again and again): wider gaps */
         const uint64_t now = cv_now_us();
-        if (s_host.have_idr && now - s_host.last_idr_us < 1500000u)
-            s_host.idr_gap_us = s_host.idr_gap_us * 2 > IDR_GAP_MAX_US ? IDR_GAP_MAX_US : s_host.idr_gap_us * 2;
-        else if (!s_host.have_idr || now - s_host.last_idr_us > 5000000u)
-            s_host.idr_gap_us = IDR_GAP_MIN_US;
-        s_host.last_idr_us = now;
-        s_host.last_idr_id = snap.id;
-        s_host.have_idr = 1;
+        if (s_vhost.have_idr && now - s_vhost.last_idr_us < 1500000u)
+            s_vhost.idr_gap_us = s_vhost.idr_gap_us * 2 > IDR_GAP_MAX_US ? IDR_GAP_MAX_US : s_vhost.idr_gap_us * 2;
+        else if (!s_vhost.have_idr || now - s_vhost.last_idr_us > 5000000u)
+            s_vhost.idr_gap_us = IDR_GAP_MIN_US;
+        s_vhost.last_idr_us = now;
+        s_vhost.last_idr_id = snap.id;
+        s_vhost.have_idr = 1;
     }
 }
 
 static void host_resend(uint32_t id, const uint8_t* list, int count)
 {
     uint8_t p[CV_DGRAM];
-    pthread_mutex_lock(&s_host.store_mu);
-    cv_sent* f = &s_host.store[id % CV_STORE];
-    if (f->id != id || !f->data) { pthread_mutex_unlock(&s_host.store_mu); return; }
+    pthread_mutex_lock(&s_vhost.store_mu);
+    cv_sent* f = &s_vhost.store[id % CV_STORE];
+    if (f->id != id || !f->data) { pthread_mutex_unlock(&s_vhost.store_mu); return; }
     int n = 0;
     if (count == 0xFFFF) {
         for (uint16_t i = 0; i < f->ndata; i++) { host_sendto(p, frag_build(p, CV_T_VIDEO, f, i, CV_F_RESENT)); n++; }
@@ -1006,10 +1006,10 @@ static void host_resend(uint32_t id, const uint8_t* list, int count)
             if (i < f->ndata) { host_sendto(p, frag_build(p, CV_T_VIDEO, f, i, CV_F_RESENT)); n++; }
         }
     }
-    pthread_mutex_unlock(&s_host.store_mu);
-    pthread_mutex_lock(&s_host.st.mu);
-    s_host.st.resent += (uint32_t)n;
-    pthread_mutex_unlock(&s_host.st.mu);
+    pthread_mutex_unlock(&s_vhost.store_mu);
+    pthread_mutex_lock(&s_vhost.st.mu);
+    s_vhost.st.resent += (uint32_t)n;
+    pthread_mutex_unlock(&s_vhost.st.mu);
 }
 
 CV_MAYBE_UNUSED static void* host_rx_main(void* arg)
@@ -1018,8 +1018,8 @@ CV_MAYBE_UNUSED static void* host_rx_main(void* arg)
     uint8_t p[CV_DGRAM + 64];
     const uint64_t t0 = cv_now_us();
     int warned = 0;
-    while (!s_host.stop) {
-        if (!warned && !s_host.st.frames_total && cv_now_us() - t0 > 8000000u) {
+    while (!s_vhost.stop) {
+        if (!warned && !s_vhost.st.frames_total && cv_now_us() - t0 > 8000000u) {
             warned = 1;
             CV_LOG("host: no frame of P2's view in 8 s -- the renderer has no capture (Vulkan engine path "
                    "only), or the game is not alternating views (PS3RECOMP_COOP_REMOTE=host, or the split)\n");
@@ -1027,43 +1027,43 @@ CV_MAYBE_UNUSED static void* host_rx_main(void* arg)
         { /* the client's reports stopped (after it had sent some): the path back is as bad as the
            * path there, or the stream is not getting through at all -- cut */
           const uint64_t now = cv_now_us();
-          if (s_host.have_report && now - s_host.last_report_us > CV_ABR_SILENT_MS * 1000u &&
-              now - s_host.t_missing >= 500000u) {
-              s_host.t_missing = now;
+          if (s_vhost.have_report && now - s_vhost.last_report_us > CV_ABR_SILENT_MS * 1000u &&
+              now - s_vhost.t_missing >= 500000u) {
+              s_vhost.t_missing = now;
               cv_abr_fb fb;
               memset(&fb, 0, sizeof fb);
               fb.queue_ms = fb.rtt_ms = -1;
               fb.missing = 1;
-              pthread_mutex_lock(&s_host.st.mu);
-              if (cv_abr_update(&s_host.abr, &fb, now)) {
-                  s_host.target_kbps = s_host.abr.kbps;
-                  CV_LOG("rate %d kbps (%s)\n", s_host.abr.kbps, s_host.abr.why);
+              pthread_mutex_lock(&s_vhost.st.mu);
+              if (cv_abr_update(&s_vhost.abr, &fb, now)) {
+                  s_vhost.target_kbps = s_vhost.abr.kbps;
+                  CV_LOG("rate %d kbps (%s)\n", s_vhost.abr.kbps, s_vhost.abr.why);
               }
-              pthread_mutex_unlock(&s_host.st.mu);
+              pthread_mutex_unlock(&s_vhost.st.mu);
           } }
-        if (!cv_wait_readable(s_host.sock, 50)) continue;
+        if (!cv_wait_readable(s_vhost.sock, 50)) continue;
         cv_addr from;
         long n;
-        while ((n = cv_recvfrom(s_host.sock, p, sizeof p, &from)) >= 8) {
+        while ((n = cv_recvfrom(s_vhost.sock, p, sizeof p, &from)) >= 8) {
             if (get16(p) != CV_MAGIC) continue;
             /* the friend's IP (the session proved it) and, with a key, the friend's seal: a
              * stranger's KEYREQ would force IDRs, its NACK make the host flood the friend, its
              * REPORT steer the rate */
-            pthread_mutex_lock(&s_host.peer_mu);
-            const int same_ip = cv_same_ip(&from, &s_host.peer);
-            pthread_mutex_unlock(&s_host.peer_mu);
-            if (!same_ip) { s_host.foreign++; continue; }
-            if ((n = unseal(p, n)) < 4) { s_host.foreign++; continue; }
+            pthread_mutex_lock(&s_vhost.peer_mu);
+            const int same_ip = cv_same_ip(&from, &s_vhost.peer);
+            pthread_mutex_unlock(&s_vhost.peer_mu);
+            if (!same_ip) { s_vhost.foreign++; continue; }
+            if ((n = unseal(p, n)) < 4) { s_vhost.foreign++; continue; }
             /* the client's address as the host sees it (a NAT may have changed its port) */
-            pthread_mutex_lock(&s_host.peer_mu);
-            if (cv_same_ip(&from, &s_host.peer) && memcmp(&from.ss, &s_host.peer.ss, from.len)) {
+            pthread_mutex_lock(&s_vhost.peer_mu);
+            if (cv_same_ip(&from, &s_vhost.peer) && memcmp(&from.ss, &s_vhost.peer.ss, from.len)) {
                 char a[80], b[80];
-                cv_addr_str(&s_host.peer, a, sizeof a);
+                cv_addr_str(&s_vhost.peer, a, sizeof a);
                 cv_addr_str(&from, b, sizeof b);
                 CV_LOG("client answers from %s (was sending to %s): following it\n", b, a);
-                s_host.peer = from;
+                s_vhost.peer = from;
             }
-            pthread_mutex_unlock(&s_host.peer_mu);
+            pthread_mutex_unlock(&s_vhost.peer_mu);
             switch (p[2]) {
             case CV_T_NACK:
                 if (n >= 10) {
@@ -1077,21 +1077,21 @@ CV_MAYBE_UNUSED static void* host_rx_main(void* arg)
                  * IDR already on its way covers is that IDR's echo, not a new need */
                 const uint32_t stuck = get32(p + 4);
                 const uint64_t now = cv_now_us();
-                const uint64_t flight = 150000u + (uint64_t)(s_host.rtt_ms > 0 ? s_host.rtt_ms : 50) * 2000u;
-                if (s_host.have_idr && (int32_t)(s_host.last_idr_id - stuck) >= 0 && now - s_host.last_idr_us < flight)
+                const uint64_t flight = 150000u + (uint64_t)(s_vhost.rtt_ms > 0 ? s_vhost.rtt_ms : 50) * 2000u;
+                if (s_vhost.have_idr && (int32_t)(s_vhost.last_idr_id - stuck) >= 0 && now - s_vhost.last_idr_us < flight)
                     break;
-                if (!s_host.idr_pending) CV_LOG("client asks for a keyframe (stuck at frame %u)\n", stuck);
-                s_host.idr_pending = 1;
+                if (!s_vhost.idr_pending) CV_LOG("client asks for a keyframe (stuck at frame %u)\n", stuck);
+                s_vhost.idr_pending = 1;
                 break; }
             case CV_T_REPORT:
                 if (n >= 24) {
                     const uint64_t now = cv_now_us();
-                    pthread_mutex_lock(&s_host.st.mu);
-                    s_host.st.loss_pct = (float)get32(p + 4) / 100.0f;
+                    pthread_mutex_lock(&s_vhost.st.mu);
+                    s_vhost.st.loss_pct = (float)get32(p + 4) / 100.0f;
                     /* capture -> decoded + the way back: now - capture time - the client's hold */
                     const uint32_t now32 = (uint32_t)now;
                     const int32_t age = (int32_t)(now32 - get32(p + 16)) - (int32_t)get32(p + 20);
-                    s_host.remote_lat_ms = get32(p + 12) && age > 0 && age < 5000000 ? age / 1000 : -1;
+                    s_vhost.remote_lat_ms = get32(p + 12) && age > 0 && age < 5000000 ? age / 1000 : -1;
                     if (n >= CV_REPORT_BYTES) {
                         cv_abr_fb fb;
                         fb.expected = get32(p + 24);
@@ -1103,15 +1103,15 @@ CV_MAYBE_UNUSED static void* host_rx_main(void* arg)
                         /* the newest datagram's send time, echoed: now - then - how long it sat */
                         const int32_t rtt = (int32_t)(now32 - get32(p + 40)) - (int32_t)get32(p + 44);
                         fb.rtt_ms = rtt >= 0 && rtt < 5000000 ? rtt / 1000 : -1;
-                        if (fb.rtt_ms >= 0) s_host.rtt_ms = s_host.rtt_ms < 0 ? fb.rtt_ms : (s_host.rtt_ms * 7 + fb.rtt_ms) / 8;
-                        s_host.last_report_us = now;
-                        s_host.have_report = 1;
-                        if (cv_abr_update(&s_host.abr, &fb, now)) {
-                            s_host.target_kbps = s_host.abr.kbps;
-                            CV_LOG("rate %d kbps (%s)\n", s_host.abr.kbps, s_host.abr.why);
+                        if (fb.rtt_ms >= 0) s_vhost.rtt_ms = s_vhost.rtt_ms < 0 ? fb.rtt_ms : (s_vhost.rtt_ms * 7 + fb.rtt_ms) / 8;
+                        s_vhost.last_report_us = now;
+                        s_vhost.have_report = 1;
+                        if (cv_abr_update(&s_vhost.abr, &fb, now)) {
+                            s_vhost.target_kbps = s_vhost.abr.kbps;
+                            CV_LOG("rate %d kbps (%s)\n", s_vhost.abr.kbps, s_vhost.abr.why);
                         }
                     }
-                    pthread_mutex_unlock(&s_host.st.mu);
+                    pthread_mutex_unlock(&s_vhost.st.mu);
                 }
                 break;
             default:
@@ -1132,8 +1132,8 @@ CV_MAYBE_UNUSED static void* host_enc_main(void* arg)
     uint64_t last_reopen = 0;
     for (;;) {
         pthread_mutex_lock(&s_in.mu);
-        while (!s_in.pending && !s_host.stop) pthread_cond_wait(&s_in.cv, &s_in.mu);
-        if (s_host.stop) { pthread_mutex_unlock(&s_in.mu); break; }
+        while (!s_in.pending && !s_vhost.stop) pthread_cond_wait(&s_in.cv, &s_in.mu);
+        if (s_vhost.stop) { pthread_mutex_unlock(&s_in.mu); break; }
         uint8_t* tb = s_in.buf[0]; s_in.buf[0] = s_in.buf[1]; s_in.buf[1] = tb;
         size_t tc = s_in.cap[0]; s_in.cap[0] = s_in.cap[1]; s_in.cap[1] = tc;
         const int w = s_in.w, h = s_in.h;
@@ -1145,23 +1145,23 @@ CV_MAYBE_UNUSED static void* host_enc_main(void* arg)
         if (e.ctx && (e.w != w || e.h != h)) { enc_close(&e); CV_LOG("frame size %dx%d: encoder again\n", w, h); }
         if (!e.ctx) {
             if (w == failed_w && h == failed_h) continue;
-            if (enc_open(&e, w, h, s_host.fps, s_host.target_kbps > 0 ? s_host.target_kbps : s_host.kbps)) {
+            if (enc_open(&e, w, h, s_vhost.fps, s_vhost.target_kbps > 0 ? s_vhost.target_kbps : s_vhost.kbps)) {
                 CV_LOG("no H.264 encoder opened at %dx%d (FFmpeg has none of h264_vaapi/nvenc/amf/qsv/"
                        "videotoolbox/libx264/libopenh264 usable here)\n", w, h);
                 failed_w = w; failed_h = h;
-                snprintf(s_host.codec, sizeof s_host.codec, "none (no encoder)");
+                snprintf(s_vhost.codec, sizeof s_vhost.codec, "none (no encoder)");
                 continue;
             }
             CV_LOG("encoder %s, %dx%d, %d kbps (preset %d), %d fps hint, %s input, FEC 1/%d, rate %s\n", e.name, w, h,
-                   e.kbps, s_host.kbps, s_host.fps, av_get_pix_fmt_name(e.sw_fmt), s_host.fec,
+                   e.kbps, s_vhost.kbps, s_vhost.fps, av_get_pix_fmt_name(e.sw_fmt), s_vhost.fec,
                    e.dyn ? "changed live" : "changed by reopening");
-            snprintf(s_host.codec, sizeof s_host.codec, "%s", e.name);
-            s_host.idr = 1;
+            snprintf(s_vhost.codec, sizeof s_vhost.codec, "%s", e.name);
+            s_vhost.idr = 1;
         }
         const uint64_t tnow = cv_now_us();
         /* the adaptive rate: live where the encoder takes it; otherwise a new encoder (an IDR),
          * so only for a real step and not too often -- a cut sooner than a climb */
-        { const int want = s_host.target_kbps;
+        { const int want = s_vhost.target_kbps;
           if (want > 0 && want != e.kbps) {
               const int down = want < e.kbps;
               const int step = (want > e.kbps ? want - e.kbps : e.kbps - want) * 100 / (e.kbps ? e.kbps : 1);
@@ -1169,31 +1169,31 @@ CV_MAYBE_UNUSED static void* host_enc_main(void* arg)
                   const int was = e.kbps;
                   const int r = enc_set_rate(&e, want);
                   if (r < 0) {
-                      CV_LOG("%s could not be opened again at %d kbps: from the start\n", s_host.codec, want);
+                      CV_LOG("%s could not be opened again at %d kbps: from the start\n", s_vhost.codec, want);
                       continue;
                   }
                   if (r == 1) {
                       last_reopen = tnow;
-                      s_host.reopens++;
-                      s_host.idr = 1;
-                      if (s_host.reopens <= 3 || s_host.reopens % 20 == 0)
-                          CV_LOG("%s opened again: %d -> %d kbps (%u times)\n", e.name, was, want, s_host.reopens);
+                      s_vhost.reopens++;
+                      s_vhost.idr = 1;
+                      if (s_vhost.reopens <= 3 || s_vhost.reopens % 20 == 0)
+                          CV_LOG("%s opened again: %d -> %d kbps (%u times)\n", e.name, was, want, s_vhost.reopens);
                   }
               }
           } }
-        int idr = s_host.idr;
-        s_host.idr = 0;
-        if (!idr && s_host.idr_pending) {
-            if (!s_host.have_idr || tnow - s_host.last_idr_us >= s_host.idr_gap_us) {
+        int idr = s_vhost.idr;
+        s_vhost.idr = 0;
+        if (!idr && s_vhost.idr_pending) {
+            if (!s_vhost.have_idr || tnow - s_vhost.last_idr_us >= s_vhost.idr_gap_us) {
                 idr = 1;
-                s_host.idr_pending = 0;
-                s_host.idr_held = 0;
-            } else if (!s_host.idr_held) {
-                s_host.idr_held = 1;
-                s_host.idr_deferred++;
+                s_vhost.idr_pending = 0;
+                s_vhost.idr_held = 0;
+            } else if (!s_vhost.idr_held) {
+                s_vhost.idr_held = 1;
+                s_vhost.idr_deferred++;
             }
         }
-        if (idr) { s_host.idr_pending = 0; s_host.idr_held = 0; }
+        if (idr) { s_vhost.idr_pending = 0; s_vhost.idr_held = 0; }
         s_cur_pts = (uint32_t)pts;
         const uint64_t t0 = cv_now_us();
         if (enc_frame(&e, s_in.buf[1], w * 4, (int64_t)pts, idr, host_send_au)) {
@@ -1202,9 +1202,9 @@ CV_MAYBE_UNUSED static void* host_enc_main(void* arg)
             continue;
         }
         const uint64_t t1 = cv_now_us();
-        pthread_mutex_lock(&s_host.st.mu);
-        s_host.st.work_ms += (double)(t1 - t0) / 1000.0;
-        pthread_mutex_unlock(&s_host.st.mu);
+        pthread_mutex_lock(&s_vhost.st.mu);
+        s_vhost.st.work_ms += (double)(t1 - t0) / 1000.0;
+        pthread_mutex_unlock(&s_vhost.st.mu);
         /* every 10 s: where a frame's time goes on this side, for docs/coop/PERF_COOP.md
          * (capture -> here is the GPU readback's frame of delay plus the wait for this thread) */
         { static uint64_t since, n, conv, up, enc, send, age, worst;
@@ -1271,15 +1271,15 @@ void cv_host_submit_rgba(const void* pixels, int width, int height, int stride, 
 }
 
 /* paced like the client's requests (the session asks when the friend says HELLO again) */
-void cv_host_request_keyframe(void) { s_host.idr_pending = 1; }
-void cv_host_set_local_port(uint16_t port) { s_host.local_port = port; }
+void cv_host_request_keyframe(void) { s_vhost.idr_pending = 1; }
+void cv_host_set_local_port(uint16_t port) { s_vhost.local_port = port; }
 
 int cv_host_alternate(void)
 {
 #ifndef CV_HAVE_CAPTURE
     return 0;
 #else
-    return s_in.open && s_host.mode == RSX_CAPTURE_HIDDEN;
+    return s_in.open && s_vhost.mode == RSX_CAPTURE_HIDDEN;
 #endif
 }
 
@@ -1297,76 +1297,76 @@ int cv_host_start(const char* peer_addr, uint16_t port, int width, int height, i
     (void)peer_addr; (void)port; (void)width; (void)height; (void)fps; (void)kbps;
     CV_LOG("built without FFmpeg (libavcodec): no video for the friend. Install the FFmpeg development "
            "files (Fedora: ffmpeg-free-devel or ffmpeg-devel) and rebuild with -DINFAMOUS_COOP=ON\n");
-    snprintf(s_host.codec, sizeof s_host.codec, "none (no FFmpeg)");
+    snprintf(s_vhost.codec, sizeof s_vhost.codec, "none (no FFmpeg)");
     return -1;
 #else
-    s_host.w = width > 0 ? width : 1280;
-    s_host.h = height > 0 ? height : 720;
-    parse_res(&s_host.w, &s_host.h);
-    s_host.fps = env_int("PS3RECOMP_COOP_VFPS", fps > 0 ? fps : 60);
-    if (s_host.fps < 5 || s_host.fps > 240) s_host.fps = 60;
-    s_host.kbps = env_int("PS3RECOMP_COOP_VKBPS", kbps > 0 ? kbps : 8000);
-    if (s_host.kbps < 300 || s_host.kbps > 100000) s_host.kbps = 8000;
-    s_host.fec = env_int("PS3RECOMP_COOP_VFEC", 8);
-    if (s_host.fec < 0 || s_host.fec > 64) s_host.fec = 8;
-    s_host.pace = env_int("PS3RECOMP_COOP_VPACE", 1);
-    const uint16_t lport = s_host.local_port ? s_host.local_port : (uint16_t)(CR_DEFAULT_PORT + 1);
+    s_vhost.w = width > 0 ? width : 1280;
+    s_vhost.h = height > 0 ? height : 720;
+    parse_res(&s_vhost.w, &s_vhost.h);
+    s_vhost.fps = env_int("PS3RECOMP_COOP_VFPS", fps > 0 ? fps : 60);
+    if (s_vhost.fps < 5 || s_vhost.fps > 240) s_vhost.fps = 60;
+    s_vhost.kbps = env_int("PS3RECOMP_COOP_VKBPS", kbps > 0 ? kbps : 8000);
+    if (s_vhost.kbps < 300 || s_vhost.kbps > 100000) s_vhost.kbps = 8000;
+    s_vhost.fec = env_int("PS3RECOMP_COOP_VFEC", 8);
+    if (s_vhost.fec < 0 || s_vhost.fec > 64) s_vhost.fec = 8;
+    s_vhost.pace = env_int("PS3RECOMP_COOP_VPACE", 1);
+    const uint16_t lport = s_vhost.local_port ? s_vhost.local_port : (uint16_t)(CR_DEFAULT_PORT + 1);
     if (!getenv("PS3RECOMP_COOP_VLOG")) av_log_set_level(AV_LOG_ERROR);   /* x264's summary, VAAPI chatter */
-    s_host.sock = cv_bind(lport, &s_host.fam);
-    if (s_host.sock == COOP_BAD_SOCK) {
+    s_vhost.sock = cv_bind(lport, &s_vhost.fam);
+    if (s_vhost.sock == COOP_BAD_SOCK) {
         /* taken (both ends on one machine): any port; the client answers to the source */
-        s_host.sock = cv_bind(0, &s_host.fam);
-        if (s_host.sock != COOP_BAD_SOCK) CV_LOG("host: port %u taken: video from an ephemeral port\n", (unsigned)lport);
+        s_vhost.sock = cv_bind(0, &s_vhost.fam);
+        if (s_vhost.sock != COOP_BAD_SOCK) CV_LOG("host: port %u taken: video from an ephemeral port\n", (unsigned)lport);
     }
-    if (s_host.sock == COOP_BAD_SOCK) { CV_LOG("host: no UDP socket\n"); return -1; }
-    if (cv_resolve(peer_addr, port, s_host.fam, &s_host.peer)) {
+    if (s_vhost.sock == COOP_BAD_SOCK) { CV_LOG("host: no UDP socket\n"); return -1; }
+    if (cv_resolve(peer_addr, port, s_vhost.fam, &s_vhost.peer)) {
         CV_LOG("host: cannot resolve the friend's address '%s'\n", peer_addr ? peer_addr : "(null)");
-        coop_sock_close(s_host.sock);
-        s_host.sock = COOP_BAD_SOCK;
+        coop_sock_close(s_vhost.sock);
+        s_vhost.sock = COOP_BAD_SOCK;
         return -1;
     }
     s_rng ^= (uint32_t)cv_now_us();
-    s_host.next_id = rnd32() & 0xFFFFFFu;
-    s_host.stop = 0;
-    s_host.idr = 1;
-    s_host.idr_pending = 0;
-    s_host.idr_held = 0;
-    s_host.have_idr = 0;
-    s_host.idr_gap_us = IDR_GAP_MIN_US;
-    s_host.idr_deferred = 0;
-    s_host.remote_lat_ms = -1;
-    s_host.rtt_ms = -1;
-    s_host.have_report = 0;
-    s_host.t_missing = 0;
-    s_host.reopens = 0;
-    pthread_mutex_lock(&s_host.st.mu);
-    { pthread_mutex_t mu = s_host.st.mu; memset(&s_host.st, 0, sizeof s_host.st); s_host.st.mu = mu; }
+    s_vhost.next_id = rnd32() & 0xFFFFFFu;
+    s_vhost.stop = 0;
+    s_vhost.idr = 1;
+    s_vhost.idr_pending = 0;
+    s_vhost.idr_held = 0;
+    s_vhost.have_idr = 0;
+    s_vhost.idr_gap_us = IDR_GAP_MIN_US;
+    s_vhost.idr_deferred = 0;
+    s_vhost.remote_lat_ms = -1;
+    s_vhost.rtt_ms = -1;
+    s_vhost.have_report = 0;
+    s_vhost.t_missing = 0;
+    s_vhost.reopens = 0;
+    pthread_mutex_lock(&s_vhost.st.mu);
+    { pthread_mutex_t mu = s_vhost.st.mu; memset(&s_vhost.st, 0, sizeof s_vhost.st); s_vhost.st.mu = mu; }
     /* PS3RECOMP_COOP_VABR=0: a fixed rate, the preset's */
-    cv_abr_init(&s_host.abr, s_host.kbps, cv_now_us());
-    if (!env_int("PS3RECOMP_COOP_VABR", 1)) s_host.abr.min_kbps = s_host.abr.max_kbps;
-    s_host.target_kbps = s_host.kbps;
-    pthread_mutex_unlock(&s_host.st.mu);
-    snprintf(s_host.codec, sizeof s_host.codec, "(opens on the first frame)");
+    cv_abr_init(&s_vhost.abr, s_vhost.kbps, cv_now_us());
+    if (!env_int("PS3RECOMP_COOP_VABR", 1)) s_vhost.abr.min_kbps = s_vhost.abr.max_kbps;
+    s_vhost.target_kbps = s_vhost.kbps;
+    pthread_mutex_unlock(&s_vhost.st.mu);
+    snprintf(s_vhost.codec, sizeof s_vhost.codec, "(opens on the first frame)");
     pthread_mutex_lock(&s_in.mu);
     s_in.open = 1;
     s_in.pending = 0;
     s_in.overwritten = 0;
     pthread_mutex_unlock(&s_in.mu);
-    s_host.aux_ok = 1;
-    s_host.th_rx_on = pthread_create(&s_host.th_rx, NULL, host_rx_main, NULL) == 0;
-    s_host.th_enc_on = pthread_create(&s_host.th_enc, NULL, host_enc_main, NULL) == 0;
-    if (!s_host.th_rx_on || !s_host.th_enc_on) { CV_LOG("host: no threads\n"); cv_host_stop(); return -1; }
+    s_vhost.aux_ok = 1;
+    s_vhost.th_rx_on = pthread_create(&s_vhost.th_rx, NULL, host_rx_main, NULL) == 0;
+    s_vhost.th_enc_on = pthread_create(&s_vhost.th_enc, NULL, host_enc_main, NULL) == 0;
+    if (!s_vhost.th_rx_on || !s_vhost.th_enc_on) { CV_LOG("host: no threads\n"); cv_host_stop(); return -1; }
 #ifdef CV_HAVE_CAPTURE
     { const char* sp = getenv("PS3RECOMP_COOP_SPLIT");
-      s_host.mode = sp && sp[0] == '1' ? RSX_CAPTURE_SHOWN : RSX_CAPTURE_HIDDEN;
-      rsx_capture_set(s_host.mode, s_host.w, s_host.h, host_capture_cb, NULL); }
+      s_vhost.mode = sp && sp[0] == '1' ? RSX_CAPTURE_SHOWN : RSX_CAPTURE_HIDDEN;
+      rsx_capture_set(s_vhost.mode, s_vhost.w, s_vhost.h, host_capture_cb, NULL); }
 #endif
     char a[80];
-    cv_addr_str(&s_host.peer, a, sizeof a);
-    CV_LOG("host: P2's view up to %dx%d at %d kbps (adaptive down to %d) to %s from port %u (%s)\n", s_host.w,
-           s_host.h, s_host.kbps, s_host.abr.min_kbps, a, (unsigned)lport,
+    cv_addr_str(&s_vhost.peer, a, sizeof a);
+    CV_LOG("host: P2's view up to %dx%d at %d kbps (adaptive down to %d) to %s from port %u (%s)\n", s_vhost.w,
+           s_vhost.h, s_vhost.kbps, s_vhost.abr.min_kbps, a, (unsigned)lport,
 #ifdef CV_HAVE_CAPTURE
-           s_host.mode == RSX_CAPTURE_SHOWN ? "split screen stays on this screen" : "P2's frames off this screen"
+           s_vhost.mode == RSX_CAPTURE_SHOWN ? "split screen stays on this screen" : "P2's frames off this screen"
 #else
            "no renderer capture in this build: only cv_host_submit_rgba feeds it"
 #endif
@@ -1380,29 +1380,29 @@ void cv_host_stop(void)
 #ifdef CV_HAVE_CAPTURE
     rsx_capture_set(RSX_CAPTURE_OFF, 0, 0, NULL, NULL);
 #endif
-    s_host.aux_ok = 0;
+    s_vhost.aux_ok = 0;
     link_stop();
     pthread_mutex_lock(&s_in.mu);
     const int was = s_in.open;
     s_in.open = 0;
-    s_host.stop = 1;
+    s_vhost.stop = 1;
     pthread_cond_broadcast(&s_in.cv);
     pthread_mutex_unlock(&s_in.mu);
-    if (s_host.th_enc_on) pthread_join(s_host.th_enc, NULL);
-    if (s_host.th_rx_on) pthread_join(s_host.th_rx, NULL);
-    s_host.th_enc_on = s_host.th_rx_on = 0;
-    if (s_host.sock != COOP_BAD_SOCK) coop_sock_close(s_host.sock);
-    s_host.sock = COOP_BAD_SOCK;
-    s_host.mode = 0;
+    if (s_vhost.th_enc_on) pthread_join(s_vhost.th_enc, NULL);
+    if (s_vhost.th_rx_on) pthread_join(s_vhost.th_rx, NULL);
+    s_vhost.th_enc_on = s_vhost.th_rx_on = 0;
+    if (s_vhost.sock != COOP_BAD_SOCK) coop_sock_close(s_vhost.sock);
+    s_vhost.sock = COOP_BAD_SOCK;
+    s_vhost.mode = 0;
     pthread_mutex_lock(&s_in.mu);
     for (int i = 0; i < 2; i++) { free(s_in.buf[i]); s_in.buf[i] = NULL; s_in.cap[i] = 0; }
     pthread_mutex_unlock(&s_in.mu);
-    pthread_mutex_lock(&s_host.store_mu);
-    for (unsigned i = 0; i < CV_STORE; i++) { free(s_host.store[i].data); memset(&s_host.store[i], 0, sizeof s_host.store[i]); }
-    pthread_mutex_unlock(&s_host.store_mu);
+    pthread_mutex_lock(&s_vhost.store_mu);
+    for (unsigned i = 0; i < CV_STORE; i++) { free(s_vhost.store[i].data); memset(&s_vhost.store[i], 0, sizeof s_vhost.store[i]); }
+    pthread_mutex_unlock(&s_vhost.store_mu);
     if (was) CV_LOG("host: stopped (%u frames the encoder was too busy for, rate %d of %d kbps, %u rate changes, "
-                    "%u keyframe requests held back, %u encoder reopens)\n", s_in.overwritten, s_host.abr.kbps,
-                    s_host.abr.max_kbps, s_host.abr.decreases + s_host.abr.increases, s_host.idr_deferred, s_host.reopens);
+                    "%u keyframe requests held back, %u encoder reopens)\n", s_in.overwritten, s_vhost.abr.kbps,
+                    s_vhost.abr.max_kbps, s_vhost.abr.decreases + s_vhost.abr.increases, s_vhost.idr_deferred, s_vhost.reopens);
 }
 
 /* ========================================= client ========================================== */
@@ -2274,8 +2274,8 @@ void cv_get_stats_side(int host, cv_stats* out)
     if (host && s_in.open) {
         out->running = 1;
         out->is_host = 1;
-        c = &s_host.st;
-        snprintf(out->codec, sizeof out->codec, "%s", s_host.codec);
+        c = &s_vhost.st;
+        snprintf(out->codec, sizeof out->codec, "%s", s_vhost.codec);
         out->width = s_in.w;
         out->height = s_in.h;
     } else if (!host && s_cl.open) {
@@ -2287,7 +2287,7 @@ void cv_get_stats_side(int host, cv_stats* out)
         out->height = s_out.h[s_out.ready];
         pthread_mutex_unlock(&s_out.mu);
     } else {
-        snprintf(out->codec, sizeof out->codec, "%s", s_host.codec[0] ? s_host.codec : s_cl.codec);
+        snprintf(out->codec, sizeof out->codec, "%s", s_vhost.codec[0] ? s_vhost.codec : s_cl.codec);
         out->latency_ms = -1;
         return;
     }
@@ -2298,13 +2298,13 @@ void cv_get_stats_side(int host, cv_stats* out)
     out->fps = c->fps;
     if (out->is_host) {
         out->encode_ms = c->work_avg;
-        out->latency_ms = s_host.remote_lat_ms;
-        out->target_kbps = (uint32_t)s_host.abr.kbps;
-        out->max_kbps = (uint32_t)s_host.abr.max_kbps;
-        out->rate_changes = s_host.abr.decreases + s_host.abr.increases;
-        out->queue_ms = s_host.abr.queue_ms;
-        out->idr_deferred = s_host.idr_deferred;
-        out->encoder_reopens = s_host.reopens;
+        out->latency_ms = s_vhost.remote_lat_ms;
+        out->target_kbps = (uint32_t)s_vhost.abr.kbps;
+        out->max_kbps = (uint32_t)s_vhost.abr.max_kbps;
+        out->rate_changes = s_vhost.abr.decreases + s_vhost.abr.increases;
+        out->queue_ms = s_vhost.abr.queue_ms;
+        out->idr_deferred = s_vhost.idr_deferred;
+        out->encoder_reopens = s_vhost.reopens;
     } else {
         out->decode_ms = c->work_avg;
         out->latency_ms = c->latency_ms;

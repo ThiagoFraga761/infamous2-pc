@@ -430,7 +430,7 @@ static __attribute__((noinline)) void walk(J* j)
     if (FBAD(j->cam, 7) || FBAD(j->h30, 12) || FBAD(j->h40, 3)) { j->fallback |= FB_FLOAT; return; }
     {   /* +0x3C, the size-to-distance ratio: PS3RECOMP_LOD_SCALE (lod_scale.h) */
         const lod_scale_t* ls = lod_scale_get(s_mode == 2, "j207");
-        if (ls->on) j->h30 = FSET(j->h30, 3, FLANE(FMUL(FSPL(j->h30, 3), F4W(ls->inv_k2, ls->inv_k2, ls->inv_k2, ls->inv_k2)), 0));
+        if (ls->on && lod_scale_ratio_ok(FLANE(j->h30, 3))) j->h30 = FSET(j->h30, 3, FLANE(FMUL(FSPL(j->h30, 3), F4W(ls->inv_k2, ls->inv_k2, ls->inv_k2, ls->inv_k2)), 0));
     }
     const uint32_t L3 = j->ls3, T0 = L3 + 8u;
     uint32_t E = j->list;

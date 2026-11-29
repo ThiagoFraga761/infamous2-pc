@@ -15,12 +15,14 @@
 #include <string>
 template <typename T, size_t N> constexpr size_t ups_countof(T (&)[N]) { return N; }
 #define _countof(a) ups_countof(a)
+#ifndef __MINGW32__   /* MinGW's secure-CRT header has these (array overloads included) */
 template <size_t N> static inline int wcscpy_s(wchar_t (&d)[N], const wchar_t* s)
 {
     wcsncpy(d, s, N - 1);
     d[N - 1] = 0;
     return 0;
 }
+#endif
 #endif
 #define vkGetPhysicalDeviceProperties        ups_vkGetPhysicalDeviceProperties
 #define vkGetPhysicalDeviceProperties2       ups_vkGetPhysicalDeviceProperties2

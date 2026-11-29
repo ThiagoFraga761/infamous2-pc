@@ -75,6 +75,8 @@
 !/work/port/modfmt.h
 !/work/port/modfmt_ui.cpp
 !/work/port/modfmt_ui.h
+!/work/port/modpatch.cpp
+!/work/port/modpatch.h
 !/work/port/ui.h
 !/work/port/tests/
 /work/port/tests/*
@@ -101,12 +103,14 @@
 !/work/tools/ppu_native_entries.py
 !/work/tools/ppm2png.py
 !/work/tools/rsx_decode.py
+!/work/tools/modkit.py
 !/work/tools/hitch_classify.py
 !/work/tools/re/
 
 /work/tests/*
 !/work/tests/*.sh
 !/work/tests/autoplay.py
+!/work/tests/modkit_test.py
 !/work/tests/modfmt_tools/
 
 /work/patches/*

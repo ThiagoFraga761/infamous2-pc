@@ -73,6 +73,8 @@ int coop_ally_joints_cover(const uint32_t* have, uint32_t n_have, const uint32_t
 
 /* ---- guest memory ---- */
 
+#include <time.h>
+static uint32_t ms_now_a(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint32_t)(t.tv_sec * 1000u + t.tv_nsec / 1000000u); }
 static int ok(uint32_t ea, uint32_t n) { return vm_base && ea >= 0x10000u && ea + n > ea && ea + n <= 0xC0000000u; }
 static uint32_t rd32(uint32_t ea) { uint32_t v; memcpy(&v, vm_base + ea, 4); return __builtin_bswap32(v); }
 static uint16_t rd16(uint32_t ea) { uint16_t v; memcpy(&v, vm_base + ea, 2); return __builtin_bswap16(v); }
@@ -302,6 +304,166 @@ static int p1_skin(ppu_context* c, uint32_t hero)
     fprintf(stderr, "[coop skin] P1 -> %s (file 0x%X): the game's skin change, the world reloads\n", nm, fid);
     call(c, 0x00158A3Cu, site, fid, 0);
     return 0;
+}
+
+/* The game's skin unlock flags: func_00422AA0(0xABB170, id) reads one byte, flags[id], at
+ * *(*(TOC - 0x79E4) - 0x8000) + id (read from the lifted function). */
+static uint32_t unlock_flag_addr(ppu_context* c, uint32_t id)
+{
+    const uint32_t toc = (uint32_t)c->gpr[2];
+    if (id >= 0x1000u || toc < 0x10000u || !ok(toc - 0x79E4u, 4)) return 0;
+    const uint32_t p = rd32(toc - 0x79E4u);
+    if (p < 0x10000u + 0x8000u || !ok(p - 0x8000u, 4)) return 0;
+    const uint32_t base = rd32(p - 0x8000u);
+    return base >= 0x10000u && base + id > base ? base + id : 0;
+}
+
+
+/* The site's skin table, or 0 when the memory does not look like one (a world being torn down). */
+static uint32_t skin_table(uint32_t site, uint32_t* count)
+{
+    const uint32_t sd = ok(site, 0xB0) ? rd32(site + 0x14) : 0;
+    if (!ok(sd, 0xA0)) return 0;
+    const uint32_t n = rd32(sd + 0x9C), tbl = rd32(sd + 0x98);
+    if (n == 0 || n > 32 || !ok(tbl, 16 * n)) return 0;
+    *count = n;
+    return tbl;
+}
+
+/* ---- the Skins page (coop_ally.h) ---- */
+#include <pthread.h>
+static pthread_mutex_t g_sk_m = PTHREAD_MUTEX_INITIALIZER;
+static coop_skin_info g_sk_list[8];
+static int g_sk_n;
+static char g_sk_req[24], g_sk_state_name[24];
+static int g_sk_state;
+static uint32_t g_sk_t_snap;
+
+int coop_skins_snapshot(coop_skin_info* out, int cap)
+{
+    pthread_mutex_lock(&g_sk_m);
+    int n = g_sk_n < cap ? g_sk_n : cap;
+    for (int i = 0; i < n; i++) out[i] = g_sk_list[i];
+    pthread_mutex_unlock(&g_sk_m);
+    return n;
+}
+
+void coop_skin_request(const char* name)
+{
+    if (!name || !name[0] || strlen(name) >= sizeof g_sk_req) return;
+    pthread_mutex_lock(&g_sk_m);
+    snprintf(g_sk_req, sizeof g_sk_req, "%s", name);
+    snprintf(g_sk_state_name, sizeof g_sk_state_name, "%s", name);
+    g_sk_state = SKIN_ASKED;
+    pthread_mutex_unlock(&g_sk_m);
+}
+
+int coop_skin_state(char* name, size_t cap)
+{
+    pthread_mutex_lock(&g_sk_m);
+    const int st = g_sk_state;
+    if (name && cap) snprintf(name, cap, "%s", g_sk_state_name);
+    pthread_mutex_unlock(&g_sk_m);
+    return st;
+}
+
+void coop_skins_tick(ppu_context* c, uint32_t hero)
+{
+    const uint32_t site = hero ? hero_site(hero) : 0;
+    uint32_t tbl_n = 0;
+    const uint32_t tbl = site ? skin_table(site, &tbl_n) : 0;
+    char req[24] = "";
+    pthread_mutex_lock(&g_sk_m);
+    if (!site || !tbl) { g_sk_n = 0; pthread_mutex_unlock(&g_sk_m); return; }
+    if (g_sk_req[0]) { memcpy(req, g_sk_req, sizeof req); g_sk_req[0] = 0; }
+    pthread_mutex_unlock(&g_sk_m);
+
+    if (req[0]) {
+        const char* force = getenv("PS3RECOMP_COOP_P1_SKIN_FORCE");
+        int st = SKIN_UNKNOWN;
+        const int i = skin_find(site, req);
+        char nm[24]; uint32_t fid;
+        if (i >= 0 && skin_entry(site, (uint32_t)i, nm, sizeof nm, &fid)) {
+            const uint32_t unlock = (uint32_t)i < tbl_n ? rd32(tbl + 16 * (uint32_t)i + 0xC) : 0xFFFFFFFFu;
+            const int open = unlock == 0xFFFFFFFFu || (call(c, 0x00422AA0u, 0xABB170u, unlock, 0) & 0xFF) != 0;
+            if ((uint32_t)i == rd32(site + 0xA8)) st = SKIN_SAME;
+            else if (!open && !(force && force[0] == '1')) st = SKIN_LOCKED;
+            else {
+                if (!open) { const uint32_t at = unlock_flag_addr(c, unlock); if (at && ok(at, 1)) vm_base[at] = 1; }
+                fprintf(stderr, "[coop skin] menu: P1 -> %s (file 0x%X): the game's skin change, the world reloads\n", nm, fid);
+                call(c, 0x00158A3Cu, site, fid, 0);
+                st = SKIN_CHANGING;
+            }
+        } else {
+            fprintf(stderr, "[coop skin] menu: \"%s\" is not in the skin table\n", req);
+        }
+        pthread_mutex_lock(&g_sk_m);
+        g_sk_state = st;
+        pthread_mutex_unlock(&g_sk_m);
+        if (st == SKIN_CHANGING) return;   /* the hero is going away: no snapshot from a dying site */
+    }
+
+    const uint32_t now = ms_now_a();
+    if (now - g_sk_t_snap < 500u && g_sk_n) return;
+    g_sk_t_snap = now;
+    coop_skin_info tmp[8];
+    int n = 0;
+    const uint32_t cnt = tbl_n, cur = rd32(site + 0xA8);
+    for (uint32_t i = 0; i < cnt && n < 8; i++) {
+        char nm[24]; uint32_t fid;
+        if (!skin_entry(site, i, nm, sizeof nm, &fid)) continue;
+        const uint32_t unlock = rd32(tbl + 16 * i + 0xC);
+        memcpy(tmp[n].name, nm, sizeof tmp[n].name);
+        tmp[n].open = unlock == 0xFFFFFFFFu || (call(c, 0x00422AA0u, 0xABB170u, unlock, 0) & 0xFF) != 0;
+        tmp[n].current = i == cur;
+        n++;
+    }
+    pthread_mutex_lock(&g_sk_m);
+    for (int i = 0; i < n; i++) g_sk_list[i] = tmp[i];
+    g_sk_n = n;
+    if (g_sk_state == SKIN_CHANGING)
+        for (int i = 0; i < n; i++)
+            if (tmp[i].current && strstr(tmp[i].name, g_sk_state_name)) g_sk_state = SKIN_IDLE;   /* the new world wears it */
+    pthread_mutex_unlock(&g_sk_m);
+}
+
+int coop_ally_solo_skin(ppu_context* c, uint32_t hero)
+{
+    if (g_state < 0) read_env();
+    if (!g_k1_name[0]) return 1;
+    static int listed;
+    if (!listed) {
+        const uint32_t site = hero_site(hero);
+        if (!site) return 1;
+        uint32_t n = 0;
+        const uint32_t tbl = skin_table(site, &n);
+        if (!tbl) return 1;
+        skin_list(site);
+        /* one line per skin: unlocked in this save or not */
+        for (uint32_t i = 0; i < n; i++) {
+            char nm[24]; uint32_t fid;
+            if (!skin_entry(site, i, nm, sizeof nm, &fid)) continue;
+            const uint32_t unlock = rd32(tbl + 16 * i + 0xC);
+            const int open = unlock == 0xFFFFFFFFu || (call(c, 0x00422AA0u, 0xABB170u, unlock, 0) & 0xFF) != 0;
+            fprintf(stderr, "[skin status] %s %s\n", nm, open ? "open" : "locked");
+        }
+        listed = 1;
+    }
+    /* PS3RECOMP_COOP_P1_SKIN_FORCE=1 (the preview job, on a copy of the saves): set the unlock flag of the asked skin so
+     * the game's own change goes through and the skin can be photographed. */
+    const char* force = getenv("PS3RECOMP_COOP_P1_SKIN_FORCE");
+    if (force && force[0] == '1') {
+        const uint32_t site = hero_site(hero);
+        uint32_t fn = 0;
+        const uint32_t ftbl = site ? skin_table(site, &fn) : 0;
+        const int i = ftbl ? skin_find(site, g_k1_name) : -1;
+        if (i >= 0 && (uint32_t)i < fn) {
+            const uint32_t unlock = rd32(ftbl + 16 * (uint32_t)i + 0xC);
+            const uint32_t at = unlock == 0xFFFFFFFFu ? 0 : unlock_flag_addr(c, unlock);
+            if (at && ok(at, 1)) { vm_base[at] = 1; fprintf(stderr, "[skin status] forced %s open for the preview (flag %u)\n", g_k1_name, unlock); }
+        }
+    }
+    return p1_skin(c, hero);
 }
 
 int coop_ally_ready(struct ppu_context* c, uint32_t hero)

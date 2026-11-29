@@ -13,7 +13,8 @@
  * is run too, and the log says which one reconstructs (the mod's convention
  * must be the better one).
  *
- *   sh run_fsr2_test.sh [fsr2|fsr3]
+ *   sh run_fsr2_test.sh [fsr2|fsr3|fsr4]
+ * FSR_TEST_SIGNS=4 also tries the x sign. FSR 4 needs AMD's DLLs (upscale_fsr4.cpp; SKIP without them).
  */
 #define VK_NO_PROTOTYPES 1
 #include "../upscale_backend.h"
@@ -30,6 +31,7 @@
 static uint32_t RW = 640, RH = 360, DW = 1280, DH = 720;
 
 static PFN_vkGetInstanceProcAddr gipa;
+ups_config g_ups_cfg;   /* upscale_mod.c's, which this test does not link */
 #define G(n) static PFN_##n p##n;
 G(vkCreateInstance) G(vkEnumeratePhysicalDevices) G(vkGetPhysicalDeviceQueueFamilyProperties)
 G(vkGetPhysicalDeviceMemoryProperties) G(vkGetPhysicalDeviceFeatures) G(vkCreateDevice) G(vkGetDeviceProcAddr)
@@ -101,14 +103,19 @@ static void barrier(VkCommandBuffer cb, VkImage im, VkImageLayout from, VkImageL
 int main(int argc, char** argv)
 {
     if (getenv("FSR_TEST_DW")) { DW = (uint32_t)atoi(getenv("FSR_TEST_DW")); DH = (uint32_t)atoi(getenv("FSR_TEST_DH")); RW = DW / 2; RH = DH / 2; }
-    const ups_backend* B = argc > 1 && !strcmp(argv[1], "fsr3") ? &ups_backend_fsr3 : &ups_backend_fsr2;
+    const ups_backend* B = argc > 1 && !strcmp(argv[1], "fsr3") ? &ups_backend_fsr3
+                         : argc > 1 && !strcmp(argv[1], "fsr4") ? &ups_backend_fsr4 : &ups_backend_fsr2;
     printf("%s\n", B->name);
+    g_ups_cfg.method = B == &ups_backend_fsr4 ? UPS_FSR4 : B == &ups_backend_fsr3 ? UPS_FSR3 : UPS_FSR2;
     void* lib = dlopen("libvulkan.so.1", RTLD_NOW);
     if (!lib) { fprintf(stderr, "no libvulkan\n"); return 2; }
     gipa = (PFN_vkGetInstanceProcAddr)dlsym(lib, "vkGetInstanceProcAddr");
     pvkCreateInstance = (PFN_vkCreateInstance)gipa(nullptr, "vkCreateInstance");
     VkApplicationInfo app = { VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr, "fsr2_test", 0, nullptr, 0, VK_API_VERSION_1_0 };
+    const char* iext[16]; uint32_t niext = 0;
+    if (B->instance_setup) B->instance_setup(&app.apiVersion, iext, &niext, 16, gipa);
     VkInstanceCreateInfo ici = {}; ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO; ici.pApplicationInfo = &app;
+    ici.enabledExtensionCount = niext; ici.ppEnabledExtensionNames = iext;
     VkInstance inst;
     if (pvkCreateInstance(&ici, nullptr, &inst)) return 2;
 #define GI(n) p##n = (PFN_##n)gipa(inst, #n);
@@ -130,6 +137,11 @@ int main(int argc, char** argv)
     VkDeviceQueueCreateInfo qci = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, qf, 1, &prio };
     VkDeviceCreateInfo dci = {}; dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     dci.queueCreateInfoCount = 1; dci.pQueueCreateInfos = &qci; dci.pEnabledFeatures = &want;
+    /* As upscale_vk.c ups_vk_device_setup: the backend's extensions and feature chain. */
+    const char* dext[32]; uint32_t ndext = 0; void* pnext = nullptr;
+    if (B->device_setup) B->device_setup(phys, inst, gipa, dext, &ndext, 32);
+    if (B->device_features) B->device_features(phys, inst, gipa, &have, &want, dext, &ndext, 32, &pnext);
+    dci.enabledExtensionCount = ndext; dci.ppEnabledExtensionNames = dext; dci.pNext = pnext;
     if (pvkCreateDevice(phys, &dci, nullptr, &dev)) return 2;
 #define GD(n) p##n = (PFN_##n)pvkGetDeviceProcAddr(dev, #n);
     GD(vkGetDeviceQueue) GD(vkCreateCommandPool) GD(vkAllocateCommandBuffers) GD(vkBeginCommandBuffer)
@@ -157,6 +169,7 @@ int main(int argc, char** argv)
     for (uint32_t i = 0; i < RW * RH; i++) { dp[i] = 0.5f; mp[2 * i] = mp[2 * i + 1] = 0; }
 
     const ups_vk_dev vd = { inst, phys, dev, qf, gipa, pvkGetDeviceProcAddr };
+    { char why[96] = ""; if (B->probe && !B->probe(&vd, why)) { printf("SKIP: %s cannot run here: %s\n", B->name, why); return 0; } }
     /* The reference, and bilinear from one unjittered frame. */
     std::vector<float> ref(DW * DH * 3), bil(DW * DH * 3);
     std::vector<float> lo(RW * RH * 3);
@@ -180,9 +193,13 @@ int main(int argc, char** argv)
     printf("bilinear from one frame: %.2f dB\n", p_bil);
 
     int fails = 0;
-    double results[2] = { 0, 0 };
-    for (int sign = 0; sign < 2; sign++) {
-        const float sy = sign ? -1.0f : 1.0f;
+    /* sign: 0 as the mod hands it, 1 y flipped, 2 x flipped, 3 both. The still picture's output should not move:
+     * the mean |frame - frame before| over the last 16 frames is the shimmer the jitter leaves. */
+    double results[4] = { 0, 0, 0, 0 }, shimmer[4] = { 0, 0, 0, 0 };
+    const int nsign = getenv("FSR_TEST_SIGNS") ? atoi(getenv("FSR_TEST_SIGNS")) : 2;
+    std::vector<uint8_t> prev_out(DW * DH * 4);
+    for (int sign = 0; sign < nsign; sign++) {
+        const float sy = sign & 1 ? -1.0f : 1.0f, sx = sign & 2 ? -1.0f : 1.0f;
         if (B->create(&vd, DW, DH)) { printf("FAIL: context\n"); return 1; }
         const uint32_t phases = ups_jitter_phases(2.0f);
         const uint32_t nf = getenv("FSR_TEST_FRAMES") ? (uint32_t)atoi(getenv("FSR_TEST_FRAMES")) : 48u;
@@ -206,13 +223,13 @@ int main(int argc, char** argv)
             for (ups_img* im : { &color, &depth, &mv }) barrier(cb, im->image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
             ups_dispatch d = {};
             d.cb = cb; d.color = color; d.depth = depth; d.motion = mv; d.output = out;
-            d.render_w = RW; d.render_h = RH; d.jitter_x = jx; d.jitter_y = jy * sy;
+            d.render_w = RW; d.render_h = RH; d.jitter_x = jx * sx; d.jitter_y = jy * sy;
             d.mv_scale_x = (float)RW; d.mv_scale_y = (float)RH;
             d.near_z = 0.1f; d.far_z = 1000.0f; d.fov_y = 1.0f; d.sharpness = 0.0f; d.dt_ms = 16.7f; d.reset = f == 0;
             pvkCmdResetQueryPool(cb, qp, 0, 2); pvkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, qp, 0);
             if (B->dispatch(&d)) { printf("FAIL: dispatch\n"); return 1; }
             pvkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, qp, 1);
-            if (f == nf - 1) {
+            if (f + 17 >= nf) {
                 barrier(cb, out.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
                 VkBufferImageCopy o = {}; o.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }; o.imageExtent = { DW, DH, 1 };
                 pvkCmdCopyImageToBuffer(cb, out.image, VK_IMAGE_LAYOUT_GENERAL, obuf, 1, &o);
@@ -220,6 +237,10 @@ int main(int argc, char** argv)
             pvkEndCommandBuffer(cb);
             VkSubmitInfo si = {}; si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO; si.commandBufferCount = 1; si.pCommandBuffers = &cb;
             if (pvkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE) || pvkQueueWaitIdle(queue)) { printf("FAIL: submit/wait (device lost?)\n"); return 1; }
+            if (f + 17 >= nf) {
+                if (f + 17 > nf) { double sd = 0; for (uint32_t k = 0; k < DW * DH * 4; k++) if (k % 4 != 3) sd += std::abs((int)op[k] - (int)prev_out[k]); shimmer[sign] += sd / (DW * DH * 3.0) / 16.0; }
+                memcpy(prev_out.data(), op, DW * DH * 4);
+            }
             { uint64_t t[2]; if (f >= 8 && !pvkGetQueryPoolResults(dev, qp, 0, 2, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT)) { gpu_ms += (t[1] - t[0]) * tick_ns * 1e-6; gpu_n++; } }
         }
         if (!sign && gpu_n) printf("%s: %.3f ms/frame on the GPU (%u -> %u wide, %d frames)\n", B->name, gpu_ms / gpu_n, RW, DW, gpu_n);
@@ -227,7 +248,9 @@ int main(int argc, char** argv)
         for (uint32_t k = 0; k < DW * DH; k++) for (int c = 0; c < 3; c++) got[k * 3 + c] = op[k * 4 + c] / 255.0f;
         double mean = 0; for (float v : got) mean += v; mean /= got.size();
         results[sign] = psnr(got);
-        printf("%s, %u frames, jitter y %s: %.2f dB (mean %.3f)\n", B->name, nf, sign ? "flipped" : "as the mod hands it", results[sign], mean);
+        static const char* const sname[4] = { "as the mod hands it", "y flipped", "x flipped", "x and y flipped" };
+        printf("%s, %u frames, jitter %s: %.2f dB (mean %.3f), shimmer %.3f (0..255, mean |frame - frame before|, last 16)\n",
+               B->name, nf, sname[sign], results[sign], mean, shimmer[sign]);
         if (!(mean > 0.2 && mean < 0.8)) { printf("FAIL: output is not the picture\n"); fails++; }
         if (sign == 0) {   /* a look at it */
             FILE* fo = fopen(getenv("FSR2_TEST_PPM") ? getenv("FSR2_TEST_PPM") : "/dev/null", "wb");
@@ -237,7 +260,7 @@ int main(int argc, char** argv)
         B->destroy();
     }
     if (!(results[0] > p_bil + 0.5)) { printf("FAIL: %s is not better than bilinear\n", B->name); fails++; }
-    if (!(results[0] >= results[1])) { printf("FAIL: the flipped jitter reconstructs better: the mod's sign is wrong\n"); fails++; }
+    for (int k = 1; k < nsign; k++) if (!(results[0] >= results[k])) { printf("FAIL: the flipped jitter reconstructs better: the mod's sign is wrong\n"); fails++; }
     printf("%s\n", fails ? "FAILED" : "all passed");
     return fails ? 1 : 0;
 }

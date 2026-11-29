@@ -4,6 +4,10 @@ The port loads player mods from the `mods/` folder next to `disc/` (or the folde
 in `PS3_MODS_DIR`). Turn them on or off in the **Mods** tab of the launcher or of
 the in-game menu (F1). They take effect the next time the game opens.
 
+**Making mods** (textures, shaders, data patches, packaging with `work/tools/modkit.py`): [MODDING.md](MODDING.md).
+A mod folder can also carry `textures/`, `shaders/` and `patches/` next to `files/`; they are switched on and ordered
+with the mod, and the tab reports clashes between enabled mods.
+
 Two kinds of folder live in `mods/`: the older whole-file overlay below, and
 the community's Mod Manager format ([further down](#community-mods-the-infamous-mod-managers-format)),
 recognised by a `mod.json`.
@@ -67,6 +71,7 @@ mod's settings (`port_mod_opt`, `port_mod_opt_set` in `port/settings.h`).
 | Co-op | `INFAMOUS_COOP` (off) | `[mods] coop_characters` for the skins and allies | docs/coop/ |
 | Remaster | `INFAMOUS_MOD_REMASTER` (on) | `[mods] remaster` (1 when absent) | docs/REMASTER.md |
 | Temporal upscaler | `INFAMOUS_MOD_UPSCALE` (off) | `[mods] upscale` (0 when absent) | docs/UPSCALERS.md |
+| Skip cutscenes | `INFAMOUS_MOD_SKIPCUT` (on) | `[mods] skipcut` (1 when absent) | [below](#skip-cutscenes) |
 
 ### Remaster
 
@@ -102,6 +107,50 @@ docs/UPSCALERS.md. CMake `INFAMOUS_MOD_UPSCALE` (off), switch `[mods] upscale`
 the present chain is the base port's (FSR 1, SMAA...). The renderer's hook
 points are in the toolkit (`libs/video/rsx_upscale_hooks.h`); the mod's sources
 are `work/port/mods/upscale/`.
+
+### Skip cutscenes
+
+Skips the game's videos and cutscenes through the game's own ways of ending
+them, so the scripts go on as after watching to the end
+(rpi/skip-cutscenes/REQUEST.md has the investigation):
+
+- **Videos** (the comic-style Bink videos, `movies/cutscene/v_*.bik`): hold
+  START (pad Start/Options, keyboard Enter) for a second. A hint with a
+  progress bar sits in the bottom right corner while a video plays. The mod
+  asks the game's movie player to abort, which leaves through the same exit
+  as the end of the file. The game lets a video end this way only after its
+  first 2.8 s.
+- **Real-time cutscenes** (drawn by the engine, such as the pier after a new
+  game): START opens the pause menu, then **PULAR VÍDEO**. That entry is the
+  game's own. The game hides it through the prologue of a new game; the mod
+  keeps it on everywhere.
+- **Boot logo video** (`splash_*.bik`): not played. The file layer reports it
+  as missing (`PS3RECOMP_TEST_SKIP_MOVIES=splash_`), and the game goes on
+  without it.
+
+```ini
+[mods]
+skipcut = 1           ; the switch (takes effect at once from the Mods tab)
+
+[mod.skipcut]
+pause_entry = 1       ; "Pular vídeo" in the pause menu of every cutscene (at once)
+hold_videos = 1       ; hold START to end a video (at once)
+hold_ms = 1000        ; how long, 300-3000 (at once)
+boot_logos = 1        ; no boot logo video (next start)
+```
+
+The "cutscenes may be skipped" switch is a byte in the player data the game
+saves (`0xA008A3`). A save made with the mod on keeps it set, as every save
+made after the prologue already does, so the pause entry stays there in that
+save even with the mod off. Off, the mod writes nothing to the game's memory.
+The mod's sources are `work/port/mods/skipcut/`; it builds on Linux and
+Windows (one worker thread, no platform calls).
+
+*Pular cutscenes (pt-BR):* segure START (Start/Options no controle, Enter no
+teclado) por 1 s para pular um vídeo; numa cutscene em tempo real, START e
+**PULAR VÍDEO** no menu de pausa do próprio jogo, que o mod deixa disponível
+também no prólogo. O vídeo de logos da abertura não toca. Tudo isso fica na
+aba Mods (launcher e F1) e em `[mod.skipcut]`.
 
 ## Community mods: the inFAMOUS Mod Manager's format
 
@@ -208,6 +257,15 @@ so ("Reinicie o jogo para aplicar: mods").
 
 ## The port's own mods in the tab
 
+Every card has a cover on its left. A community mod's is the first of
+`cover.png`, `preview.png`, `thumbnail.png`, `icon.png` in its folder; a
+built-in mod's is `user/covers/<id>.png` (`coop`, `chars`, `upscale`,
+`remaster`, `skipcut`), a print of your own if you like. Any size: it is
+cropped to 16:9. Without one, the card draws a cover in the mod's colour with
+its initials. The pictures are read once per start, up to 16
+(`work/port/ui_covers.h`): a mod installed while the game runs shows the drawn
+cover until the next start.
+
 The top of the Mods tab has one header per built-in mod, with its state in the
 title (`ligado`, `desligado`, `fora do build`) and its main options inside, read
 from and saved to `user/settings.ini`:
@@ -218,31 +276,66 @@ from and saved to `user/settings.ini`:
 | Co-op: characters and skins | `[mods] coop_characters` | `[coop] p2_char`, `p2_skin`, `p1_skin`, `p2_powers` | the next start |
 | Temporal upscaler | `[mods] upscale` | `[mod.upscale] method`, `quality` and the rest | the next start |
 | Remaster | `[mods] remaster` | the keys of `[mod.remaster]` | the next start |
+| Pular cutscenes | `[mods] skipcut` | `[mod.skipcut] pause_entry`, `hold_videos`, `hold_ms`, `boot_logos` | at once; `boot_logos` the next start |
 
 `[mods] coop = 0` hides what leads to the co-op mod (the start screen's JOGAR
 ONLINE, the F1 Online tab, the Wi-Fi icon and panel) while no session runs. A mod
 that is not in the build shows "fora do build" with how to build it: co-op and
 characters need `-DINFAMOUS_COOP=ON` (`scripts/build.sh --coop`), the upscaler
-`-DINFAMOUS_MOD_UPSCALE=ON`, the remaster `-DINFAMOUS_MOD_REMASTER=ON`.
+`-DINFAMOUS_MOD_UPSCALE=ON`, the remaster `-DINFAMOUS_MOD_REMASTER=ON`, the skip-cutscenes mod
+`-DINFAMOUS_MOD_SKIPCUT=ON`.
+
+## Creator kit
+
+One folder carries everything (docs/MODDING.md has the guide):
+
+| Folder | What | Loader | Order |
+|---|---|---|---|
+| `textures/` | `<16 hex>[_..].png\|.dds` replaces a texture by hash | toolkit `rsx_remaster_texpack.c`, `PS3RECOMP_TEXPACK_DIR=<dir>\|<dir>...` (up to 32, first wins) | `user/texpack`, then enabled mods last to first |
+| `shaders/` | `vs_\|ps_<16 hex>.hlsl\|.patch` | toolkit `rsx_remaster_shader.c`, `PS3RECOMP_SHADER_MODS=<dir>\|...` (up to 32, first wins) | `user/shaders`, enabled mods last to first, then the remaster's own folder |
+| `patches/*.ini` | data patches (be8..bef64, bytes, `expect` guards) | `work/port/modpatch.cpp`, applied by a port thread through `vm_base` | load order, later writes last |
+| `files/` | loose files mirroring USRDIR; a `mod.json` mod without `modular.json` serves them too | `PS3_MODS` (composed in `modfmt::export_env`) | last enabled wins |
+
+`modfmt::export_env` (called by `main()` after `port_settings_export`) composes these environment variables from
+the enabled mods, so neither the remaster mod nor `settings.cpp` changed. A mod's textures and shaders are
+found in its own folder and in the folders of its chosen options (patches only in the mod's own `patches/`).
+`main()` calls `modpatch::on_elf_loaded` right after `ppu_load_elf`: it reads the ELF's segment table, refuses
+writes into the executable segment (the code is recompiled ahead of time, so they would do nothing) and outside main
+memory, checks the `expect` guards and applies; patches run once at load, once after a delay, or every ~16 ms.
+Log: `[mods] <mod>: N texture(s)...`, `[modpatch] <mod>/<id>: applied ... (was ..)`, `... still holds ... after 10 s`.
+
+**Clashes.** `modfmt::conflicts` finds two enabled mods that change the same loose file, `.xpps`, texture hash,
+shader, Manager texture-patch offset, `xpps_patches` byte range or data patch bytes; the Mods tab lists them at
+the top (both mods and the winner: the last in the list) and the log has `[mods] clash: ...`.
 
 ## Tests
 
-- `work/port/tests/modfmt_test.cpp`: mod.json and modular.json, default and saved
-  picks, the folders applied, every zip refusal on crafted zips, install,
-  replace and uninstall, the environment handed to the file layer. Build and run:
-  `c++ -std=c++17 -I work/port work/port/modfmt.cpp work/port/settings.cpp work/port/tests/modfmt_test.cpp -lz -o /tmp/mt && /tmp/mt`
+- `work/port/tests/modfmt_test.cpp`: mod.json and modular.json, default and saved picks, the folders applied, every zip
+  refusal on crafted zips, install, replace and uninstall, the environment handed to the file layer; the creator
+  kit: the loaders' name rules, the Manager's patch names, folder composition for the texture and shader loaders,
+  every kind of clash, patch toggles, the kit's zip extensions. Build and run:
+  `c++ -std=c++17 -I work/port work/port/modfmt.cpp work/port/modpatch.cpp work/port/settings.cpp work/port/tests/modfmt_test.cpp -lz -o /tmp/mt && /tmp/mt`
   (also `modfmt_test` in `work/port/liftless/`).
+- `work/port/tests/modpatch_test.cpp`: the patch text (every write type, apply modes, 20 kinds of error that refuse a
+  patch), the segment rule against BCUS98125 01.00's table (and the real ELF with `PS3_TEST_ELF=work/EBOOT.elf`),
+  guards and byte order against a fake memory, the toggles. `c++ -std=c++17 -I work/port work/port/modpatch.cpp work/port/settings.cpp work/port/tests/modpatch_test.cpp -o /tmp/mpt && /tmp/mpt`.
+- `work/tests/modkit_test.py`: `work/tools/modkit.py`'s copies of the port's rules against the C++ ones
+  (`tests/modkit_parity.cpp`, built on the fly), validate/new/pack on real folders, and the Mods tab's zip check
+  on a packed mod.
 - `runtime/ppu/tests/test_modfmt.cpp` (toolkit): the name rules, a synthetic
-  `PACK` file with a texture patch, a chunk patch and a packed-file replacement,
-  the refusal of a texture made for another version, and the TOC hiding of a
-  synthetic PSARC. `c++ -std=c++20 -I runtime test_modfmt.cpp -lz`.
-- `work/tests/modfmt_game.sh [shot]`: one game start with a mod made from the
-  game's own Cole file (kept in `/tmp`, never committed), checking the build, the
-  hidden TOC entry and the served file in the log.
+  `PACK` file with a texture patch, a chunk patch and a packed-file replacement, the refusal of a texture made for
+  another version, and the TOC hiding of a synthetic PSARC. `c++ -std=c++20 -I runtime test_modfmt.cpp -lz`.
+- `work/tests/modfmt_game.sh [shot]`: one game start with a mod made from the game's own Cole file (kept in `/tmp`,
+  never committed), checking the build, the hidden TOC entry and the served file in the log.
+- `work/tests/modsdk_game.sh`: two game starts (`flock /tmp/infamous-run.lock work/tests/modsdk_game.sh`): a texture
+  dump, then two mods made with `modkit.py new` (a real texture by hash, a data patch, a clash, a refused code-segment
+  patch); the log must show the texture loaded from the winning mod, the patch applied and held, the refusal and the clash.
 
 ## Not yet
 
-- A clash between two mods is not refused as the Manager does: the later wins.
+- A clash between two mods is reported, not refused as the Manager does: both load and the later wins.
 - Per-option preview pictures and the Manager's "Unlocker" are not part of this.
-- Code patches: the game's code is recompiled ahead of time, so patches to its
-  machine code do not apply; data patches would need their own mechanism.
+- Code patches: the game's code is recompiled ahead of time, so patches to its machine code do not apply; data
+  patches (`patches/*.ini`) are the mechanism for values.
+- Data patches are not toggled live (they follow the other options: the next start) and are read from the mod's own
+  `patches/`, not from an option's folder.

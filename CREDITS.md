@@ -18,6 +18,12 @@
   (MIT): the shader sources of the present chain's FSR 1 and SMAA passes,
   kept unmodified with their licences in the toolkit patch
   (`libs/video/vulkan/fsr1/`, `libs/video/vulkan/smaa/`).
+- **[ffx-vk-linux](https://github.com/DuIslingr/ffx-vk-linux)** (MIT, DuIslingr) and **AMD
+  FidelityFX FSR SDK 2.4** (AMD, MIT): FSR 4 (`mods/upscale/upscale_fsr4.cpp`). The SDK's public API
+  headers are kept unmodified with AMD's notice in `work/port/mods/upscale/third_party/ffx_api/`; AMD's
+  signed DLLs (`amd_fidelityfx_loader_vk.dll`, `amd_fidelityfx_upscaler_vk.dll`, listed as MIT in the
+  SDK's `license.md`) and, on Linux, the ffx-vk-linux bridge that runs them in-process are loaded at run
+  time from files the user supplies; none of them is in the repository.
 - **[Dear ImGui](https://github.com/ocornut/imgui)** (MIT): the launcher and the
   in-game menu. `scripts/setup.sh` fetches it at a fixed tag.
 - **[SamiEnazi/infamous2-port](https://github.com/SamiEnazi/infamous2-port)**
@@ -26,6 +32,10 @@
   of their fix for the black spots on faces in cutscenes on AMD GPUs, v0.5.5 and
   v0.5.6 (commits `edf88ee`, `59301c2`), adapted in
   `libs/video/rsx_fp_decompiler.c` (patch `work/patches/ps3recomp.patch`).
+  Their one-click Setup (v0.6.x: pick the game's folder, `.iso` or `.pkg`,
+  fetch what is missing, build, play) was also the reference for the *flow* of
+  `tools/setup/`; that code is written anew (C++ with SDL2 and Dear ImGui, no
+  line of their PowerShell, C# or Python is copied).
   Their licence:
 
 ```

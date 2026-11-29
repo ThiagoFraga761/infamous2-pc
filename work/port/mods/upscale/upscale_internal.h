@@ -55,8 +55,9 @@ typedef struct ups_frame {
 void ups_frame_push(const ups_frame* f);
 int  ups_frame_pop(ups_frame* f);
 
-/* Vulkan side -> drain side: the size the frame is drawn at, for the jitter's NDC. */
-void ups_set_render_size(uint32_t w, uint32_t h);
+/* Vulkan side -> drain side: the size the frame is drawn at, for the jitter's NDC, and the size
+ * the upscaler makes of it, for the jitter's phase count (0, 0: not upscaled, no jitter). */
+void ups_set_render_size(uint32_t w, uint32_t h, uint32_t dw, uint32_t dh);
 
 /* upscale_vk.c */
 void ups_vk_frame(void);

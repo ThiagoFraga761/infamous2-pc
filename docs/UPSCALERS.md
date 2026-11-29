@@ -21,7 +21,7 @@ Estado em 15/11/2026 (FSR 3.1 e A/B refeito) — o que está **medido** e o que 
 | DLSS | compila com os headers do NGX (`-DUPS_HAVE_DLSS`); não roda nesta máquina (AMD): a sonda diz “not an NVIDIA GPU” |
 | XeSS | compila com os headers do XeSS SDK (`-DUPS_HAVE_XESS`); a Intel só distribui `libxess.dll` (Windows): no Linux a sonda diz que a biblioteca não existe |
 | FSR 3.1 | **medido** offline e no jogo (ver “FSR 3.1”): SDK 1.1.4 vendorizado (MIT), método `fsr3` |
-| FSR 4 | **NO-GO** (ver “FSR 4”): sem caminho nativo oficial; `fsr4` aparece na lista como indisponível e cai no FSR 3.1 |
+| FSR 4 | **medido no jogo** (ver “FSR 4”): 4.1.2 das DLLs do FSR SDK 2.4 (MIT), no Linux pela ponte `ffx-vk-linux`, no Windows direto; sem as DLLs, ou fora de uma GPU AMD, cai no FSR 3.1 |
 
 ## Ligar
 
@@ -32,17 +32,20 @@ Estado em 15/11/2026 (FSR 3.1 e A/B refeito) — o que está **medido** e o que 
 upscale = 1
 
 [mod.upscale]
-method = fsr2          ; fsr2, fsr3, fsr4 (indisponível, cai no fsr3), dlss, xess
+method = fsr2          ; fsr2, fsr3, fsr4 (precisa das DLLs da AMD, abaixo; senão cai no fsr3), dlss, xess
 quality = quality      ; native (1x), quality (1.5x), balanced (1.7x), performance (2x), ultra_performance (3x)
 sharpness = 50         ; 0..100 (RCAS do FSR 2 / sharpness do DLSS)
 mv_debug = 0           ; 0 off, 1 vetores, 2 erro de reprojeção, 3 profundidade, 4 máscara do HUD
 jitter = 1             ; 0 tira o jitter (A/B)
+fsr4_model = auto      ; auto (o da AMD para a placa) ou lite (FSR 4 Lite; só pela ponte do Linux)
+fsr4_dir =             ; pasta com as DLLs da AMD, se não for <jogo>/fsr4
 ```
 
 Ou na aba **Mods** do launcher / menu (F1), bloco “Upscaler temporal (mod)”.
 Vale na próxima vez que o jogo abre. O build precisa de
-`-DINFAMOUS_MOD_UPSCALE=ON` (desligado por padrão; Vulkan apenas — no macOS/Metal
-o mod não entra).
+`-DINFAMOUS_MOD_UPSCALE=ON` (ligado por padrão no CMake e nos dois scripts de build, Linux e
+Windows; sem `[mods] upscale = 1` não custa nada em tempo de execução; Vulkan apenas — no
+macOS/Metal o mod não entra).
 
 A qualidade escolhe a **resolução de render**: altura da janela ÷ fator, via
 `PS3RECOMP_RES_SCALE_Y` (eixo fracionário do `rsx_res_axis.h`, múltiplo de
@@ -57,6 +60,12 @@ Se `PS3RECOMP_RES_SCALE_X/_Y` já estiverem no ambiente, o preset não mexe.
 | `PS3RECOMP_MOD_UPSCALE=1` | instala os hooks do renderer (sem isso, nada do mod roda) |
 | `PS3RECOMP_TU=fsr2\|fsr3\|fsr4\|dlss\|xess\|none` | upscaler; `none` só faz sentido com o debug; o que não roda cai em FSR 3.1, depois FSR 2.2 |
 | `PS3RECOMP_TU_REACTIVE=0` | sem máscara reativa do HUD (A/B) |
+| `PS3RECOMP_FSR4_DIR=<pasta>` | onde estão `amd_fidelityfx_loader_vk.dll` e `amd_fidelityfx_upscaler_vk.dll` (padrão: `<pasta do exe>/fsr4`, depois a do exe, depois `work/build-deps/amd-fsr-sdk-2.4.0`) |
+| `PS3RECOMP_FFXVK_LIB=<arquivo>` | Linux: a ponte `libffx_vk_linux.so` (padrão: ao lado do exe, depois `work/build-deps/ffx-vk-linux-src/build`) |
+| `PS3RECOMP_TU_FSR4_MODEL=auto\|lite` | modelo do FSR 4: o da AMD para a placa, ou FSR 4 Lite (só Linux/ponte) |
+| `PS3RECOMP_FSR4_COLOR=srgb\|linear` | como o FSR 4 trata a cor de entrada (padrão `srgb`: o quadro do jogo é LDR com gama) |
+| `PS3RECOMP_FSR4_AE=1` / `_CHECK=1` | exposição automática / debug checking da AMD |
+| `PS3RECOMP_FSR4_DCC_STORES_OFF=1` | RADV: `radv_disable_dcc_stores=true` só nesta execução (o Mesa lê no `vkCreateInstance`); desligado por padrão |
 | `PS3RECOMP_TU_FSR3_CHECK=1` / `_FSR3_DEBUG=1` | debug checking do SDK / visão de depuração do FSR 3.1 na saída |
 | `PS3RECOMP_TU_QUALITY=<preset>\|<fator>\|custom` | fator saída/render (`custom`: não mexe na escala) |
 | `PS3RECOMP_TU_OUTPUT_H=<linhas>` | altura da janela para o preset (o settings preenche) |
@@ -388,31 +397,142 @@ muda de corrida para corrida e o giro cai em lugares diferentes, então só dá
 para olhar rastro/duplicação, não comparar detalhe). Sem rastro visível no
 FSR 2 nem no FSR 3.1; o FSR 1 serrilha como antes.
 
-**FSR 4: NO-GO.** (a) A AMD só publica o FSR 4 para Vulkan como DLLs Windows
-assinadas (`amd_fidelityfx_loader_vk.dll`, `amd_fidelityfx_upscaler_vk.dll`,
-FSR SDK 2.4 de 28/10/2026, upscaler 4.1.2), pensadas para o driver da AMD no
-Windows; não existe `.so` nem biblioteca Linux nativa que um programa Vulkan
-carregue como carrega o NGX. (b) “FSR 4.1” é real: SDK 2.2 (4.1, só RX 9000),
-2.3 (4.1.1, RX 7000), 2.4 (4.1.2, modelo FP8 na RX 9000, INT8 nas RX 6000/7000).
-(c) Nesta máquina o único runtime é o `amdxcffx64.dll` (PE do Windows) dentro das
-pastas do Proton (`Proton - Experimental/contrib`, `Proton Hotfix/contrib`, vários
-`compatdata/*/pfx/.../system32`); o Proton o carrega para jogos DX12 via
-vkd3d-proton. (d) O RADV 26.2.5 anuncia `VK_KHR_cooperative_matrix`,
-`VK_EXT_shader_float8` (`shaderFloat8CooperativeMatrix = true`),
-`VK_KHR_shader_bfloat16`, `VK_NV_cooperative_matrix2`: o hardware e o driver
-serviriam, mas rodar o modelo exigiria reimplementar o runtime com os pesos da
-AMD (é o que projetos da comunidade como `Astyyyyy/fsr4-vk` e
-`SemiRealProductions/FSR4-Vulkan-Bridge` fazem, com a licença binária da AMD
-que proíbe engenharia reversa). Carregar um `.so` desses ou copiar a DLL/pesos
-para o repositório está fora. `upscale_fsr4.c` fica como método que **responde
-“indisponível”** (“a AMD não publica FSR 4 para Linux nativo; só via Proton”) e
-cai no FSR 3.1; nada da AMD é carregado nem vai para o repositório. Reavaliar se
-a AMD publicar uma biblioteca Linux.
+### FSR 4
+
+**FSR 4 4.1.2 roda** (Linux e Windows). O que mudou desde o NO-GO de 15/11:
+(a) o `license.md` do FSR SDK 2.4 lista as DLLs assinadas
+(`amd_fidelityfx_loader_vk.dll`, `amd_fidelityfx_upscaler_vk.dll`) entre os arquivos
+sob **MIT**, não sob a licença binária que proibia engenharia reversa; podem ser
+redistribuídas com o aviso. (b) No Linux há uma ponte MIT,
+[ffx-vk-linux](https://github.com/DuIslingr/ffx-vk-linux), um carregador de PE
+pequeno que roda essas DLLs **dentro do processo, sem Wine e sem extrair nada**, no
+`VkDevice` do próprio jogo, e exporta a API do FidelityFX (`ffxCreateContext`,
+`ffxQuery`, `ffxDispatch`...). As DLLs sozinhas já trazem o FSR 4 (rede INT8 completa
+e o FSR 4 Lite); o `amdvkffx64.dll` do driver do Windows é opcional.
+
+Como está ligado (`mods/upscale/upscale_fsr4.cpp`):
+
+- **Nada da AMD fica no repositório nem no binário.** Só os cabeçalhos da API do SDK 2.4
+  (`third_party/ffx_api/`, MIT, não editados). As DLLs e a ponte vão ao lado do jogo
+  (ou em `work/build-deps/`, ignorado pelo git).
+- **Linux:** `dlopen("libffx_vk_linux.so")` (ao lado do exe, `PS3RECOMP_FFXVK_LIB`, ou
+  `work/build-deps/ffx-vk-linux-src/build`), `ffxvkLoad(<pasta das DLLs>)` e as funções
+  `ffx*` por `dlsym`. **Windows:** `LoadLibrary("amd_fidelityfx_loader_vk.dll")` e
+  `GetProcAddress` dos mesmos `ffx*`. Pasta das DLLs: `PS3RECOMP_FSR4_DIR`, `<jogo>/fsr4`,
+  a do exe, `work/build-deps/amd-fsr-sdk-2.4.0`.
+- **Versão pedida explicitamente:** `ffxQuery(GET_VERSIONS)` lista os provedores
+  (aqui: `4.1.2`, `3.1.6`, `2.3.4`), o mod escolhe o 4.x mais novo, cria o contexto com
+  `ffxOverrideVersion` + a descrição de versão do SDK 2.4 e confere com
+  `GET_PROVIDER_VERSION` que o contexto é mesmo o 4.x. Sem 4.x (placa não AMD, DLL sem ele,
+  Vulkan < 1.3) a sonda diz o motivo e o mod cai no FSR 3.1, como qualquer método que não roda.
+- **Entradas iguais às do FSR 3.1:** cor no tamanho de render, profundidade 0..1 não
+  invertida, vetores em UV sem o jitter, máscara reativa, jitter, delta de tempo, near/far/fov,
+  reset em corte; a cor é LDR com gama (`NON_LINEAR_COLORSPACE` + `NON_LINEAR_COLOR_SRGB`).
+  O contexto é recriado quando o tamanho de render muda e destruído no fim.
+- **Dispositivo Vulkan:** o FSR 4 pede Vulkan 1.3 e as features 1.1/1.2/1.3 (float16/int8,
+  dot product inteiro, subgroup size control...), `VK_KHR_compute_shader_derivatives` e
+  `VK_AMD_device_coherent_memory` onde existem. Com o método `fsr4` e uma GPU AMD, o mod sobe a API
+  da instância para 1.3 e liga isso no `vkCreateDevice` (gancho novo `pnext` em
+  `rsx_ups_vk_setup`, `libs/video/rsx_upscale_hooks.h`); com outro método nada muda.
+- `radv_disable_dcc_stores` **não** é global: `PS3RECOMP_FSR4_DCC_STORES_OFF=1` o define só para o
+  processo, antes de criar a instância.
+
+**Medido (Linux, RX 9070 XT, RADV / Mesa 26.2.5, 26/11/2026)**, jogo real,
+save de teste, janela 3440×1440, Qualidade (2294×961 → 3440×1440), 230 s, `work/tests/upscale_ab.sh`:
+
+| | FSR 3.1 | FSR 4.1.2 | FSR 4.1.2 Lite | FSR 4.1.2 + `DCC_STORES_OFF` |
+|---|---|---|---|---|
+| GPU do mod por quadro (`PS3RECOMP_VK_GPUPROF=1`, inclui vetores e HUD) | 0,62 ms | 1,14–1,17 ms | 1,19 ms | 1,01 ms |
+| fps médio estável | 95,1 | 95,1 | 89,3 | 88,0 |
+
+O quadro é limitado pela CPU (a GPU sobra), então o fps não separa os dois: o custo do
+FSR 4 aparece em milissegundos de GPU (+0,5 ms sobre o FSR 3.1 no 3440×1440 de Qualidade). O
+Lite não foi mais barato nesta placa (RDNA 4 já roda o modelo cheio). `DCC_STORES_OFF` tira ~0,13 ms
+da GPU, mas o fps não mudou além do ruído; fica desligado por padrão.
+Log do que roda: `[upscale] fsr4: provider 4.1.2 (f5a5ca1e01001002) context for 2294x961 -> 3440x1440`,
+`fsr4: 4.1.2 dispatched N frames`, e nenhuma mensagem de erro do Vulkan nem da AMD em 230 s.
+
+Imagem: `docs/screenshots/upscalers/ab5_fsr3_top_fsr4_bottom_3440x1440.jpg` (recorte 2×, o
+Cole parado/andando; o jogo não é determinístico: a pose muda) e
+`fsr4_full_3440x1440.jpg`. O FSR 4 tem mais detalhe no chão, nas árvores e na mochila e sem rastro
+visível no personagem em movimento; o FSR 3.1 fica mais mole.
+
+**Windows (ROG Xbox Ally X, Radeon 890M, bateria, 1080p, `bench.ps1` 720p → 1080p, 26/11/2026):**
+as DLLs da AMD carregam (`dist/fsr4/`) e o FSR 4.1.2 roda. GPU do mod por quadro e fps do mundo
+(PS3_PROF_MAIN=1 ligado no bench, então os fps são menores que jogando):
+
+| | cadeia FSR 1 (mod desligado) | FSR 3.1 (Performance) | FSR 4.1.2 (Performance) |
+|---|---|---|---|
+| GPU do upscaler por quadro | 0,86 ms (cadeia de pós) | 4,4–4,5 ms | 13,4–14,9 ms (igual em Qualidade/Equilibrado/Performance) |
+| fps do mundo, parado / correndo | 62–66 / 51–59 | 53–57 / 50–57 | 42–49 / 39–51 |
+
+O FSR 4 custa ~3x o FSR 3.1 na 890M e perde ~10 fps. **Recomendação para handheld integrado (Ally):
+deixar o mod desligado (cadeia FSR 1, o padrão da plataforma: `[mods] upscale` começa em 0)**; quem quiser
+mais qualidade liga o mod na aba Mods e usa `fsr3` (4,4 ms), `fsr4` só se aguentar ~45 fps. Não há regra
+por GPU no código: o padrão já é "mod desligado" em toda plataforma.
+
+**FSR 4 Lite no Windows não dá para escolher.** A DLL da AMD decide o modelo pela família da GPU que o
+kernel informa (`D3DKMTQueryAdapterInfo`); na 890M a resposta real já traz a família zerada nos
+offsets que a ponte Linux usa (+48/+52), então forjar a família (testado: 150, 145, 143 por um stub do
+`GetProcAddress` da DLL) não mudou nada: 13,6–14,9 ms em todos. Por isso `PS3RECOMP_TU_FSR4_MODEL`
+vale só no Linux (ponte) e o combo "Modelo do FSR 4" some da aba Mods no Windows.
+
+**VC++ runtime.** As DLLs da AMD importam `MSVCP140`, `VCRUNTIME140` e `VCRUNTIME140_1` (o resto é UCRT do
+Windows 10+). `scripts/build-windows.sh` copia as três para `dist/fsr4/` quando existem em
+`work/build-deps/vcrt/` (copiadas uma vez do System32 de um Windows 11, assinadas pela Microsoft; o
+Redistributable permite a distribuição app-local). O mod carrega as DLLs com
+`LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR`, então a pasta `fsr4/` vem antes do sistema: verificado no Ally, com o
+Redistributable instalado, que as três DLLs carregadas são as de `C:\infamous2\fsr4\`. Sem
+`work/build-deps/vcrt/` o kit precisa do Redistributable (o aviso "falta o VC++ Redistributable x64" segue).
+
+**Primeiro start de um .exe novo demora ~20 s.** Medido: o .exe recém-copiado (265 MB) levou 21,9 s para
+iniciar e sair (`--help`), a segunda vez 0,09 s; ler o arquivo inteiro leva ~1 s, então não é leitura de
+disco. O Defender (proteção em tempo real e proteção na nuvem ligadas, sem exclusões) consulta a nuvem
+na primeira execução (evento 2010 "used cloud protection" no log do Defender). Nenhuma configuração do
+Defender foi mudada; `bench.ps1` agora espera o processo aparecer (até 150 s) antes de contar "morreu".
+
+**Imagem (Ally, 1080p, câmera parada vs. girando, `work/shots/`).** Sem PS3_PROF_MAIN, câmera parada: a
+diferença média entre quadros seguidos (250 ms) é 0,7–1,1 (escala 0–255) em FSR 1, FSR 3.1 (Qualidade e
+Performance) e FSR 4 (Qualidade): o mesmo piso de ruído da cena (folhagem, vagalumes); sem tremida do
+jitter. Girando a câmera, FSR 3.1/4 não deixam rastro nem dobra visível. A tremida que o usuário viu
+durante o bench vem do próprio bench (`PS3_PROF_MAIN=1` suspende a thread principal 1000x/s e o pad corre em
+círculos), não do jitter. Corrigido um caso real: se o quadro era jitterado mas a cadeia de pós não chamava o
+upscaler (janela menor que a imagem, por exemplo, depois de ter rodado), o jitter continuava ligado e a
+imagem tremia sem nada para resolvê-la; agora `ups_vk_frame` zera o tamanho de render quando o quadro
+anterior ficou sem upscaler. O caso "janela subiu 1280x720 e o upscaler nunca rodou" não reproduziu no
+Ally (várias aberturas, sempre 1920x1080); com a janela menor que a imagem (`RES_SCALE_Y` forçado 1,5 e
+janela 720p) o mod fica parado sem jitter (`0 jittered draws a frame`), como esperado.
+
 Fontes: [FSR SDK 2.4](https://gpuopen.com/learn/amd-fsr-sdk-2-4-rx-6000-ryzen-apus/),
-[SDK 2.2](https://videocardz.com/newz/amd-releases-fsr-sdk-2-2-with-fsr-upscaling-4-1-and-fsr-ray-regeneration-1-1),
-[fsr4-vk](https://github.com/Astyyyyy/fsr4-vk),
-[FSR4-Vulkan-Bridge](https://github.com/SemiRealProductions/FSR4-Vulkan-Bridge),
-[issue MHGURecomp #141](https://github.com/morerokk/MHGURecomp/issues/141).
+[ffx-vk-linux](https://github.com/DuIslingr/ffx-vk-linux) (MIT).
+
+### Tremor do FSR 4 (29/11/2026)
+
+O FSR 4 treme onde o FSR 2/3 só amolece: **conteúdo que chega com um jitter diferente do informado**.
+Medido offline (`tests/run_fsr2_test.sh fsr4`, imagem parada, shimmer = média |quadro − anterior| da
+saída, 0..255): jitter certo 0,43; y invertido 7,2; x invertido 27,5 — no FSR 2 e no FSR 3.1 os mesmos
+erros dão 0,4–1,2. O sinal do mod está certo nos três.
+
+No jogo, por quadro: ~2300 draws na profundidade da cena, ~1860 com jitter; ficam de fora ~340 draws em
+4+ render targets e ~148 passes que testam profundidade sem escrever e leem um alvo (passes de luz: leem
+os alvos já com jitter no próprio pixel; com jitter neles os rostos das cutscenes ficavam com manchas
+pretas, #3). O que estava errado: os ~105 draws do **display buffer** depois da cena (3D transparente
+desenhado direto ali, HUD, minimapa) nunca tinham jitter, mas a imagem toda vai ao upscaler como se
+tivesse. Agora os que não leem render target recebem o jitter (o composite não). O número de fases do
+Halton sai da escala real (maior eixo saída/render), não do preset — com a imagem esticada (`stretch`)
+as linhas crescem mais que o fator.
+
+Parado, 3440×1440 Equilibrado, o FSR 4 fica na faixa do FSR 3 e perto do "sem jitter"
+(`work/tests/upscale_shake.sh`: diferença em bordas 3,7–4,6 × 2,8–3,7 sem jitter; deslocamento global
+< 0,03 px, nenhum registro de quadro perdido); girando, sem dobra visível. Detalhes e números:
+`rpi/upscale-fsr4-shake/NOTES.md`.
+
+| Variável | Efeito |
+|---|---|
+| `PS3RECOMP_TU_JITTER_RULE=0\|1\|2` | quais draws da cena levam jitter: 2 (padrão) fora MRT4 e passes que leem alvo; 1 fora todo draw só-teste (#3); 0 todos |
+| `PS3RECOMP_TU_HUD_JITTER=0` | draws do display buffer sem jitter (A/B) |
+| `PS3RECOMP_TU_DEBUG_SHIFT=mrt\|pass` | desloca 20 px os draws MRT4 / só-teste, para ver o que são |
+| `PS3RECOMP_VK_POST_SHOT_GATE=<arquivo>` | toolkit: shots do present chain só enquanto o arquivo existe (`_FROM=<quadro>,<n>`: só essa janela) |
 
 ## Limitações conhecidas
 
@@ -450,7 +570,8 @@ Fontes: [FSR SDK 2.4](https://gpuopen.com/learn/amd-fsr-sdk-2-4-rx-6000-ryzen-ap
 | `work/port/mods/upscale/upscale_mod.c` | câmera, jitter, cena do quadro, anel drain → Vulkan, preset |
 | `.../upscale_math.h` | matemática da câmera (compartilhada com o teste) |
 | `.../upscale_vk.c` | lado Vulkan: cópias, passes, debug, HUD, chamada do upscaler |
-| `.../upscale_fsr2.cpp`, `upscale_fsr3.cpp`, `upscale_fsr4.c`, `upscale_dlss.cpp`, `upscale_xess.c` | os upscalers (`fsr4` só responde “indisponível”) |
+| `.../upscale_fsr2.cpp`, `upscale_fsr3.cpp`, `upscale_fsr4.cpp`, `upscale_dlss.cpp`, `upscale_xess.c` | os upscalers (`fsr4` carrega as DLLs da AMD em tempo de execução) |
+| `.../third_party/ffx_api/` | cabeçalhos da API do FidelityFX SDK 2.4 (MIT), só os usados pelo FSR 4 |
 | `.../third_party/ffx_sdk/` | FidelityFX SDK 1.1.4, subset do FSR 3.1 (MIT), `VERSION` |
 | `.../upscale_ui.cpp` | settings (`[mod.upscale]`) e o bloco da aba Mods |
 | `.../shaders/` | `upscale_mv/debug/hud.comp`, `gen_spv.sh`, SPIR-V gerado |

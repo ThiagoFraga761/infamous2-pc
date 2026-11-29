@@ -286,7 +286,7 @@ Tudo fica gravado em `user/settings.ini`.
 | **Vídeo** | Resolução (720p, 1440p, 4K, 5K com supersampling) · Anti-aliasing (desligado, FXAA, SMAA 1x) · Ampliar para a janela (bilinear, FSR 1) · Reduzir para a janela (bilinear, média por área) · Nitidez (automática, ou de 0 a 1) · Tela cheia · VSync · Esticar a imagem (sem barras) · Campo de visão (do jogo até +30%) · Monitor (com mais de um) |
 | **Idioma** | Dublagem e legendas/textos, separados (dá para misturar) |
 | **Desempenho** | Predefinição (Desempenho 720p, Equilibrado 1440p, Qualidade 4K) · Limite de FPS (sem limite, 30, 40, 60, 80, 120, 240, taxa do monitor) · Contador de FPS na tela · Thread de gravação Vulkan |
-| **Mods** | Os mods do port (co-op, personagens, upscaler, remaster) com liga/desliga e opções · Mods da comunidade: adicionar de um zip, opções, ordem, desinstalar ([docs/MODS.md](docs/MODS.md)) |
+| **Mods** | Os mods do port (co-op, personagens, upscaler, remaster) com liga/desliga e opções · Mods da comunidade: adicionar de um zip, opções, ordem, conflitos, desinstalar ([docs/MODS.md](docs/MODS.md)) · Criar mods: texturas, shaders, patches de dados, `modkit.py` ([docs/MODDING.md](docs/MODDING.md)) |
 | **Controle e saves** | Controle detectado e teste de botões · Abrir a pasta dos saves · Fazer backup dos saves · Abrir a pasta dos logs |
 | **Teclado e mouse** | Jogar com teclado e mouse · Sensibilidade do mouse (0,10–5,00) · Inverter o eixo vertical · Início do giro (0–60%) · Lista de teclas |
 
@@ -390,11 +390,14 @@ resolução da tela.
 - **AMD FSR 2.2:** o padrão, incluído com código aberto (MIT). Usa vetores de
   movimento tirados das matrizes de cada desenho e a profundidade da cena. Custa
   0,5 ms por quadro a 2560×1600 numa RX 9070 XT.
-- **FSR 3.1:** em ajuste.
+- **FSR 3.1:** incluído (SDK 1.1.4, MIT), mais leve que o FSR 4.
 - **NVIDIA DLSS:** carregado do driver, só em placas NVIDIA.
 - **Intel XeSS:** carregado da biblioteca da Intel quando ela existe.
-- **FSR 4:** não tem versão nativa para Linux/Vulkan. A AMD só publica DLLs
-  para Windows.
+- **FSR 4 (4.1.2):** em placas AMD. Usa as DLLs do FSR SDK 2.4 da AMD (MIT) que você
+  coloca na pasta `fsr4/` ao lado do jogo; no Linux elas rodam pela ponte
+  [ffx-vk-linux](https://github.com/DuIslingr/ffx-vk-linux), sem Wine. Sem as DLLs, ou em
+  outra placa, volta sozinho para o FSR 3.1. Custa 1,1 ms por quadro a 3440×1440 numa RX 9070 XT
+  (FSR 3.1: 0,6 ms) e deixa o chão e a roupa mais nítidos.
 
 Veja [docs/UPSCALERS.md](docs/UPSCALERS.md).
 
@@ -803,7 +806,8 @@ work/play.sh --title    # straight to inFAMOUS 2's new-game screen
 Everything the PS3 did not do is a **mod**, in its own sources. A CMake option
 leaves it out of the build, and a `[mods]` switch in `user/settings.ini` turns it
 off at run time. With every mod off, the port draws and plays what the PS3 did
-([docs/MODS.md](docs/MODS.md)).
+([docs/MODS.md](docs/MODS.md)). Making your own mods (textures, shaders, data patches, one
+`modkit.py` tool to create, validate and pack them): [docs/MODDING.md](docs/MODDING.md).
 
 ### Two-player co-op
 
@@ -858,11 +862,14 @@ the screen's resolution.
 - **AMD FSR 2.2:** the default, open source (MIT) and included. It uses motion
   vectors taken from each draw's matrices and the scene depth. It costs 0.5 ms
   per frame at 2560×1600 on an RX 9070 XT.
-- **FSR 3.1:** being tuned.
+- **FSR 3.1:** included (SDK 1.1.4, MIT), lighter than FSR 4.
 - **NVIDIA DLSS:** loaded from the driver, on NVIDIA cards only.
 - **Intel XeSS:** loaded from Intel's library when it is present.
-- **FSR 4:** has no native Linux/Vulkan release. AMD ships it only as Windows
-  DLLs.
+- **FSR 4 (4.1.2):** on AMD cards. It uses AMD's FSR SDK 2.4 DLLs (MIT), which you put in
+  an `fsr4/` folder beside the game; on Linux they run through the
+  [ffx-vk-linux](https://github.com/DuIslingr/ffx-vk-linux) bridge, without Wine. Without the
+  DLLs, or on another card, it falls back to FSR 3.1 on its own. It costs 1.1 ms per frame at
+  3440×1440 on an RX 9070 XT (FSR 3.1: 0.6 ms) and gives sharper ground and clothes.
 
 See [docs/UPSCALERS.md](docs/UPSCALERS.md).
 

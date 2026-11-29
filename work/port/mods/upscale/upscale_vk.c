@@ -150,6 +150,10 @@ void ups_vk_device_setup(rsx_ups_vk_setup* s)
     if (b && b->device_setup)
         b->device_setup((VkPhysicalDevice)s->phys, (VkInstance)s->instance,
                         (PFN_vkGetInstanceProcAddr)s->get_instance_proc, s->ext, s->n_ext, s->ext_cap);
+    if (b && b->device_features)
+        b->device_features((VkPhysicalDevice)s->phys, (VkInstance)s->instance,
+                           (PFN_vkGetInstanceProcAddr)s->get_instance_proc, have, want,
+                           s->ext, s->n_ext, s->ext_cap, s->pnext);
 }
 
 /* ---- objects ---------------------------------------------------------------- */
@@ -362,6 +366,10 @@ static int ups_vk_init(const rsx_ups_vk_ctx* c)
 /* ---- per frame ---------------------------------------------------------------- */
 void ups_vk_frame(void)
 {
+    /* The last frame was taken but the present chain never asked for the upscaler (the window turned
+     * smaller than the picture, say): its draws were jittered for nothing and the next ones must not
+     * be, or the image shakes with nothing to resolve it. The next scaled frame sets the size again. */
+    if (V.fr_fresh && !V.fr.repeat) ups_set_render_size(0, 0, 0, 0);
     V.fr_fresh = ups_frame_pop(&V.fr);
 }
 
@@ -748,7 +756,7 @@ static int ups_vk_scale_frame(const rsx_ups_vk_ctx* c, rsx_ups_vk_out* out)
     V.have_prev = 1;
     V.last_ok = 1;
     V.last = res;
-    ups_set_render_size(sw, sh);
+    ups_set_render_size(sw, sh, dw, dh);
     if (!V.scaled++ || g_ups_cfg.log)
         if (V.scaled == 1 || V.scaled % 600u == 0)
             fprintf(stderr, "[upscale] %s %ux%u -> %ux%u (frame %lu, jitter %.3f %.3f, camera %s, HUD %s)\n",
@@ -769,7 +777,7 @@ int ups_vk_scale(const rsx_ups_vk_ctx* c, rsx_ups_vk_out* out)
     const int fresh = V.fr_fresh && !c->sync;
     const int repeat = fresh && V.fr.repeat;
     const int r = ups_vk_scale_frame(c, out);
-    if (fresh && !repeat && !r) ups_set_render_size(0, 0);
+    if (fresh && !repeat && !r) ups_set_render_size(0, 0, 0, 0);
     return r;
 }
 

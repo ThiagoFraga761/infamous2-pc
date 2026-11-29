@@ -83,6 +83,7 @@ add_library(infamous_port STATIC
     "${PORT_DIR}/main.cpp"
     "${PORT_DIR}/settings.cpp"
     "${PORT_DIR}/modfmt.cpp"
+    "${PORT_DIR}/modpatch.cpp"
     "${PORT_DIR}/modfmt_ui.cpp"
     "${PORT_DIR}/ui.cpp"
     "${PORT_DIR}/stubs.cpp"
@@ -322,8 +323,12 @@ if(UNIX)
     add_test(NAME settings COMMAND settings_test)
     # The Mod Manager format: mod.json/modular.json, picks, the zip checks and the install.
     find_package(ZLIB REQUIRED)
-    add_executable(modfmt_test "${PORT_DIR}/tests/modfmt_test.cpp" "${PORT_DIR}/modfmt.cpp" "${PORT_DIR}/settings.cpp")
+    add_executable(modfmt_test "${PORT_DIR}/tests/modfmt_test.cpp" "${PORT_DIR}/modfmt.cpp" "${PORT_DIR}/modpatch.cpp" "${PORT_DIR}/settings.cpp")
     target_include_directories(modfmt_test PRIVATE "${PORT_DIR}")
     target_link_libraries(modfmt_test PRIVATE ${ZLIB_LIBRARIES})
     add_test(NAME modfmt COMMAND modfmt_test)
+    # Data patches of mods (modpatch.cpp) and the creator kit's rules.
+    add_executable(modpatch_test "${PORT_DIR}/tests/modpatch_test.cpp" "${PORT_DIR}/modpatch.cpp" "${PORT_DIR}/settings.cpp")
+    target_include_directories(modpatch_test PRIVATE "${PORT_DIR}")
+    add_test(NAME modpatch COMMAND modpatch_test)
 endif()

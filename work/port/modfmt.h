@@ -86,6 +86,46 @@ std::string roots_env(const port_settings* s);
 /* settings.ini keys of a mod's options. */
 std::string section_of(const std::string& dir);
 
+
+/* ---- the creator's kit: one mod folder carries everything ----
+ *   textures/   <16 hex>[_..].png|.dds  replaces a texture by hash (same names and rules as user/texpack)
+ *   shaders/    vs_<16 hex>.hlsl|.patch, ps_<16 hex>...  (same as user/shaders)
+ *   patches/    <name>.ini               data patches (modpatch.h)
+ *   files/      loose files mirroring USRDIR (a mod.json mod with no modular.json too)
+ * They are enabled and ordered with the mod; user/texpack and user/shaders keep
+ * working and win over every mod. */
+
+/* The names the game's loaders take (toolkit libs/video/rsx_remaster_texpack.c, rsx_remaster_shader.c). */
+bool tex_pack_key(const std::string& name, uint64_t* key);
+bool shader_file_name(const std::string& name, uint64_t* hash, bool* ps, bool* patch);
+/* The Mod Manager's patch file names (toolkit runtime/ppu/ppu_fs_modfmt.h). */
+bool parse_tex_patch_name(const std::string& name, uint32_t& off, int& w, int& h, std::string& fmt, int& mips);
+bool parse_xpps_patch_name(const std::string& name, int& index, uint32_t& abs, bool& chunk, uint32_t& choff);
+
+/* An enabled mod, as the loaders get it. */
+struct Use {
+    std::string dir, name;
+    bool manager = false;
+    std::vector<std::string> roots;          /* Manager folders (xpps, texture_patches, xpps_patches) */
+    std::string files_dir;                   /* loose-file overlay (files/), "" if none */
+    std::vector<std::string> tex_dirs, shader_dirs;   /* base first, then the chosen options' */
+};
+/* settings.mods_on, in load order; mods that cannot be used (wrong game) left out. */
+std::vector<Use> enabled_uses(const port_settings* s);
+
+/* PS3RECOMP_TEXPACK_DIR / PS3RECOMP_SHADER_MODS: `existing` (the player's folders, the remaster's) plus the mods' kit folders. */
+std::string kit_env_value(const std::vector<std::string>& existing, const std::vector<Use>& uses, bool shaders);
+
+struct SdkCounts { int textures = 0, shaders = 0, patches = 0, patches_bad = 0, loose = 0; };
+/* What a mod folder holds of the kit (all its options' folders counted). */
+SdkCounts sdk_counts(const std::string& mods_dir, const Info& m, bool manager);
+
+/* Two or more enabled mods changing the same thing. `mods` is in load order;
+ * `winner` is the one the game ends up with. */
+struct Conflict { std::string kind, what, winner; std::vector<std::string> mods; };
+std::vector<Conflict> conflicts(const port_settings* s);
+std::string conflict_line(const Conflict& c);   /* "texture 0123456789abcdef: A, B -> B wins" */
+
 }  // namespace modfmt
 
 #endif

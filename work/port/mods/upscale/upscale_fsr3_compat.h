@@ -23,6 +23,7 @@
 #include <string>
 template <typename T, size_t N> constexpr size_t ups3_countof(T (&)[N]) { return N; }
 #define _countof(a) ups3_countof(a)
+#ifndef __MINGW32__   /* MinGW's secure-CRT header has wcscpy_s/strcpy_s, array overloads included */
 static inline int wcscpy_s(wchar_t* d, size_t n, const wchar_t* s)
 {
     if (!n) return 1;
@@ -39,6 +40,7 @@ static inline int strcpy_s(char* d, size_t n, const char* s)
     return 0;
 }
 template <size_t N> static inline int strcpy_s(char (&d)[N], const char* s) { return strcpy_s(d, N, s); }
+#endif
 #endif
 /* The Vulkan backend marks its per-effect context alignas(32) but carves the
  * array out of the caller's scratch buffer at 4-byte alignment (MSVC never

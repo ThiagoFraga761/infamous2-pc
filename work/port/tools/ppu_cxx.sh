@@ -19,7 +19,13 @@ if [ "$ppu" = 1 ] && [ -z "${PORT_PPU_GCC:-}" ]; then
     # the MinGW target, so the objects link with the rest of the GCC build.
     # GCC is not an option there anyway: it needs over 6 GB per lifted unit.
     target=()
-    case "$1" in *-w64-mingw32-g++) target=(--target="$(basename "$1" | sed 's/-g++$//')") ;; esac
+    case "$1" in *-w64-mingw32-g++) target=(--target="$(basename "$1" | sed 's/-g++$//')")
+        # Every guest load and store reads a few runtime globals (vm_base, g_vm_inl_lim,
+        # g_spu_coh_armed, ...). For a MinGW target clang assumes an extern global may be
+        # auto-imported from a DLL and reaches it through a .refptr stub: one more
+        # dependent load per access. All of them live in this exe: -fno-auto-import
+        # makes the access a direct rip-relative one. PORT_PPU_AUTOIMPORT=1 keeps the stubs.
+        [ -z "${PORT_PPU_AUTOIMPORT:-}" ] && target+=(-fno-auto-import) ;; esac
     shift
     args=()
     for a in "$@"; do

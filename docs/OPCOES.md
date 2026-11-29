@@ -42,7 +42,9 @@ PS3RECOMP_RES_SCALE=2 PS3RECOMP_FPS_LIMIT=0 work/play.sh
 |---|---|---|---|
 | `PS3RECOMP_RES_SCALE` | `[video] scale` | `1` | Escala de render: 1 = 720p, 2 = 1440p, 3 = 4K, 4 = 5K (supersampling). Vale na próxima abertura |
 | `PS3RECOMP_VK_FULLSCREEN` | `[video] fullscreen` | `0` | Abre em tela cheia. F11 ou Alt+Enter alternam ao vivo |
-| `PS3RECOMP_VK_PRESENT` | `[video] vsync` | `mailbox` | `fifo` = VSync; `mailbox` = sem tearing e sem esperar o monitor |
+| `PS3RECOMP_VK_PRESENT` | `[video] vsync` | `mailbox` | `fifo` = VSync; `mailbox` = sem tearing e sem esperar o monitor. Sem VSync, se o driver não oferece `mailbox`, cai em `immediate` (pode rasgar) e só então em `fifo`; o log diz o que o driver oferece: `present mode: ... (asked ..., the surface offers: ...)` |
+| `PS3RECOMP_VK_PRESENT_COPY` | — | `0` | `1` volta a copiar o quadro para o alvo de exibição antes da janela. Sem ele, a 720p (escala 1) a janela lê a superfície do jogo no lugar, como já faz nas escalas maiores |
+| `PS3RECOMP_VK_PACE_SPIN_US` | — | `1500` no Windows, `0` no Linux | Quanto do fim da espera do limitador de FPS é girado em vez de dormido (`nanosleep` do Windows erra 1–2 ms por quadro). `0` = só dormir; custa até esse tempo de CPU por quadro |
 | `PS3RECOMP_VK_STRETCH` | `[video] stretch` | `0` | `1` estica o 16:9 para a janela; `0` usa barras pretas |
 | `PS3RECOMP_VK_DISPLAY_NAME` | `[video] display_name` | vazio = o maior monitor (em pixels) | Em qual monitor a janela abre, pelo conector (`DP-2`, `HDMI-A-1`): o número do SDL muda de uma abertura para outra no XWayland do niri. Se o compositor abrir a janela em outro monitor, o port a move (`niri msg`) |
 | `PS3RECOMP_VK_DISPLAY` | — | — | O número do SDL, como antes (scripts); vale só sem `PS3RECOMP_VK_DISPLAY_NAME` |
@@ -56,6 +58,10 @@ PS3RECOMP_RES_SCALE=2 PS3RECOMP_FPS_LIMIT=0 work/play.sh
 | `PS3RECOMP_FOV_AIM` | — | `1` | `0` mantém o FOV do jogo na mira (L1, `CCmSnipe`) |
 | `PS3RECOMP_ANISO` | `[mods] aniso` | `16` | Filtro anisotrópico forçado: 0 (o do jogo), 2, 4, 8, 16 |
 | `PS3RECOMP_FULLRES_PARTICLES` | `[mods] fullres_particles` | `1` | Fogo, faíscas e fumaça na resolução da imagem, em vez de 512×288 esticado |
+| `PS3RECOMP_TU` | `[mod.upscale] method` | `fsr2` | Upscaler temporal do mod `upscale` (com `[mods] upscale = 1` / `PS3RECOMP_MOD_UPSCALE=1`): `fsr2`, `fsr3`, `fsr4`, `dlss`, `xess`. O que não roda cai no FSR 3.1. Detalhes em [UPSCALERS.md](UPSCALERS.md) |
+| `PS3RECOMP_FSR4_DIR` | `[mod.upscale] fsr4_dir` | `<jogo>/fsr4` | Pasta com as DLLs `amd_fidelityfx_loader_vk.dll` e `amd_fidelityfx_upscaler_vk.dll` do FSR SDK 2.4 da AMD (MIT) que o `fsr4` carrega. No Linux também precisa da ponte `libffx_vk_linux.so` (`PS3RECOMP_FFXVK_LIB`) |
+| `PS3RECOMP_TU_FSR4_MODEL` | `[mod.upscale] fsr4_model` | `auto` | `auto` = o modelo da AMD para a placa; `lite` = FSR 4 Lite (só pela ponte do Linux) |
+| `PS3RECOMP_FSR4_DCC_STORES_OFF` | — | `0` | `1` define `radv_disable_dcc_stores=true` (RADV) só nesta execução: ~0,13 ms a menos de GPU no FSR 4 a 3440×1440 |
 
 **Extras opt-in, só por variável, sem opção no menu.** Nenhum deles foi
 validado em jogo:
@@ -139,6 +145,10 @@ mundo preenchendo o quadro, ~27 fps na rua de Floodtown; o HUD ainda fica nas bo
 | `PS3_HOT_PIN_LEND` | — | ligado (só com `PS3_HOT_PIN`) | Enquanto a thread de gravação espera uma `vk-warm` (programa novo ou variante), essa `vk-warm` roda na CPU da gravação, que fica ociosa durante a espera, em vez de dividir núcleo com uma thread quente. Muda só afinidade. `0` desliga. A linha `[pipe-async]` conta as esperas com `waits on a lent CPU` |
 | `MESA_SHADER_CACHE_DIR` | — | `~/.cache/ps3recomp/mesa` (play.sh) | Cache de shaders do driver só deste jogo, com 4 GB (`MESA_SHADER_CACHE_MAX_SIZE`). Evita os primeiros frames de vários segundos depois de um update do Mesa |
 | `PS3RECOMP_NATIVE_SSAO`, `PS3RECOMP_NATIVE_LIGHTING` | — | `1` (main.cpp) | Oclusão ambiente e iluminação deferida na GPU. `0` volta ao job de SPU; `2` compara os dois |
+| `PS3RECOMP_NATIVE_LIGHTING_FAST` | — | ligado | Passes de culling e sombreamento da iluminação nativa com um grupo por tile (a luz e os buffers do tile são iguais para o grupo todo, então saem pelo caminho escalar), culling com as luzes espalhadas pelos 64 lanes, sem os dois clears nem as barreiras entre eles, barreira compute-compute entre os passes e sem barreira de saída no latch. Mesma imagem, byte a byte (conferido contra os passes antigos num Vulkan por software). Se algum módulo não compilar, os antigos ficam. `0` volta aos antigos |
+| `PS3RECOMP_NATIVE_LIGHTING_LOW` | — | `0` | Modo baixo da iluminação nativa (precisa do `_FAST`): tile com mais de `_LOW_MIN` luzes é iluminado em 1 de cada 2 pixels em cada eixo, num RGBA16F de meia resolução, e os outros pixels saem desses por peso de profundidade e de normal (pixel sem vizinho parecido é iluminado inteiro). Quadro diferente: ~1,5–2,5% dos pixels mudam mais de 4 níveis numa cena de teste, quase tudo em quina de superfície e no brilho especular |
+| `PS3RECOMP_NATIVE_LIGHTING_LOW_MIN` | — | `4` | Luzes por tile a partir das quais o modo baixo entra (0–32). Tile com menos que isso é iluminado inteiro: não perde nada e não paga o upsample |
+| `PS3RECOMP_NATIVE_SSAO_FASTSYNC` | — | ligado | Entre os 5 passes do SSAO, barreira de saída de cor para fragment shader no lugar da barreira global ALL_COMMANDS. Mesmo quadro. `0` volta à global |
 | `PS3RECOMP_NATIVE_EDGE` | — | `1` | Kernels Edge em C no lugar do código SPU traduzido. `0` desliga todos, incluindo os três abaixo |
 | `PS3RECOMP_NATIVE_EDGE_DEC`, `PS3RECOMP_NATIVE_EDGE_ENC` | — | `1` (main.cpp) | Descompressão (0x4448) e compressão (0x99E8) de vértices Edge nativas. Sem diferença em ~2,5 milhões de chamadas no modo 2, ~1,15 µs contra ~4,9 µs por chamada |
 | `PS3RECOMP_NATIVE_EDGE_IDX` | — | `0` | `1` liga a descompressão de índices Edge (0xC7B8) nativa. Ainda não foi comparada em jogo |
@@ -169,6 +179,8 @@ sozinho, e um valor explícito ganha do pacote (`PS3_MAIN_WAITS=1 PS3_JL_WAIT=0`
 | `PS3RECOMP_KBM_INVERT_Y` | `[keyboard] invert_y` | `0` | Inverte o eixo vertical |
 | `PS3RECOMP_KBM_DEADZONE` | `[keyboard] deadzone` | `0.20` | "Início do giro": deflexão do analógico no menor movimento (0–0,60) |
 | `PS3RECOMP_KBM_MAP` | `[keyboard] map` | — | `Tecla=AÇÃO ...` por cima do mapa padrão; `NONE` desliga a tecla. Ex.: `F=SQUARE Q=NONE`. O menu (F1 > Teclado e mouse) grava aqui, ao vivo; com a variável definida, a troca pelo menu fica bloqueada |
+| `PS3RECOMP_KBM_PROMPTS` | `[keyboard] prompts` | `auto` | Ícones dos botões nos prompts do jogo ("Segure R1 ...", rodapés dos menus): `auto` mostra a tecla ou o botão do mouse ligado ao botão enquanto o último dispositivo usado foi o teclado/mouse e os botões do PlayStation quando foi o controle (troca com 600 ms de folga); `pad` sempre PlayStation; `kbm` sempre teclas. Vale ao vivo pelo menu (F1 > Teclado e mouse). Os keycaps são desenhados em cima do atlas de ícones do próprio jogo, dos bytes dele, nada é distribuído |
+| `PS3RECOMP_KBMG_FLIP` | — | — | Diagnóstico: alterna os ícones entre teclas e PlayStation a cada N quadros e loga o custo de cada troca (`[kbm prompts] frame ...`) |
 | `PS3RECOMP_KBM_CAPTURE` | — | primeiro uso | `focus` captura o mouse assim que a janela ganha foco |
 | `PS3RECOMP_KBM_SENS_Y`, `PS3RECOMP_KBM_CURVE`, `PS3RECOMP_KBM_WINDOW_MS` | — | `1.0`, `1`, `25` | Multiplicador da sensibilidade vertical, curva (1 = linear) e janela de suavização do mouse (ms) |
 | `PS3_SYS_LANG` | (derivado de `text`) | `pt` | Idioma do console informado ao jogo. `pt` é o caminho para o PT-BR (veja o README, Idioma) |
@@ -196,7 +208,7 @@ Ligados pelo `work/play.sh`:
 |---|---|---|
 | `PS3RECOMP_ENG_FPSLOG` | `1` | Linha `[rsx fps]` a cada 10 s |
 | `PS3RECOMP_FTLOG` | `1` | A cada 10 s, a distribuição dos tempos de frame: mediana, p99, pior frame e 1% low |
-| `PS3RECOMP_VK_HITCH` | 2000 ÷ limite ms, no mínimo 25 | Todo frame mais longo que isso gera uma linha `[vk hitch]` com as causas (builds de pipeline, esperas de GPU, criação de textura, o que cada thread esperou, run-queue, page faults). `-1` desliga |
+| `PS3RECOMP_VK_HITCH` | desligado (`PLAY_HITCH=1` no `play.sh` liga com 2000 ÷ limite ms, no mínimo 25) | Todo frame mais longo que isso gera uma linha `[vk hitch]` com as causas (builds de pipeline, esperas de GPU, criação de textura, o que cada thread esperou, run-queue, page faults). `-1` desliga. Desligado por padrão desde 26/11: com ele e o sched watch, a cidade rodou com mediana de 99 fps contra 152 sem |
 | `PS3RECOMP_VK_HITCH_SCHED` | `1` | `0` mantém a linha `[vk hitch]`, mas sem ler `/proc` |
 | `PS3_SCHED_WATCH` | ligado junto com `PS3RECOMP_VK_HITCH` | A cada 20 ms, lê quanto cada thread quente ficou na fila sem CPU. Se uma esperou `PS3_SCHED_WATCH_MS` (10) ou mais do tick e pelo menos metade dele, olha o que rodou naquela CPU nos 100 ms seguintes (`PS3_SCHED_WATCH_WIN_MS`) e grava uma linha `[sched who]`: CPU de cada processo e thread, com cgroup, nice e política; divisão user/system/irq da CPU; e quanto cada thread quente esperou. Cada olhada custa ~25 ms de CPU fora das CPUs quentes, no máximo uma a cada 3 s e 40 por sessão. `0` desliga |
 | `PS3_STALL_MS` / `PS3_STALL_DIR` | `2500` / `<log>-stalls/` | Sem frame por esse tempo, o próprio jogo grava a pilha de todas as threads |

@@ -1,0 +1,11 @@
+AMD FidelityFX SDK v2.4.0 public API headers (the FFX API used by FSR Upscaling 4.x):
+github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK, Kits/FidelityFX/api/include and
+upscalers/include (same relative layout), unmodified. MIT: each file carries AMD's
+copyright and permission notice, which must stay with them. Copied from the
+ffx-vk-linux repository's third_party/ffx (MIT, github.com/DuIslingr/ffx-vk-linux,
+commit e1d5a41), which keeps them as AMD ships them.
+
+Only the headers are here. AMD's signed DLLs (amd_fidelityfx_loader_vk.dll,
+amd_fidelityfx_upscaler_vk.dll; MIT per the SDK's license.md) are loaded at run time
+from a directory the user supplies (upscale_fsr4.cpp, docs/UPSCALERS.md) and are not in
+the repository.

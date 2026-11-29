@@ -1,0 +1,7 @@
+{
+  "game": "inf2",
+  "name": "Example: cutscenes skippable (data patch)",
+  "author": "inFAMOUS 2 PC port",
+  "version": "1.0.0",
+  "description": "A data patch example: sets the script global that lets cutscenes be skipped. BCUS98125 01.00. Leave the built-in Skip cutscenes mod off while testing it."
+}

@@ -16,8 +16,17 @@
 # the CPU has what it was built for).
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# MSYS2 (Windows): CMake and Ninja are native programs. They get C:/ style paths,
+# and the compiler launchers (shell scripts) are run through bash: CreateProcess
+# does not read a #! line.
+LAUNCH=""
+case "$(uname -s)" in MINGW*|MSYS*|UCRT64*|CLANG64*) ROOT="$(cd "$ROOT" && pwd -W)"; LAUNCH="bash;" ;; esac
 DIR="${PS3RECOMP_DIR:-$ROOT/ps3recomp}"
 PORT="$ROOT/work/port"
+# PORT_BUILD_DIR=<name> builds in work/port/<name> instead of build-vk (a second tree
+# for an experiment, so the one you play from is left alone). PORT_PPU_PGO=off|gen|use|auto:
+# profile-guided build of the lifted code, see docs/NOTES.md "PGO of the lifted code".
+BVK="$PORT/${PORT_BUILD_DIR:-build-vk}"
 if [ -n "${PORT_PPU_GCC:-}" ]; then JOBS="${JOBS:-2}"; else JOBS="${JOBS:-4}"; fi
 MARCH="${PORT_SPU_MARCH-x86-64-v4}"   # set but empty: the compiler default
 # The RSX backend: Vulkan on Linux and Windows (MinGW); macOS has only Metal,
@@ -40,8 +49,9 @@ configure() {   # <build dir> <vulkan ON|OFF>
         -DPS3RECOMP_DIR="$DIR" -DRECOMP_DIR="$ROOT/work/src/recomp" -DSPU_DIR="$PORT/spu" \
         -DPS3RECOMP_RSX_VULKAN="$2" -DPORT_SPU_MARCH="$MARCH" -DINFAMOUS_COOP="$COOP" \
         ${PORT_PPU_MARCH+-DPORT_PPU_MARCH="$PORT_PPU_MARCH"} \
-        -DCMAKE_C_COMPILER_LAUNCHER="$PORT/tools/spu_cc.sh" \
-        -DCMAKE_CXX_COMPILER_LAUNCHER="$PORT/tools/ppu_cxx.sh"
+        ${PORT_PPU_PGO:+-DPORT_PPU_PGO="$PORT_PPU_PGO"} \
+        -DCMAKE_C_COMPILER_LAUNCHER="${LAUNCH}$PORT/tools/spu_cc.sh" \
+        -DCMAKE_CXX_COMPILER_LAUNCHER="${LAUNCH}$PORT/tools/ppu_cxx.sh"
 }
 build() {
     if command -v systemd-run >/dev/null && systemd-run --user --scope -q true 2>/dev/null; then
@@ -52,10 +62,10 @@ build() {
     fi
 }
 
-configure "$PORT/build-vk" "$VK"
-build "$PORT/build-vk"
+configure "$BVK" "$VK"
+build "$BVK"
 if [ "$TESTS" = 1 ]; then
     configure "$PORT/build" OFF
     build "$PORT/build"
 fi
-echo "built: work/port/build-vk/MyGameRecomp (co-op mod $COOP) -- run work/play.sh"
+echo "built: ${BVK#$ROOT/}/MyGameRecomp (co-op mod $COOP) -- run work/play.sh"

@@ -1,6 +1,6 @@
 #!/bin/sh
-# Builds and runs the FSR 2 / FSR 3.1 test (fsr2_test.cpp) on this machine's GPU.
-#   sh run_fsr2_test.sh [fsr2|fsr3]      (default fsr2)
+# Builds and runs the FSR 2 / FSR 3.1 / FSR 4 test (fsr2_test.cpp) on this machine's GPU.
+#   sh run_fsr2_test.sh [fsr2|fsr3|fsr4]      (default fsr2)
 #   FSR2_TEST_PPM=<file> also writes the upscaler's output.
 set -eu
 cd "$(dirname "$0")"
@@ -19,7 +19,7 @@ for f in $S/src/backends/vk/ffx_vk.cpp $S/src/components/fsr3upscaler/ffx_fsr3up
          $S/src/shared/ffx_object_management.cpp $S/src/shared/ffx_breadcrumbs_list.cpp $M/upscale_fsr3.cpp; do
     n=$((n + 1)); c++ -std=c++17 -O2 -w $F3 -c "$f" -o "$out/f3_$n.o"
 done
-cc -O2 -Wall -I$M -c $M/upscale_fsr4.c -o "$out/f4.o"
+c++ -std=c++17 -O2 -Wall -I$M -I$V -c $M/upscale_fsr4.cpp -o "$out/f4.o"
 c++ -std=c++17 -O2 -Wall -I$M -I$V -c fsr2_test.cpp -o "$out/t.o"
 c++ -o "$out/fsr2_test" "$out/t.o" "$out/a.o" "$out/b.o" "$out/c.o" "$out"/f3_*.o "$out/f4.o" -ldl -lpthread
 "$out/fsr2_test" "${1:-fsr2}"

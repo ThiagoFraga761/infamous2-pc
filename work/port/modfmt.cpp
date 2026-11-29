@@ -6,6 +6,7 @@
  * zip-slip / program / size checks and the install through a hidden folder.
  * Reimplemented on std::filesystem and zlib, with a smaller JSON reader. */
 #include "modfmt.h"
+#include "modpatch.h"
 #include "settings.h"
 
 #include <algorithm>
@@ -398,20 +399,471 @@ std::string roots_env(const port_settings* s)
     return env;
 }
 
+/* ---- names the game's loaders take ---- */
+/* toolkit libs/video/rsx_remaster_texpack.c, tp_parse_key + tp_is_dds: 16 hex digits, then the end, '_', '.' or '-';
+ * the extension is exactly .png, .PNG, .dds or .DDS. */
+bool tex_pack_key(const std::string& name, uint64_t* key)
+{
+    if (name.size() < 20) return false;
+    for (int i = 0; i < 16; i++) if (!isxdigit((unsigned char)name[(size_t)i])) return false;
+    const char c = name[16];
+    if (c != '_' && c != '.' && c != '-') return false;
+    const std::string e = name.substr(name.size() - 4);
+    if (e != ".png" && e != ".PNG" && e != ".dds" && e != ".DDS") return false;
+    if (key) *key = strtoull(name.substr(0, 16).c_str(), nullptr, 16);
+    return true;
+}
+/* libs/video/rsx_remaster_shader.c, parse_name: vs_ / ps_, 16 hex digits, then exactly .hlsl or .patch (lower case). */
+bool shader_file_name(const std::string& n, uint64_t* hash, bool* ps, bool* patch)
+{
+    if (n.size() < 3 + 16 + 5 || !((n[0] == 'v' || n[0] == 'p') && n[1] == 's' && n[2] == '_')) return false;
+    for (int i = 0; i < 16; i++) if (!isxdigit((unsigned char)n[3 + (size_t)i])) return false;
+    const std::string e = n.substr(19);
+    if (e != ".hlsl" && e != ".patch") return false;
+    if (hash) *hash = strtoull(n.substr(3, 16).c_str(), nullptr, 16);
+    if (ps) *ps = n[0] == 'p';
+    if (patch) *patch = e == ".patch";
+    return true;
+}
+
+/* toolkit runtime/ppu/ppu_fs_modfmt.h, parse_tex_name / parse_xp_name (the Mod Manager's names), same rules. */
+static int imax(int a, int b) { return a > b ? a : b; }
+static bool is_hex8(const std::string& s, size_t at)
+{
+    if (at + 8 > s.size()) return false;
+    for (size_t i = at; i < at + 8; i++) if (!isxdigit((unsigned char)s[i])) return false;
+    return true;
+}
+/* (?:^|_)(?:data)?([0-9a-f]{8})_.*?(\d+)x(\d+)_(DXT[135])_m(\d+)\.dds$ */
+bool parse_tex_patch_name(const std::string& nm, uint32_t& off, int& w, int& h, std::string& fmt, int& mips)
+{
+    const std::string s = lower(nm);
+    if (!ends_i(s, ".dds")) return false;
+    size_t q = s.size() - 4, m_end = q;
+    while (q > 0 && isdigit((unsigned char)s[q - 1])) q--;
+    if (q == m_end || q < 2 || s.compare(q - 2, 2, "_m")) return false;
+    mips = atoi(s.substr(q, m_end - q).c_str());
+    q -= 2;
+    if (q < 5 || s.compare(q - 4, 3, "dxt") || (s[q - 1] != '1' && s[q - 1] != '3' && s[q - 1] != '5') || s[q - 5] != '_') return false;
+    fmt = std::string("DXT") + s[q - 1];
+    q -= 5;
+    const size_t h_end = q;
+    while (q > 0 && isdigit((unsigned char)s[q - 1])) q--;
+    if (q == h_end || q < 1 || s[q - 1] != 'x') return false;
+    h = atoi(s.substr(q, h_end - q).c_str());
+    const size_t x_at = q - 1;
+    size_t wq = x_at;
+    while (wq > 0 && isdigit((unsigned char)s[wq - 1])) wq--;
+    if (wq == x_at) return false;
+    for (size_t i = 0; i < s.size(); i++) {
+        if (i && s[i - 1] != '_') continue;
+        size_t hx = std::string::npos;
+        if (!s.compare(i, 4, "data") && is_hex8(s, i + 4) && i + 12 < s.size() && s[i + 12] == '_') hx = i + 4;
+        else if (is_hex8(s, i) && i + 8 < s.size() && s[i + 8] == '_') hx = i;
+        if (hx == std::string::npos) continue;
+        const size_t region = hx + 9;
+        if (region >= x_at) continue;
+        const size_t ws = (size_t)imax((int)region, (int)wq);
+        w = atoi(s.substr(ws, x_at - ws).c_str());
+        off = (uint32_t)strtoul(s.substr(hx, 8).c_str(), nullptr, 16);
+        return true;
+    }
+    return false;
+}
+/* ^file_(\d+)_([0-9a-f]{8})(?:_offset_([0-9a-f]{8}))?\.bin$ */
+bool parse_xpps_patch_name(const std::string& nm, int& index, uint32_t& abs, bool& chunk, uint32_t& choff)
+{
+    const std::string s = lower(nm);
+    if (s.compare(0, 5, "file_") || !ends_i(s, ".bin")) return false;
+    size_t q = 5;
+    const size_t d0 = q;
+    while (q < s.size() && isdigit((unsigned char)s[q])) q++;
+    if (q == d0 || q >= s.size() || s[q] != '_' || !is_hex8(s, q + 1)) return false;
+    index = atoi(s.substr(d0, q - d0).c_str());
+    abs = (uint32_t)strtoul(s.substr(q + 1, 8).c_str(), nullptr, 16);
+    q += 9;
+    chunk = false; choff = 0;
+    if (q == s.size() - 4) return true;
+    if (s.compare(q, 8, "_offset_") || !is_hex8(s, q + 8) || q + 16 != s.size() - 4) return false;
+    chunk = true;
+    choff = (uint32_t)strtoul(s.substr(q + 8, 8).c_str(), nullptr, 16);
+    return true;
+}
+
+/* ---- the enabled mods, with their kit folders ---- */
+static std::vector<std::string> enabled_dirs(const port_settings* s)
+{
+    std::vector<std::string> v;
+    const std::string list = s->mods_on;
+    for (size_t p = 0; p < list.size();) {
+        size_t q = list.find(',', p);
+        if (q == std::string::npos) q = list.size();
+        std::string d = list.substr(p, q - p);
+        p = q + 1;
+        while (!d.empty() && d.front() == ' ') d.erase(0, 1);
+        while (!d.empty() && d.back() == ' ') d.pop_back();
+        if (d.empty() || d[0] == '.' || d.find('/') != std::string::npos || d.find('\\') != std::string::npos) continue;
+        if (std::find(v.begin(), v.end(), d) == v.end()) v.push_back(d);
+    }
+    return v;
+}
+static std::string plain_name(const std::string& dir)
+{
+    std::string t;
+    if (read_file(std::string(mods_dir_of()) + "/" + dir + "/mod.ini", t, kMaxJson)) {
+        size_t p = 0;
+        while (p < t.size()) {
+            size_t e = t.find('\n', p);
+            if (e == std::string::npos) e = t.size();
+            std::string l = t.substr(p, e - p);
+            p = e + 1;
+            const size_t eq = l.find('=');
+            if (eq == std::string::npos) continue;
+            std::string k = l.substr(0, eq), v = l.substr(eq + 1);
+            auto tr = [](std::string& x) {
+                while (!x.empty() && isspace((unsigned char)x.back())) x.pop_back();
+                while (!x.empty() && isspace((unsigned char)x.front())) x.erase(0, 1);
+            };
+            tr(k); tr(v);
+            if (k == "name" && !v.empty()) return v;
+        }
+    }
+    return dir;
+}
+
+/* Folders of the kit inside a mod: its own, then the chosen options'. */
+static void kit_dirs(const std::string& base, const Info& m, const std::vector<std::string>& opt_roots, const char* sub, std::vector<std::string>& out)
+{
+    const std::string b = base + "/" + sub;
+    if (is_dir_nolink(b)) out.push_back(b);
+    if (!m.groups.empty())
+        for (const std::string& r : opt_roots) {
+            const std::string o = r + "/" + sub;
+            if (is_dir_nolink(o) && std::find(out.begin(), out.end(), o) == out.end()) out.push_back(o);
+        }
+}
+
+std::vector<Use> enabled_uses(const port_settings* s)
+{
+    std::vector<Use> out;
+    for (const std::string& d : enabled_dirs(s)) {
+        const std::string base = std::string(mods_dir_of()) + "/" + d;
+        if (!is_dir_nolink(base)) continue;
+        Use u;
+        u.dir = d; u.name = d;
+        Info m;
+        const bool mf = read_info(mods_dir_of(), d, m);
+        std::vector<std::string> opt_roots;
+        if (mf) {
+            if (!m.err.empty()) continue;
+            u.manager = true;
+            u.name = m.name;
+            const char* saved = port_mod_opt(section_of(d).c_str(), "pick");
+            u.roots = roots(mods_dir_of(), m, picks(m, saved ? saved : "", saved != nullptr));
+            opt_roots = u.roots;
+        } else u.name = plain_name(d);
+        if (!mf || m.groups.empty()) {
+            const std::string files = base + "/files";
+            if (is_dir_nolink(files)) u.files_dir = files;
+        }
+        kit_dirs(base, m, opt_roots, "textures", u.tex_dirs);
+        kit_dirs(base, m, opt_roots, "shaders", u.shader_dirs);
+        out.push_back(std::move(u));
+    }
+    return out;
+}
+
+static int count_dir(const std::string& dir, bool tex)
+{
+    int n = 0;
+    std::error_code ec;
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        if (it->is_symlink(ec) || !it->is_regular_file(ec)) continue;
+        const std::string nm = it->path().filename().string();
+        if (tex ? tex_pack_key(nm, nullptr) : shader_file_name(nm, nullptr, nullptr, nullptr)) n++;
+    }
+    return n;
+}
+
+SdkCounts sdk_counts(const std::string& mods_dir, const Info& m, bool manager)
+{
+    SdkCounts c;
+    const std::string base = mods_dir + "/" + m.dir;
+    if (is_link(base)) return c;
+    std::set<std::string> all;
+    for (const Group& g : m.groups) for (const Opt& o : g.opts) all.insert(o.id);
+    std::vector<std::string> opt_roots = manager ? roots(mods_dir, m, all) : std::vector<std::string>();
+    std::vector<std::string> td, sd;
+    kit_dirs(base, m, opt_roots, "textures", td);
+    kit_dirs(base, m, opt_roots, "shaders", sd);
+    for (const std::string& d : td) c.textures += count_dir(d, true);
+    for (const std::string& d : sd) c.shaders += count_dir(d, false);
+    for (const modpatch::Patch& p : modpatch::load_mod(mods_dir, m.dir, nullptr)) { if (p.err.empty() && modpatch::check(p, modpatch::default_layout()).empty()) c.patches++; else c.patches_bad++; }
+    if (!manager || m.groups.empty()) {
+        const std::string files = base + "/files";
+        std::error_code ec;
+        if (is_dir_nolink(files))
+            for (fs::recursive_directory_iterator it(files, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end; it.increment(ec)) {
+                if (it.depth() > 8) { it.disable_recursion_pending(); continue; }
+                if (it->is_symlink(ec) || !it->is_regular_file(ec)) continue;
+                const std::string rel = lower(fs::relative(it->path(), files, ec).generic_string()), n = it->path().filename().string();
+                if (rel.find("texture_patches/") == 0 || rel.find("xpps_patches/") == 0 || rel.find("/texture_patches/") != std::string::npos ||
+                    rel.find("/xpps_patches/") != std::string::npos || ends_i(n, ".xpps") || ends_i(n, ".xpp"))
+                    continue;
+                c.loose++;
+            }
+    }
+    return c;
+}
+
+/* ---- clashes ---- */
+namespace {
+struct Rng { int mod; std::string tag; uint64_t lo, hi; uint64_t order[3]; std::string order_name; };
+
+void add_mod(std::vector<int>& v, int m) { if (std::find(v.begin(), v.end(), m) == v.end()) v.push_back(m); }
+}  // namespace
+
+std::vector<Conflict> conflicts(const port_settings* s)
+{
+    std::vector<Conflict> out;
+    const std::vector<Use> uses = enabled_uses(s);
+    std::map<std::string, std::vector<int>> keyed;   /* "kind\n what" -> mods in load order */
+    std::map<std::string, std::vector<Rng>> ranged;  /* "kind\n what" (target + packed file) -> byte ranges */
+    auto claim = [&](const char* kind, const std::string& what, int mod) { add_mod(keyed[std::string(kind) + "\n" + what], mod); };
+    char b[64];
+    for (size_t i = 0; i < uses.size(); i++) {
+        const Use& u = uses[i];
+        const int mi = (int)i;
+        for (const std::string& r : u.roots) {   /* Manager folders */
+            std::error_code ec;
+            for (fs::recursive_directory_iterator it(r, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end; it.increment(ec)) {
+                if (it.depth() > 8) { it.disable_recursion_pending(); continue; }
+                if (it->is_symlink(ec)) { it.disable_recursion_pending(); continue; }
+                if (!it->is_regular_file(ec)) continue;
+                std::vector<std::string> parts;
+                for (const fs::path& p : fs::relative(it->path(), r, ec)) parts.push_back(p.string());
+                const std::string name = parts.back();
+                size_t pf = parts.size();
+                bool is_tex = false;
+                for (size_t k = 0; k + 2 < parts.size(); k++) {
+                    const std::string c = lower(parts[k]);
+                    if (c == "texture_patches" || c == "xpps_patches") { pf = k; is_tex = c == "texture_patches"; break; }
+                }
+                if (pf < parts.size()) {
+                    if (pf + 3 != parts.size()) continue;
+                    const std::string target = lower(parts[pf + 1]);
+                    if (is_tex) {
+                        uint32_t off; int w, h, mips; std::string fmt;
+                        if (!parse_tex_patch_name(name, off, w, h, fmt, mips) || w <= 0 || h <= 0 || mips <= 0 || mips > 16) continue;
+                        snprintf(b, sizeof b, "@0x%08X", off);
+                        claim("texture patch", target + b, mi);
+                    } else {
+                        int idx; uint32_t abs, choff; bool chunk;
+                        if (!parse_xpps_patch_name(name, idx, abs, chunk, choff)) continue;
+                        std::error_code e2;
+                        const uint64_t sz = fs::file_size(it->path(), e2);
+                        Rng g;
+                        g.mod = mi; g.lo = chunk ? choff : 0; g.hi = chunk ? (uint64_t)choff + sz : (1ull << 40);
+                        g.order[0] = (uint64_t)idx; g.order[1] = abs; g.order_name = lower(name);
+                        g.tag = chunk ? "bytes " + std::to_string(choff) + "+" + std::to_string(sz) : "whole file";
+                        ranged[std::string("xpps patch\n") + target + " packed file " + std::to_string(idx)].push_back(g);
+                    }
+                } else if (ends_i(name, ".xpps") || ends_i(name, ".xpp")) claim("file", lower(name), mi);
+            }
+        }
+        if (!u.files_dir.empty()) {   /* loose files mirroring USRDIR */
+            std::error_code ec;
+            for (fs::recursive_directory_iterator it(u.files_dir, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end; it.increment(ec)) {
+                if (it.depth() > 8) { it.disable_recursion_pending(); continue; }
+                if (it->is_symlink(ec) || !it->is_regular_file(ec)) continue;
+                const std::string n = it->path().filename().string();
+                if (ends_i(n, ".xpps") || ends_i(n, ".xpp")) continue;   /* the Manager layer's, above */
+                claim("file", lower(fs::relative(it->path(), u.files_dir, ec).generic_string()), mi);
+            }
+        }
+        for (const std::string& d : u.tex_dirs) {
+            std::error_code ec;
+            for (fs::directory_iterator it(d, ec), end; !ec && it != end; it.increment(ec)) {
+                uint64_t key;
+                if (it->is_symlink(ec) || !it->is_regular_file(ec) || !tex_pack_key(it->path().filename().string(), &key)) continue;
+                snprintf(b, sizeof b, "%016llx", (unsigned long long)key);
+                claim("texture", b, mi);
+            }
+        }
+        for (const std::string& d : u.shader_dirs) {
+            std::error_code ec;
+            for (fs::directory_iterator it(d, ec), end; !ec && it != end; it.increment(ec)) {
+                uint64_t h; bool ps, patch;
+                if (it->is_symlink(ec) || !it->is_regular_file(ec) || !shader_file_name(it->path().filename().string(), &h, &ps, &patch)) continue;
+                snprintf(b, sizeof b, "%s_%016llx", ps ? "ps" : "vs", (unsigned long long)h);
+                claim("shader", b, mi);
+            }
+        }
+    }
+    for (auto& kv : keyed) {
+        if (kv.second.size() < 2) continue;
+        const size_t nl = kv.first.find('\n');
+        Conflict c;
+        c.kind = kv.first.substr(0, nl); c.what = kv.first.substr(nl + 1);
+        for (int mi : kv.second) c.mods.push_back(uses[(size_t)mi].name);
+        c.winner = c.mods.back();
+        out.push_back(c);
+    }
+    /* packed-file patches: the game applies them by (file index, offset, name), so the later one in that order wins the overlap */
+    for (auto& kv : ranged) {
+        std::vector<Rng>& v = kv.second;
+        std::stable_sort(v.begin(), v.end(), [](const Rng& a, const Rng& c) {
+            if (a.order[0] != c.order[0]) return a.order[0] < c.order[0];
+            if (a.order[1] != c.order[1]) return a.order[1] < c.order[1];
+            return a.order_name < c.order_name; });
+        std::set<std::pair<int, int>> done;
+        for (size_t i = 0; i < v.size(); i++)
+            for (size_t j = i + 1; j < v.size(); j++) {
+                if (v[i].mod == v[j].mod || !(v[i].lo < v[j].hi && v[j].lo < v[i].hi)) continue;
+                if (!done.insert({ (int)i, (int)j }).second) continue;
+                const size_t nl = kv.first.find('\n');
+                Conflict c;
+                c.kind = kv.first.substr(0, nl);
+                c.what = kv.first.substr(nl + 1) + " (" + v[i].tag + " and " + v[j].tag + ")";
+                c.mods = { uses[(size_t)v[i].mod].name, uses[(size_t)v[j].mod].name };
+                c.winner = c.mods.back();
+                out.push_back(c);
+                if (out.size() > 400) return out;
+            }
+    }
+    /* data patches: overlapping bytes between mods */
+    struct Pr { uint64_t lo, hi; int mod; std::string id; };
+    std::vector<Pr> pr;
+    {
+        std::map<std::string, int> idx;
+        for (size_t i = 0; i < uses.size(); i++) idx[uses[i].dir] = (int)i;
+        for (const modpatch::Enabled& e : modpatch::enabled_patches(s)) {
+            auto it = idx.find(e.mod_dir);
+            if (it == idx.end()) continue;
+            for (const modpatch::Write& w : e.patch.writes) pr.push_back({ w.addr, (uint64_t)w.addr + w.bytes.size(), it->second, e.patch.id });
+        }
+    }
+    std::stable_sort(pr.begin(), pr.end(), [](const Pr& a, const Pr& c) { return a.lo < c.lo; });
+    std::set<std::pair<std::string, std::string>> seen;
+    for (size_t i = 0; i < pr.size() && out.size() <= 400; i++)
+        for (size_t j = i + 1; j < pr.size() && pr[j].lo < pr[i].hi; j++) {
+            if (pr[i].mod == pr[j].mod) continue;
+            const Pr& a = pr[i].mod < pr[j].mod ? pr[i] : pr[j];
+            const Pr& c = pr[i].mod < pr[j].mod ? pr[j] : pr[i];
+            const std::string k1 = uses[(size_t)a.mod].dir + "/" + a.id, k2 = uses[(size_t)c.mod].dir + "/" + c.id;
+            if (!seen.insert({ k1, k2 }).second) continue;
+            snprintf(b, sizeof b, "0x%08llX", (unsigned long long)(pr[j].lo));
+            Conflict cf;
+            cf.kind = "patch"; cf.what = std::string("bytes at ") + b + " (" + a.id + " and " + c.id + ")";
+            cf.mods = { uses[(size_t)a.mod].name, uses[(size_t)c.mod].name };
+            cf.winner = cf.mods.back();
+            out.push_back(cf);
+        }
+    return out;
+}
+
+std::string conflict_line(const Conflict& c)
+{
+    std::string m;
+    for (const std::string& x : c.mods) m += (m.empty() ? "" : ", ") + x;
+    return c.kind + " " + c.what + ": " + m + " -> " + c.winner + " wins";
+}
+
+/* ---- the env the loaders read ---- */
+static void put_env(const char* name, const std::string& v)
+{
+    if (!getenv(name)) { port_settings_put(name, v.c_str()); return; }   /* registers it for a restart's environment */
+#ifdef _WIN32
+    _putenv_s(name, v.c_str());
+#else
+    setenv(name, v.c_str(), 1);
+#endif
+}
+static std::vector<std::string> split_bar(const char* e)
+{
+    std::vector<std::string> v;
+    for (const char* p = e; p && *p;) {
+        const char* q = strchr(p, '|');
+        const size_t n = q ? (size_t)(q - p) : strlen(p);
+        if (n) v.emplace_back(p, n);
+        p = q ? q + 1 : p + n;
+    }
+    return v;
+}
+static std::string join_bar(const std::vector<std::string>& v)
+{
+    std::string o;
+    for (const std::string& s : v) o += (o.empty() ? "" : "|") + s;
+    return o;
+}
+
+/* The folders for the texture loader: whatever PS3RECOMP_TEXPACK_DIR already
+ * names (user/texpack) first, then the mods' in reverse load order (the last
+ * enabled mod wins). `shaders`: the same for PS3RECOMP_SHADER_MODS, but the
+ * mods go before the remaster's own folder, which they may override. */
+std::string kit_env_value(const std::vector<std::string>& existing, const std::vector<Use>& uses, bool shaders)
+{
+    std::vector<std::string> mine;
+    for (size_t i = uses.size(); i-- > 0;) {
+        const std::vector<std::string>& d = shaders ? uses[i].shader_dirs : uses[i].tex_dirs;
+        for (size_t k = d.size(); k-- > 0;)
+            if (d[k].find('|') == std::string::npos) mine.push_back(d[k]);
+    }
+    std::vector<std::string> v = existing;
+    size_t at = v.size();
+    if (shaders && !v.empty()) {
+        const std::string& last = v.back();
+        const std::string tail = "remaster/shaders";
+        if (last.size() >= tail.size() && last.compare(last.size() - tail.size(), tail.size(), tail) == 0) at = v.size() - 1;
+    }
+    for (const std::string& m : mine)
+        if (std::find(v.begin(), v.end(), m) == v.end()) { v.insert(v.begin() + (long)at, m); at++; }
+    return join_bar(v);
+}
+
 void export_env(const port_settings* s)
 {
     static std::string keep, cache;
+    const std::vector<Use> uses = enabled_uses(s);
     keep = roots_env(s);
-    if (keep.empty()) return;
-    const char* ud = getenv("PS3_USER_DIR");
-    cache = std::string(ud && *ud ? ud : "user") + "/modcache";
-    port_settings_put("PS3_MODFMT_ROOTS", keep.c_str());
-    port_settings_put("PS3_MODFMT_CACHE", cache.c_str());
+    if (!keep.empty()) {
+        const char* ud = getenv("PS3_USER_DIR");
+        cache = std::string(ud && *ud ? ud : "user") + "/modcache";
+        port_settings_put("PS3_MODFMT_ROOTS", keep.c_str());
+        port_settings_put("PS3_MODFMT_CACHE", cache.c_str());
+    }
+    /* loose files mirroring USRDIR, in load order. settings.cpp hands over the plain mods (no mod.json);
+     * a mod.json mod with files/ and no options joins them here, so the whole list stays in load order. */
+    {
+        std::string plain, all;
+        for (const Use& u : uses) {
+            if (u.files_dir.empty()) continue;
+            const std::string root = std::string(mods_dir_of()) + "/" + u.dir;
+            all += (all.empty() ? "" : "|") + root;
+            if (!u.manager) plain += (plain.empty() ? "" : "|") + root;
+        }
+        const char* cur = getenv("PS3_MODS");
+        if (all != plain && (!cur || plain == cur)) put_env("PS3_MODS", all);
+    }
+    /* textures and shaders of the mods, behind the player's own folders */
+    bool any_tex = false, any_sh = false;
+    for (const Use& u : uses) { any_tex |= !u.tex_dirs.empty(); any_sh |= !u.shader_dirs.empty(); }
+    if (any_tex) put_env("PS3RECOMP_TEXPACK_DIR", kit_env_value(split_bar(getenv("PS3RECOMP_TEXPACK_DIR")), uses, false));
+    if (any_sh) put_env("PS3RECOMP_SHADER_MODS", kit_env_value(split_bar(getenv("PS3RECOMP_SHADER_MODS")), uses, true));
+    for (const Use& u : uses) {
+        const SdkCounts c = [&] { Info m; read_info(mods_dir_of(), u.dir, m); m.dir = u.dir; return sdk_counts(mods_dir_of(), m, u.manager); }();
+        if (c.textures || c.shaders || c.patches || c.patches_bad || c.loose)
+            fprintf(stderr, "[mods] %s: %d texture(s), %d shader file(s), %d data patch(es)%s, %d loose file(s)\n", u.dir.c_str(), c.textures,
+                    c.shaders, c.patches, c.patches_bad ? (" (+" + std::to_string(c.patches_bad) + " refused)").c_str() : "", c.loose);
+    }
+    for (const Conflict& c : conflicts(s)) fprintf(stderr, "[mods] clash: %s\n", conflict_line(c).c_str());
+    modpatch::configure(s);
 }
 
 /* ---- zips ---- */
 /* ADAPTED from SamiEnazi/infamous2-port ppu_fs_mods_zip.h: kModExt / kProgram. */
-static const char* const kModExt[] = { "json", "xpps", "xpp", "dds", "bin", "png", "jpg", "jpeg", "txt", "md" };
+static const char* const kModExt[] = { "json", "xpps", "xpp", "dds", "bin", "png", "jpg", "jpeg", "txt", "md",
+                                       "ini", "hlsl", "patch", "bik" };   /* the kit: data patches, shaders, loose videos */
 static const char* const kProgram[] = {
     "exe", "dll", "bat", "cmd", "ps1", "psm1", "psd1", "ps1xml", "vbs", "vbe", "vb", "js", "jse", "wsf", "wsh", "ws",
     "msi", "msp", "mst", "scr", "com", "pif", "cpl", "hta", "lnk", "url", "scf", "inf", "reg", "chm", "msc",

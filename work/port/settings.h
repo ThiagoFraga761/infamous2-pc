@@ -47,6 +47,7 @@ typedef struct port_settings {
     int kbm_invert_y;       /* PS3RECOMP_KBM_INVERT_Y */
     int kbm_deadzone;       /* the stick's starting deflection, percent 0..60: PS3RECOMP_KBM_DEADZONE */
     char kbm_map[1024];     /* "Key=ACTION ..." over the default layout: PS3RECOMP_KBM_MAP */
+    int kbm_prompts;        /* button glyphs of the prompts: 0 auto (the device in use), 1 pad, 2 keys: PS3RECOMP_KBM_PROMPTS */
     /* [coop]: online co-op in the host's world (coop_session.c, the Wi-Fi icon's panel).
      * Kept with or without the co-op mod in the build, so the file round-trips. */
     int coop_port;          /* UDP port hosted on / joined at by default, 1024..65534 (47100; video +1) */
@@ -91,7 +92,7 @@ enum {
     PORT_PIN_SHARPEN = 1 << 15, PORT_PIN_KBM = 1 << 16, PORT_PIN_KBM_SENS = 1 << 17,
     PORT_PIN_KBM_INVERT_Y = 1 << 18, PORT_PIN_KBM_DEADZONE = 1 << 19,
     PORT_PIN_ULTRAWIDE = 1 << 20, PORT_PIN_ASYNC_EFFECTS = 1 << 21,
-    PORT_PIN_KBM_MAP = 1 << 22,
+    PORT_PIN_KBM_MAP = 1 << 22, PORT_PIN_KBM_PROMPTS = 1 << 23,
 };
 
 /* Before port_settings_export: each field whose variable is set takes the

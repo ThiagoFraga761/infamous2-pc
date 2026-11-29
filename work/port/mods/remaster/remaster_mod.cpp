@@ -26,7 +26,7 @@ struct Opts {
     int shadow_scale;     /* 1..4: 1024x1024 map at S x the resolution scale  PS3RECOMP_SHADOW_SCALE */
     int shadow_pcf;       /* 2 (the RSX's 2x2), 3, 5                     PS3RECOMP_SHADOW_PCF */
     int reflect_scale;    /* 1..2: 256x256 water reflection             PS3RECOMP_REFLECT_SCALE */
-    int lod_pct;          /* draw distance, percent of the game's, 100..400  PS3RECOMP_LOD_SCALE */
+    int lod_pct;          /* draw distance, percent of the game's, 25..400  PS3RECOMP_LOD_SCALE */
     int texpack;          /* load user/texpack/                          PS3RECOMP_TEXPACK_DIR */
     int texdump;          /* write user/texdump/                         PS3RECOMP_TEXPACK_DUMP */
     int shaders;          /* the shader patches (user/shaders, then the mod's)  PS3RECOMP_SHADER_MODS */
@@ -35,11 +35,12 @@ struct Opts {
     int grade;            /* 0 original, 1 remaster (shaders/ps_5436b45c32b0505f.patch, RM_GRADE) */
     int sharpen;          /* 0..100: CAS on the scene before the HUD (RM_SHARPEN); 0 with the upscaler mod */
     int dither;           /* 0/1: one 8-bit level of dither in the composite (RM_DITHER) */
+    int water;            /* 0 original, 1 remaster (shaders/ps_2401e875b4809c52.patch + ps_5ee9dc0970b7367b.patch, RM_WATER) */
 };
 
 /* draw_distance stays the game's: 150% cost 26% of the frame in the heavy area for no change
  * on screen there (docs/REMASTER.md). */
-const Opts k_recommended = { 16, 1, 2, 5, 2, 100, 1, 0, 1, 0, 1, 1, 30, 1 };
+const Opts k_recommended = { 16, 1, 2, 5, 2, 100, 1, 0, 1, 0, 1, 1, 30, 1, 1 };
 
 int on(const port_settings* s)
 {
@@ -60,7 +61,7 @@ Opts read(const port_settings* s)
     o.shadow_pcf = port_mod_opt_int(SEC, "shadow_pcf", k_recommended.shadow_pcf, 2, 5);
     if (o.shadow_pcf == 4) o.shadow_pcf = 5;
     o.reflect_scale = port_mod_opt_int(SEC, "reflect_scale", k_recommended.reflect_scale, 1, 2);
-    o.lod_pct = port_mod_opt_int(SEC, "draw_distance", k_recommended.lod_pct, 100, 400);
+    o.lod_pct = port_mod_opt_int(SEC, "draw_distance", k_recommended.lod_pct, 25, 400);
     o.texpack = port_mod_opt_int(SEC, "texture_pack", k_recommended.texpack, 0, 1);
     o.texdump = port_mod_opt_int(SEC, "texture_dump", k_recommended.texdump, 0, 1);
     o.shaders = port_mod_opt_int(SEC, "shader_mods", k_recommended.shaders, 0, 1);
@@ -70,6 +71,8 @@ Opts read(const port_settings* s)
     o.grade = g ? (strcmp(g, "remaster") == 0 || strcmp(g, "1") == 0) : k_recommended.grade;
     o.sharpen = port_mod_opt_int(SEC, "sharpen", k_recommended.sharpen, 0, 100);
     o.dither = port_mod_opt_int(SEC, "dither", k_recommended.dither, 0, 1);
+    const char* w = port_mod_opt(SEC, "water");
+    o.water = w ? (strcmp(w, "remaster") == 0 || strcmp(w, "1") == 0) : k_recommended.water;
     return o;
 }
 
@@ -96,6 +99,7 @@ void write(const Opts& o)
     port_mod_opt_set(SEC, "grade", o.grade ? "remaster" : "original");
     set_int("sharpen", o.sharpen);
     set_int("dither", o.dither);
+    port_mod_opt_set(SEC, "water", o.water ? "remaster" : "original");
 }
 
 std::string user_dir()
@@ -167,10 +171,10 @@ extern "C" void remaster_mod_export(const port_settings* s)
     if (o.sharpen && !sharp)
         fprintf(stderr, "[remaster] sharpening left to %s\n", upscaler ? "the upscaler's RCAS" : "[video] sharpen");
     static std::string defines;
-    char d[128];
-    snprintf(d, sizeof d, "RM_GRADE=%d,RM_SHARPEN=%.2f,RM_DITHER=%d", o.grade, sharp / 100.0, o.dither);
+    char d[256];
+    snprintf(d, sizeof d, "RM_GRADE=%d,RM_SHARPEN=%.2f,RM_DITHER=%d,RM_WATER=%d", o.grade, sharp / 100.0, o.dither, o.water);
     defines = d;
-    const int composite = o.grade || sharp || o.dither;
+    const int composite = o.grade || sharp || o.dither || o.water;
     if (composite) port_settings_put("PS3RECOMP_SHADER_DEFINES", defines.c_str());
     static std::string texdir, dumpdir, shdirs, shdump;
     if (o.texpack) { texdir = user_dir() + "/texpack"; port_settings_put("PS3RECOMP_TEXPACK_DIR", texdir.c_str()); }
@@ -187,10 +191,10 @@ extern "C" void remaster_mod_export(const port_settings* s)
     if (o.shader_dump) { shdump = user_dir() + "/shader_dump"; port_settings_put("PS3RECOMP_SHADER_DUMPDIR", shdump.c_str()); }
     fprintf(stderr, "[remaster] on: aniso %d, particles %d, shadow x%d pcf %d, reflection x%d, "
                     "draw distance %d%%, texture pack %d (dump %d), shader mods %d (dump %d), ssao %d, "
-                    "grade %s, sharpen %d, dither %d\n",
+                    "grade %s, sharpen %d, dither %d, water %s\n",
             o.aniso, o.particles, o.shadow_scale, o.shadow_pcf, o.reflect_scale, o.lod_pct,
             o.texpack, o.texdump, o.shaders, o.shader_dump, o.ssao, o.grade ? "remaster" : "original",
-            sharp, o.dither);
+            sharp, o.dither, o.water ? "remaster" : "original");
 }
 
 void remaster_mod_ui(port_settings& s, void (*save)())
@@ -223,7 +227,7 @@ void remaster_mod_ui(port_settings& s, void (*save)())
     int ri = o.reflect_scale - 1;
     if (ImGui::Combo("Reflexo da água", &ri, k_rf_names, 2)) { o.reflect_scale = ri + 1; changed = true; }
     int lod = o.lod_pct;
-    if (ImGui::SliderInt("Distância de detalhe", &lod, 100, 400, lod == 100 ? "Do jogo" : "%d%%", ImGuiSliderFlags_AlwaysClamp))
+    if (ImGui::SliderInt("Distância de detalhe", &lod, 25, 400, lod == 100 ? "Do jogo" : "%d%%", ImGuiSliderFlags_AlwaysClamp))
         o.lod_pct = lod;
     if (ImGui::IsItemDeactivatedAfterEdit()) changed = true;
 
@@ -238,6 +242,9 @@ void remaster_mod_ui(port_settings& s, void (*save)())
     if (ImGui::IsItemDeactivatedAfterEdit()) changed = true;
     b = o.dither != 0;
     if (ImGui::Checkbox("Dither contra faixas no céu e na névoa", &b)) { o.dither = b; changed = true; }
+    static const char* const k_water_names[] = { "Original", "Remaster" };
+    int wi = o.water ? 1 : 0;
+    if (ImGui::Combo("Água (ondas finas e reflexo suave)", &wi, k_water_names, 2)) { o.water = wi; changed = true; }
 
     b = o.texpack != 0;
     if (ImGui::Checkbox("Pacote de texturas (user/texpack)", &b)) { o.texpack = b; changed = true; }

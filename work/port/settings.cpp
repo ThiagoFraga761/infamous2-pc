@@ -6,6 +6,9 @@
 #ifdef INFAMOUS_MOD_UPSCALE
 #include "mods/upscale/upscale_mod.h"
 #endif
+#ifdef INFAMOUS_MOD_SKIPCUT
+#include "mods/skipcut/skipcut_mod.h"
+#endif
 
 #include <cctype>
 #include <cerrno>
@@ -119,6 +122,7 @@ void port_settings_defaults(port_settings* s)
     s->kbm_sens = 100;
     s->kbm_invert_y = 0;
     s->kbm_deadzone = 20;
+    s->kbm_prompts = 0;
     s->coop_port = 47100;
     s->coop_quality = 1;
     s->coop_split = 0;
@@ -189,6 +193,13 @@ static void set_hundredths(int* dst, const std::string& v, int lo, int hi)
 }
 
 /* An integer in [lo, hi], else the old value. */
+static const char* const k_prompt_names[] = { "auto", "pad", "kbm" };
+static int prompts_from_text(const char* v)
+{
+    const int c = v ? tolower((unsigned char)v[0]) : 0;   /* pad, kbm; anything else is auto */
+    return c == 'p' ? 1 : c == 'k' ? 2 : 0;
+}
+
 static void set_int(int* dst, const std::string& v, int lo, int hi)
 {
     char* end = nullptr;
@@ -269,6 +280,7 @@ int port_settings_load(port_settings* s, const char* path)
             else if (k == "invert_y") set_int(&s->kbm_invert_y, v, 0, 1);
             else if (k == "deadzone") set_hundredths(&s->kbm_deadzone, v, 0, 60);
             else if (k == "map") snprintf(s->kbm_map, sizeof s->kbm_map, "%s", v.c_str());
+            else if (k == "prompts") s->kbm_prompts = prompts_from_text(v.c_str());
         } else if (section == "coop") {
             if (k == "port") set_int(&s->coop_port, v, 1024, 65534);
             else if (k == "peer") {
@@ -336,6 +348,7 @@ int port_settings_save(const port_settings* in, const char* path)
     if (s_pinned & PORT_PIN_KBM_INVERT_Y)  out.kbm_invert_y = s_file.kbm_invert_y;
     if (s_pinned & PORT_PIN_KBM_DEADZONE)  out.kbm_deadzone = s_file.kbm_deadzone;
     if (s_pinned & PORT_PIN_KBM_MAP)       memcpy(out.kbm_map, s_file.kbm_map, sizeof out.kbm_map);
+    if (s_pinned & PORT_PIN_KBM_PROMPTS)   out.kbm_prompts = s_file.kbm_prompts;
     std::string dir = path;
     const size_t slash = dir.find_last_of("/\\");
     if (slash != std::string::npos) {
@@ -389,6 +402,7 @@ int port_settings_save(const port_settings* in, const char* path)
             "invert_y = %d\n"
             "deadzone = %.2f    ; where the stick starts on the smallest motion, 0..0.60\n"
             "map = %s ; Key=BUTTON over the default layout, e.g. F=SQUARE Q=NONE\n"
+            "prompts = %s ; button icons on screen: auto (the device in use), pad (PlayStation), kbm (the keys above)\n"
             "\n[coop]\n"
             "port = %d          ; UDP port to host on / join at (the video uses this + 1)\n"
             "peer = %s ; the friend's address last joined\n"
@@ -412,6 +426,7 @@ int port_settings_save(const port_settings* in, const char* path)
             s->voice, s->text, s->fps_limit, s->fps_counter, s->record_thread, s->async_effects,
             s->skip_launcher, s->fullres_particles, s->aniso, s->mods_on, s->mod_coop_chars,
             s->kbm, s->kbm_sens / 100.0, s->kbm_invert_y, s->kbm_deadzone / 100.0, s->kbm_map,
+            k_prompt_names[s->kbm_prompts >= 0 && s->kbm_prompts <= 2 ? s->kbm_prompts : 0],
             s->coop_port, s->coop_peer, s->coop_quality, s->coop_split, s->coop_icon, s->coop_overlay_video,
             s->coop_code, s->coop_peer_code, s->coop_volume, s->coop_mute, s->coop_mouse, s->coop_mouse_sens / 100.0, s->coop_p2_skin, s->coop_p1_skin, s->coop_p2_char, s->coop_p2_powers);
     /* The mods' keys (s_mod_extra): the [mods] switches again under their
@@ -508,6 +523,7 @@ unsigned port_settings_from_env(port_settings* s)
     if ((v = getenv("PS3RECOMP_KBM_INVERT_Y")))  { s->kbm_invert_y = env_on(v); pin |= PORT_PIN_KBM_INVERT_Y; }
     if ((v = getenv("PS3RECOMP_KBM_DEADZONE")))  { set_hundredths(&s->kbm_deadzone, v, 0, 60); pin |= PORT_PIN_KBM_DEADZONE; }
     if ((v = getenv("PS3RECOMP_KBM_MAP")))       { snprintf(s->kbm_map, sizeof s->kbm_map, "%s", v); pin |= PORT_PIN_KBM_MAP; }
+    if ((v = getenv("PS3RECOMP_KBM_PROMPTS")))   { s->kbm_prompts = prompts_from_text(v); pin |= PORT_PIN_KBM_PROMPTS; }
     s_pinned = pin;
     return pin;
 }
@@ -586,6 +602,7 @@ void port_settings_export(const port_settings* s)
     put("PS3RECOMP_KBM_INVERT_Y", s->kbm_invert_y ? "1" : "0");
     snprintf(b, sizeof b, "%.2f", s->kbm_deadzone / 100.0); put("PS3RECOMP_KBM_DEADZONE", b);
     if (s->kbm_map[0]) put("PS3RECOMP_KBM_MAP", s->kbm_map);
+    put("PS3RECOMP_KBM_PROMPTS", k_prompt_names[s->kbm_prompts >= 0 && s->kbm_prompts <= 2 ? s->kbm_prompts : 0]);
     if (s->mod_coop_chars) {   /* docs/MODS.md: off = the game's own Cole for both players */
         if (s->coop_p2_char[0] && strcmp(s->coop_p2_char, "cole")) put("PS3RECOMP_COOP_P2_CHAR", s->coop_p2_char);
         if (s->coop_p2_skin[0]) put("PS3RECOMP_COOP_P2_SKIN", s->coop_p2_skin);
@@ -621,6 +638,9 @@ void port_settings_export(const port_settings* s)
 #endif
 #ifdef INFAMOUS_MOD_UPSCALE
     upscale_mod_export(s);
+#endif
+#ifdef INFAMOUS_MOD_SKIPCUT
+    skipcut_mod_export(s);
 #endif
 }
 

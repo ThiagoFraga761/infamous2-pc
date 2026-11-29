@@ -46,6 +46,10 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#ifdef _WIN32   /* the Windows CRT has no aligned_alloc; these buffers are never freed */
+#  include <malloc.h>
+#  define aligned_alloc(a, n) _aligned_malloc((n), (a))
+#endif
 #include <string.h>
 #include <time.h>
 #include <immintrin.h>

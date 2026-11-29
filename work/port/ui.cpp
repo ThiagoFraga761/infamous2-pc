@@ -13,6 +13,9 @@
 #ifdef INFAMOUS_MOD_UPSCALE
 #include "mods/upscale/upscale_mod.h"
 #endif
+#ifdef INFAMOUS_MOD_SKIPCUT
+#include "mods/skipcut/skipcut_mod.h"
+#endif
 
 #include <cstdio>
 #include <cstdlib>
@@ -25,6 +28,8 @@
 #ifdef PS3RECOMP_UI
 
 #include "imgui.h"
+#include "ui_kit.h"
+#include "ui_covers.h"
 #include "rsx_ui.h"
 
 #include <SDL2/SDL.h>
@@ -36,6 +41,7 @@
 #include "coop_auth.h"
 #include "coop_netui.h"
 #include "coop_session.h"
+#include "coop_ally.h"
 #endif
 
 #include <atomic>
@@ -88,6 +94,7 @@ extern "C" void cellPad_kbm_set_enabled(int on);
 extern "C" void cellPad_kbm_set_sensitivity(float s);
 extern "C" void cellPad_kbm_set_invert_y(int on);
 extern "C" void cellPad_kbm_set_deadzone(float d);
+extern "C" void cellPad_prompt_set_mode(int mode);
 extern "C" const char* cellPad_kbm_binding(int i, char* key, int keycap);
 extern "C" int cellPad_kbm_set_map(const char* spec);
 extern "C" int cellPad_kbm_get_map(char* out, int cap);
@@ -156,7 +163,7 @@ void style()
     ImGuiStyle& s = ImGui::GetStyle();
     ImGui::StyleColorsDark(&s);
     s.WindowRounding = 10.0f; s.FrameRounding = 6.0f; s.TabRounding = 6.0f;
-    s.GrabRounding = 6.0f; s.PopupRounding = 6.0f;
+    s.GrabRounding = 6.0f; s.PopupRounding = 6.0f; s.TabRounding = 10.0f; s.TabBarBorderSize = 1.0f;
     s.WindowPadding = ImVec2(22, 18); s.FramePadding = ImVec2(12, 7);
     s.ItemSpacing = ImVec2(12, 12); s.WindowBorderSize = 0.0f;
     ImVec4* c = s.Colors;
@@ -166,9 +173,12 @@ void style()
     c[ImGuiCol_FrameBg]         = ImVec4(0.11f, 0.14f, 0.20f, 1.00f);
     c[ImGuiCol_FrameBgHovered]  = ImVec4(0.15f, 0.20f, 0.29f, 1.00f);
     c[ImGuiCol_FrameBgActive]   = ImVec4(0.17f, 0.24f, 0.35f, 1.00f);
-    c[ImGuiCol_Tab]             = ImVec4(0.10f, 0.13f, 0.19f, 1.00f);
-    c[ImGuiCol_TabHovered]      = ImVec4(0.18f, 0.40f, 0.55f, 1.00f);
-    c[ImGuiCol_TabSelected]     = ImVec4(0.13f, 0.42f, 0.60f, 1.00f);
+    c[ImGuiCol_Tab]             = ImVec4(1.00f, 1.00f, 1.00f, 0.04f);
+    c[ImGuiCol_TabHovered]      = ImVec4(0.27f, 0.78f, 1.00f, 0.22f);
+    c[ImGuiCol_TabSelected]     = ImVec4(0.27f, 0.78f, 1.00f, 0.30f);
+    c[ImGuiCol_TabSelectedOverline] = accent;
+    c[ImGuiCol_TabDimmed]       = ImVec4(1.00f, 1.00f, 1.00f, 0.03f);
+    c[ImGuiCol_TabDimmedSelected] = ImVec4(0.27f, 0.78f, 1.00f, 0.24f);
     c[ImGuiCol_Button]          = ImVec4(0.13f, 0.18f, 0.27f, 1.00f);
     c[ImGuiCol_ButtonHovered]   = ImVec4(0.18f, 0.40f, 0.55f, 1.00f);
     c[ImGuiCol_ButtonActive]    = ImVec4(0.20f, 0.52f, 0.72f, 1.00f);
@@ -553,42 +563,125 @@ void coop_chars_block(port_settings& s)
 #endif
 }
 
-/* The mods that are the port's own, each one a header with its state and its options. */
+/* Each built-in mod's colour on its drawn cover. */
+ImU32 mod_tint(const char* id)
+{
+    if (!strcmp(id, "coop")) return IM_COL32(48, 110, 230, 255);
+    if (!strcmp(id, "chars")) return IM_COL32(226, 120, 40, 255);
+    if (!strcmp(id, "upscale")) return IM_COL32(40, 170, 120, 255);
+    if (!strcmp(id, "remaster")) return IM_COL32(200, 150, 40, 255);
+    if (!strcmp(id, "skipcut")) return IM_COL32(200, 50, 70, 255);
+    return 0;
+}
+
+/* One of the port's own mods as a card: its name, whether it is in this build and on, a switch, a line about
+ * it, and its options under "Opções". `body` draws the options; `key_on` is the switch (null: none here). */
+template <class Body>
+void mod_card(const char* id, const char* name, const char* about, bool built, bool on, bool* switch_on,
+              bool can_switch, Body body, const char* extra_button = nullptr, bool* extra_pressed = nullptr)
+{
+    const float fs = ImGui::GetFontSize();
+    ImGui::PushID(id);
+    uik::card_begin("##card", built && on);
+    /* user/covers/<id>.png when the player put one there, else a drawn cover in the mod's colour */
+    covers::draw(id, covers::user_cover(id), name, built && on, fs * 8.5f, mod_tint(id));
+    ImGui::SameLine(0, fs * 0.9f);
+    ImGui::BeginGroup();
+    uik::title_text(name, 1.0f, IM_COL32(244, 247, 252, 255));
+    ImGui::SameLine();
+    uik::chip(!built ? "FORA DO BUILD" : on ? "LIGADO" : "DESLIGADO", !built ? uik::k_dim : on ? uik::k_ok : uik::k_dim);
+    if (built && switch_on) {
+        uik::right_align(fs * 2.5f);
+        uik::toggle("on", switch_on, can_switch);
+    }
+    hint(about);
+    if (built && extra_button) {
+        if (ImGui::Button(extra_button) && extra_pressed) *extra_pressed = true;
+    }
+    ImGui::EndGroup();
+    if (ImGui::TreeNodeEx("Opções", ImGuiTreeNodeFlags_SpanAvailWidth)) { body(); ImGui::TreePop(); }
+    uik::card_end();
+    ImGui::PopID();
+}
+
+/* The mods that are the port's own. */
 void builtin_mods(port_settings& s)
 {
     auto sw = [](const char* key, int def) { return port_mod_opt_int("mods", key, def, 0, 1) != 0; };
-    auto head = [](const char* name, const char* state) {
-        char b[160];
-        snprintf(b, sizeof b, "%s  [%s]###bi_%s", name, state, name);
-        return ImGui::CollapsingHeader(b);
-    };
 #ifdef INFAMOUS_COOP
     const bool coop_built = true;
+    cr_status st; cr_get_status(&st);
+    bool coop_on = coop_mod_on();
+    bool open_net = false;
+    mod_card("coop", "Co-op: tela dividida e online", "Um segundo jogador na mesma tela, ou um amigo entrando no seu mundo pela internet.",
+             true, coop_on, &coop_on, st.state == CR_OFF, [&] { coop_block(s); }, coop_on ? "JOGAR ONLINE: hospedar ou entrar" : nullptr, &open_net);
+    if (coop_on != coop_mod_on()) { port_mod_opt_set("mods", "coop", coop_on ? "1" : "0"); save(); ui_visible_refresh(); }
+    if (open_net) g_net_open = true;
+    bool chars_on = s.mod_coop_chars != 0;
+    mod_card("chars", "Co-op: personagens e skins", "Escolha quem é o segundo jogador e a skin de cada um.",
+             true, chars_on, &chars_on, true, [&] { coop_chars_block(s); });
+    if (chars_on != (s.mod_coop_chars != 0)) { s.mod_coop_chars = chars_on; save(); }
 #else
     const bool coop_built = false;
+    mod_card("coop", "Co-op: tela dividida e online", "Um segundo jogador na mesma tela, ou um amigo entrando no seu mundo.",
+             false, false, nullptr, false, [&] { coop_block(s); });
+    mod_card("chars", "Co-op: personagens e skins", "Escolha quem é o segundo jogador e a skin de cada um.",
+             false, false, nullptr, false, [&] { coop_chars_block(s); });
 #endif
-    if (head("Co-op: tela dividida e online", !coop_built ? "fora do build" : coop_mod_on() ? "ligado" : "desligado")) coop_block(s);
-    if (head("Co-op: personagens e skins", !coop_built ? "fora do build" : s.mod_coop_chars ? "ligado" : "desligado")) coop_chars_block(s);
+    (void)coop_built;
+    {
+        bool on = sw("upscale", 0);
 #ifdef INFAMOUS_MOD_UPSCALE
-    if (head("Upscaler temporal", sw("upscale", 0) ? "ligado" : "desligado")) upscale_mod_ui(s, save);
+        mod_card("upscale", "Upscaler temporal", "FSR, XeSS ou DLSS para renderizar menos pixels e ampliar.", true, on, &on, true,
+                 [&] { upscale_mod_ui(s, save); });
+        if (on != sw("upscale", 0)) { port_mod_opt_set("mods", "upscale", on ? "1" : "0"); save(); }
 #else
-    if (head("Upscaler temporal", "fora do build")) {
-        ImGui::TextDisabled("Não está neste build.");
-        hint("cmake -DINFAMOUS_MOD_UPSCALE=ON em work/port (docs/UPSCALERS.md).");
-    }
+        mod_card("upscale", "Upscaler temporal", "FSR, XeSS ou DLSS para renderizar menos pixels e ampliar.", false, false, nullptr, false,
+                 [&] { ImGui::TextDisabled("Não está neste build."); hint("cmake -DINFAMOUS_MOD_UPSCALE=ON em work/port (docs/UPSCALERS.md)."); });
 #endif
+    }
+    {
+        bool on = sw("remaster", 1);
 #ifdef INFAMOUS_MOD_REMASTER
-    if (head("Remaster", sw("remaster", 1) ? "ligado" : "desligado")) remaster_mod_ui(s, save);
+        mod_card("remaster", "Remaster", "Texturas, sombras e cor que o PS3 não desenhava: o jogo mais próximo do que era para ser.", true, on, &on, true,
+                 [&] { remaster_mod_ui(s, save); });
+        if (on != sw("remaster", 1)) { port_mod_opt_set("mods", "remaster", on ? "1" : "0"); save(); }
 #else
-    if (head("Remaster", "fora do build")) {
-        ImGui::TextDisabled("Não está neste build.");
-        hint("cmake -DINFAMOUS_MOD_REMASTER=ON em work/port (docs/REMASTER.md).");
-    }
+        mod_card("remaster", "Remaster", "Texturas, sombras e cor que o PS3 não desenhava.", false, false, nullptr, false,
+                 [&] { ImGui::TextDisabled("Não está neste build."); hint("cmake -DINFAMOUS_MOD_REMASTER=ON em work/port (docs/REMASTER.md)."); });
 #endif
-    (void)sw;
+    }
+    {
+        bool on = sw("skipcut", 1);
+#ifdef INFAMOUS_MOD_SKIPCUT
+        mod_card("skipcut", "Pular cutscenes", "Segure START para pular um vídeo, e \"Pular vídeo\" no menu de pausa de toda cutscene.",
+                 true, on, &on, true, [&] { skipcut_mod_ui(s, save); });
+        if (on != sw("skipcut", 1)) { skipcut_mod_set_on(on); save(); }
+#else
+        mod_card("skipcut", "Pular cutscenes", "Segure START para pular um vídeo, e \"Pular vídeo\" no menu de pausa.", false, false, nullptr, false,
+                 [&] { ImGui::TextDisabled("Não está neste build."); hint("cmake -DINFAMOUS_MOD_SKIPCUT=ON em work/port (docs/MODS.md)."); });
+#endif
+    }
 }
 
 /* PS3_UI_TAB=mods: the options open on the Mods tab (for a screenshot of it). */
+/* PS3_UI_MODTAB=comm|add: the start screen's Mods page opens on that tab (for a screenshot of it). */
+ImGuiTabItemFlags modpage_tab_flags(const char* which)
+{
+    static const char* want = getenv("PS3_UI_MODTAB");
+    static bool used = false;
+    if (!used && want && !strcmp(want, which)) { used = true; return ImGuiTabItemFlags_SetSelected; }
+    return 0;
+}
+
+ImGuiTabItemFlags skins_tab_flags()   /* PS3_UI_TAB=skins: the F1 menu opens on the Skins tab (for a screenshot) */
+{
+    static int pending = -1;
+    if (pending < 0) { const char* t = getenv("PS3_UI_TAB"); pending = t && !strcmp(t, "skins"); }
+    if (pending == 1) { pending = 2; return ImGuiTabItemFlags_SetSelected; }
+    return 0;
+}
+
 ImGuiTabItemFlags mods_tab_flags()
 {
     static int pending = -1;
@@ -607,6 +700,161 @@ void page_mods(port_settings& s)
     community_mods_ui(s, save);
     hint("As opções desta aba valem a partir da próxima vez que o jogo abrir, salvo onde está dito que valem na hora.");
 }
+
+
+#ifdef INFAMOUS_COOP
+bool primary_btn_skin(bool enabled)
+{
+    ImGui::BeginDisabled(!enabled);
+    ImGui::PushStyleColor(ImGuiCol_Button, uik::k_accent);
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, uik::mix(uik::k_accent, IM_COL32(255, 255, 255, 255), 0.2f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, uik::mix(uik::k_accent, IM_COL32(0, 0, 0, 255), 0.2f));
+    ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(4, 12, 20, 255));
+    const bool hit = ImGui::Button("USAR ESTA SKIN", ImVec2(ImGui::GetFontSize() * 11.0f, 0));
+    ImGui::PopStyleColor(4);
+    ImGui::EndDisabled();
+    return hit;
+}
+#endif
+
+void g_skins_tab_mark();
+#ifdef INFAMOUS_COOP
+/* ---- the F1 menu's Skins page: Cole's costume while the game runs ----
+ * The game keeps a table of the hero's skins; the ones this save has unlocked can be worn. The change is the game's
+ * own (coop_ally.h): the world reloads in place, 2-3 s of black, Cole stays where he is. Left and right pick, the
+ * button wears. */
+const char* skin_label(const char* id)
+{
+    if (!strcmp(id, "cole_default")) return "Padrão";
+    if (!strcmp(id, "cole_gold_amp")) return "Amp dourado";
+    if (!strcmp(id, "cole_jbintro")) return "Introdução (JB)";
+    if (!strcmp(id, "cole_kessler")) return "Kessler";
+    return !strncmp(id, "cole_", 5) ? id + 5 : id;
+}
+ImU32 skin_color(const char* id)
+{
+    if (!strcmp(id, "cole_gold_amp")) return IM_COL32(244, 196, 64, 255);
+    if (!strcmp(id, "cole_jbintro")) return IM_COL32(110, 232, 190, 255);
+    if (!strcmp(id, "cole_kessler")) return IM_COL32(176, 188, 208, 255);
+    return uik::k_accent;
+}
+
+/* A round arrow button; dir -1 left, +1 right. Not on the pad's focus path: the d-pad and the arrow keys pick. */
+bool skin_arrow(const char* id, int dir, float r, bool enabled)
+{
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);
+    ImGui::BeginDisabled(!enabled);
+    const bool hit = ImGui::InvisibleButton(id, ImVec2(r * 2, r * 2));
+    ImGui::EndDisabled();
+    ImGui::PopItemFlag();
+    const bool hot = ImGui::IsItemHovered() && enabled;
+    ImDrawList* d = ImGui::GetWindowDrawList();
+    const ImVec2 c(p.x + r, p.y + r);
+    d->AddCircleFilled(c, r, hot ? uik::alpha(uik::k_accent, 0.35f) : IM_COL32(255, 255, 255, enabled ? 24 : 10));
+    d->AddCircle(c, r, uik::alpha(uik::k_accent, hot ? 0.9f : 0.35f), 0, ImGui::GetFontSize() * 0.08f);
+    const float a = r * 0.34f, t = ImGui::GetFontSize() * 0.14f;
+    const ImU32 col = enabled ? IM_COL32(236, 240, 248, 255) : IM_COL32(120, 128, 140, 255);
+    d->AddLine(ImVec2(c.x - dir * a * 0.6f, c.y - a), ImVec2(c.x + dir * a * 0.6f, c.y), col, t);
+    d->AddLine(ImVec2(c.x + dir * a * 0.6f, c.y), ImVec2(c.x - dir * a * 0.6f, c.y + a), col, t);
+    return hit && enabled;
+}
+
+void page_skins()
+{
+    g_skins_tab_mark();
+    const float fs = ImGui::GetFontSize();
+    coop_skin_info sk[8];
+    const int n = coop_skins_snapshot(sk, 8);
+    char asked[24] = "";
+    const int st = coop_skin_state(asked, sizeof asked);
+    static double t_req = -100.0;   /* when this page asked for a change */
+    int cur = -1;
+    for (int i = 0; i < n; i++) if (sk[i].current) cur = i;
+    const bool busy = (st == SKIN_ASKED || st == SKIN_CHANGING) && ImGui::GetTime() - t_req < 10.0;
+
+    uik::title_text("SKINS DO COLE", 0.9f, uik::k_accent);
+    hint("Escolha com as setas e troque. O jogo recarrega o mundo no mesmo lugar (2 a 3 segundos de tela preta). "
+         "Só valem as skins que este save já liberou.");
+    ImGui::Spacing();
+    if (n == 0) {
+        uik::card_begin("##skinwait", false);
+        ImGui::TextUnformatted(busy ? "Trocando a skin..." : "O mundo ainda está carregando, ou o jogo está fora de uma fase.");
+        uik::card_end();
+        return;
+    }
+    static int sel = -1;
+    static char sel_name[24] = "";
+    if (sel < 0 || sel >= n || strcmp(sk[sel].name, sel_name) != 0) {   /* the list changed under us: find the same skin, else the worn one */
+        int f = -1;
+        for (int i = 0; i < n; i++) if (!strcmp(sk[i].name, sel_name)) f = i;
+        sel = f >= 0 ? f : cur >= 0 ? cur : 0;
+    }
+    {   /* PS3_UI_SKIN_SEL=<id>: start on that skin; PS3_UI_SKIN_AUTO=1 also asks for it after a few seconds (tests) */
+        static bool seeded = false;
+        const char* want = getenv("PS3_UI_SKIN_SEL");
+        if (!seeded && want && want[0]) {
+            seeded = true;
+            for (int i = 0; i < n; i++) if (strstr(sk[i].name, want)) sel = i;
+        }
+        static double t_auto = 0.0; static bool asked_once = false;
+        const char* au = getenv("PS3_UI_SKIN_AUTO");
+        if (au && au[0] == '1' && !asked_once && !busy) {
+            if (t_auto == 0.0) t_auto = ImGui::GetTime();
+            if (ImGui::GetTime() - t_auto > 4.0) { asked_once = true; t_req = ImGui::GetTime(); coop_skin_request(sk[sel].name); }
+        }
+    }
+    if (!busy) {
+        const bool l = ImGui::IsKeyPressed(ImGuiKey_LeftArrow, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadDpadLeft, false);
+        const bool r = ImGui::IsKeyPressed(ImGuiKey_RightArrow, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadDpadRight, false);
+        if (l) sel = (sel + n - 1) % n;
+        if (r) sel = (sel + 1) % n;
+    }
+
+    const float W = ImGui::GetContentRegionAvail().x, H = fs * 12.8f;
+    const ImVec2 p0 = ImGui::GetCursorScreenPos(), p1(p0.x + W, p0.y + H);
+    ImDrawList* d = ImGui::GetWindowDrawList();
+    const ImU32 col = skin_color(sk[sel].name);
+    d->AddRectFilled(p0, p1, IM_COL32(255, 255, 255, 10), fs);
+    d->AddRectFilledMultiColor(p0, ImVec2(p1.x, p0.y + H * 0.55f), uik::alpha(col, 0.20f), uik::alpha(col, 0.20f), uik::alpha(col, 0.0f), uik::alpha(col, 0.0f));
+    d->AddRect(p0, p1, uik::alpha(col, 0.5f), fs, 0, fs * 0.07f);
+    const ImVec2 mid((p0.x + p1.x) * 0.5f, p0.y + H * 0.34f);
+    d->AddCircleFilled(mid, fs * 3.0f, uik::alpha(col, 0.14f));
+    d->AddCircle(mid, fs * 3.0f, uik::alpha(col, 0.7f), 0, fs * 0.1f);
+    d->AddCircleFilled(mid, fs * 1.2f, uik::alpha(col, 0.55f));
+    ImFont* tf = (ImFont*)rsx_ui_title_font();
+    const char* name = skin_label(sk[sel].name);
+    const float ns = fs * 1.9f;
+    const ImVec2 nsz = tf ? tf->CalcTextSizeA(ns, 1e9f, 0, name) : ImGui::CalcTextSize(name);
+    if (tf) d->AddText(tf, ns, ImVec2(mid.x - nsz.x * 0.5f, p0.y + H * 0.60f), IM_COL32(244, 247, 252, 255), name);
+    else d->AddText(ImVec2(mid.x - nsz.x * 0.5f, p0.y + H * 0.60f), IM_COL32(244, 247, 252, 255), name);
+    const char* tag = sk[sel].current ? "EM USO" : sk[sel].open ? "LIBERADA" : "BLOQUEADA";
+    const ImU32 tag_col = sk[sel].current ? uik::k_accent : sk[sel].open ? uik::k_ok : uik::k_warn;
+    const ImVec2 tsz = ImGui::CalcTextSize(tag);
+    const ImVec2 tp(mid.x - tsz.x * 0.5f - fs * 0.6f, p0.y + H * 0.60f + ns * 1.15f);
+    d->AddRectFilled(tp, ImVec2(tp.x + tsz.x + fs * 1.2f, tp.y + tsz.y + fs * 0.4f), uik::alpha(tag_col, 0.2f), fs);
+    d->AddText(ImVec2(tp.x + fs * 0.6f, tp.y + fs * 0.2f), tag_col, tag);
+    for (int i = 0; i < n; i++) {   /* where in the row */
+        const float x = mid.x + (i - (n - 1) * 0.5f) * fs * 1.1f, y = p1.y - fs * 0.8f;
+        d->AddCircleFilled(ImVec2(x, y), i == sel ? fs * 0.28f : fs * 0.2f, i == sel ? col : IM_COL32(255, 255, 255, 60));
+    }
+    const float ar = fs * 1.4f;
+    ImGui::SetCursorScreenPos(ImVec2(p0.x + fs * 1.0f, p0.y + H * 0.34f - ar));
+    if (skin_arrow("##skinprev", -1, ar, !busy && n > 1)) sel = (sel + n - 1) % n;
+    ImGui::SetCursorScreenPos(ImVec2(p1.x - fs * 1.0f - ar * 2, p0.y + H * 0.34f - ar));
+    if (skin_arrow("##skinnext", 1, ar, !busy && n > 1)) sel = (sel + 1) % n;
+    ImGui::SetCursorScreenPos(ImVec2(p0.x, p1.y + fs * 0.8f));
+
+    const bool can = !busy && !sk[sel].current && sk[sel].open;
+    snprintf(sel_name, sizeof sel_name, "%s", sk[sel].name);
+    if (primary_btn_skin(can)) { t_req = ImGui::GetTime(); coop_skin_request(sk[sel].name); }
+    ImGui::SameLine();
+    if (busy) ImGui::TextUnformatted("Trocando a skin: o mundo recarrega...");
+    else if (st == SKIN_LOCKED) ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.35f, 1.0f), "O jogo não liberou essa skin neste save.");
+    else if (!sk[sel].open) ImGui::TextDisabled("Bloqueada neste save: libere no jogo para poder usar.");
+    else if (sk[sel].current) ImGui::TextDisabled("O Cole já está com essa skin.");
+}
+#endif
 
 void page_controller(port_settings& s)
 {
@@ -847,6 +1095,19 @@ void page_kbm_options(port_settings& s)
     if (ImGui::IsItemDeactivatedAfterEdit()) save();
     pin_end(PORT_PIN_KBM_DEADZONE);
     ImGui::EndDisabled();
+    /* The icons of the game's prompts ("Segure R1 ..."): outside the keyboard switch, a
+     * player on a pad can still pick "keys" to see them. */
+    {
+        static const char* const names[] = { "Automático (o último usado)", "Botões do PlayStation", "Teclas e mouse" };
+        int pm = s.kbm_prompts >= 0 && s.kbm_prompts <= 2 ? s.kbm_prompts : 0;
+        pin_begin(PORT_PIN_KBM_PROMPTS);
+        if (ImGui::Combo("Ícones dos botões na tela", &pm, names, 3)) {
+            s.kbm_prompts = pm;
+            cellPad_prompt_set_mode(pm);
+            save();
+        }
+        pin_end(PORT_PIN_KBM_PROMPTS);
+    }
     hint("O mouse faz o papel do analógico direito: a câmera gira na velocidade do próprio jogo, "
          "ainda sem mira 1:1. \"Início do giro\" é onde o analógico começa no menor movimento: "
          "suba se o mouse devagar não mexe a câmera, desça se ela dá tranco. O mouse é capturado "
@@ -924,16 +1185,21 @@ std::string restart_note(const port_settings& s)
     return n;
 }
 
+bool g_skins_tab = false;   /* the Skins tab was drawn last frame: the menu steps aside so Cole stays in view */
+void g_skins_tab_mark() { g_skins_tab = true; }
+
 void draw_menu()
 {
     port_settings& s = *port_settings_get();
     ImGuiIO& io = ImGui::GetIO();
-    ImGui::GetBackgroundDrawList()->AddRectFilled(ImVec2(0, 0), io.DisplaySize, IM_COL32(0, 0, 0, 150));
+    const bool skins_view = g_skins_tab;
+    g_skins_tab = false;
+    ImGui::GetBackgroundDrawList()->AddRectFilled(ImVec2(0, 0), io.DisplaySize, IM_COL32(0, 0, 0, skins_view ? 45 : 150));
     const float fs = ImGui::GetFontSize();
-    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f), ImGuiCond_Always,
-                            ImVec2(0.5f, 0.5f));
+    if (skins_view) ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.03f, io.DisplaySize.y * 0.5f), ImGuiCond_Always, ImVec2(0.0f, 0.5f));
+    else ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
     ImGui::SetNextWindowSize(ImVec2(fs * 38.0f < io.DisplaySize.x * 0.92f ? fs * 38.0f : io.DisplaySize.x * 0.92f,
-                                    fs * 26.0f < io.DisplaySize.y * 0.9f ? fs * 26.0f : io.DisplaySize.y * 0.9f),
+                                    fs * 28.0f < io.DisplaySize.y * 0.9f ? fs * 28.0f : io.DisplaySize.y * 0.9f),
                              ImGuiCond_Always);
     ImGui::Begin("inFAMOUS 2  ·  Opções", nullptr,
                  ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse |
@@ -943,6 +1209,9 @@ void draw_menu()
         if (ImGui::BeginTabItem("Idioma")) { page_language(s); ImGui::EndTabItem(); }
         if (ImGui::BeginTabItem("Desempenho")) { page_performance(s); ImGui::EndTabItem(); }
         if (ImGui::BeginTabItem("Mods", nullptr, mods_tab_flags())) { page_mods(s); ImGui::EndTabItem(); }
+#ifdef INFAMOUS_COOP
+        if (ImGui::BeginTabItem("Skins", nullptr, skins_tab_flags())) { page_skins(); ImGui::EndTabItem(); }
+#endif
         if (ImGui::BeginTabItem("Controle e saves")) { page_controller(s); ImGui::EndTabItem(); }
         if (ImGui::BeginTabItem("Teclado e mouse")) { page_kbm(s); ImGui::EndTabItem(); }
 #ifdef INFAMOUS_COOP
@@ -1124,35 +1393,173 @@ void play()
  * this is that menu, over the disc's own picture (PIC1.PNG). Continue, a new
  * game (the game's own new-game screen), load a save, the port's options,
  * quit. A pad moves through it as a keyboard or a mouse does. */
-enum MenuPage { MENU_MAIN, MENU_LOAD, MENU_NEW, MENU_OPTIONS };
+enum MenuPage { MENU_MAIN, MENU_LOAD, MENU_NEW, MENU_MODS, MENU_OPTIONS };
 MenuPage g_page = MENU_MAIN;
 bool g_page_focus = true;      /* focus the page's first item on its first frame */
+double g_page_t0 = 0.0;        /* when the page was entered: the rows slide in from here */
+int g_page_epoch = 0;          /* bumped on every page change: row animations start from their state then */
+int g_row_i = 0;               /* row counter of this frame, for the staggered entry */
 
-const ImU32 k_accent = IM_COL32(70, 200, 255, 255);
+const ImU32 k_accent = uik::k_accent;
+const ImU32 k_red = uik::k_red;
+ImU32 col_a(ImU32 c, float a) { return uik::alpha(c, a); }                 /* c with its alpha multiplied by a */
+ImU32 col_mix(ImU32 a, ImU32 b, float t) { return uik::mix(a, b, t); }
+float ease_out(float x) { x = x < 0 ? 0 : x > 1 ? 1 : x; return 1 - (1 - x) * (1 - x) * (1 - x); }
 
-/* One line of the menu: big text, an optional line under it, a bar beside
- * the one under the pointer or the pad. */
-bool menu_item(const char* id, const char* label, const char* sub, float scale = 1.0f)
+/* Entry of row n of this page: 0..1, each row a little after the one above. */
+float row_entry(int n)
+{
+    return ease_out((float)((ImGui::GetTime() - g_page_t0 - n * 0.045) / 0.3));
+}
+
+enum MenuIcon { MI_PLAY, MI_NEW, MI_LOAD, MI_MODS, MI_GEAR, MI_POWER, MI_BACK };
+
+/* Icons from lines and circles: sharp at any resolution, no image files. */
+void menu_icon(MenuIcon k, ImVec2 c, float s, ImU32 col)
+{
+    ImDrawList* d = ImGui::GetWindowDrawList();
+    const float t = s * 0.13f > 1.0f ? s * 0.13f : 1.0f;
+    auto P = [&](float x, float y) { return ImVec2(c.x + x * s, c.y + y * s); };
+    switch (k) {
+    case MI_PLAY:
+        d->AddTriangleFilled(P(-0.28f, -0.42f), P(-0.28f, 0.42f), P(0.46f, 0.0f), col);
+        break;
+    case MI_NEW:
+        d->AddLine(P(0, -0.42f), P(0, 0.42f), col, t * 1.2f);
+        d->AddLine(P(-0.42f, 0), P(0.42f, 0), col, t * 1.2f);
+        break;
+    case MI_LOAD:
+        d->AddRect(P(-0.46f, -0.3f), P(0.46f, 0.34f), col, s * 0.1f, 0, t);
+        d->AddLine(P(-0.46f, -0.1f), P(0.46f, -0.1f), col, t);
+        d->AddRectFilled(P(-0.46f, -0.44f), P(-0.08f, -0.3f), col, s * 0.05f);
+        break;
+    case MI_MODS:   /* three blocks and a fourth set apart: a kit of parts */
+        d->AddRect(P(-0.46f, -0.46f), P(-0.06f, -0.06f), col, s * 0.06f, 0, t);
+        d->AddRect(P(0.06f, -0.46f), P(0.46f, -0.06f), col, s * 0.06f, 0, t);
+        d->AddRect(P(-0.46f, 0.06f), P(-0.06f, 0.46f), col, s * 0.06f, 0, t);
+        d->AddRectFilled(P(0.08f, 0.08f), P(0.46f, 0.46f), col, s * 0.06f);
+        break;
+    case MI_GEAR:
+        d->AddCircle(c, s * 0.2f, col, 16, t);
+        for (int i = 0; i < 8; i++) {
+            const float a = i * 0.785398f;
+            d->AddLine(P(cosf(a) * 0.32f, sinf(a) * 0.32f), P(cosf(a) * 0.5f, sinf(a) * 0.5f), col, t * 1.4f);
+        }
+        d->AddCircle(c, s * 0.36f, col, 24, t);
+        break;
+    case MI_POWER:
+        d->PathArcTo(c, s * 0.4f, -1.0f, 4.14f, 20);
+        d->PathStroke(col, 0, t);
+        d->AddLine(P(0, -0.5f), P(0, -0.08f), col, t * 1.2f);
+        break;
+    case MI_BACK:
+        d->AddLine(P(0.3f, 0), P(-0.4f, 0), col, t * 1.1f);
+        d->AddLine(P(-0.4f, 0), P(-0.1f, -0.3f), col, t * 1.1f);
+        d->AddLine(P(-0.4f, 0), P(-0.1f, 0.3f), col, t * 1.1f);
+        break;
+    }
+}
+
+/* "Completo: 24%" in a save's detail line -> 24, or -1. */
+float save_pct(const std::string& detail)
+{
+    const size_t pc = detail.find('%');
+    if (pc == std::string::npos || pc == 0) return -1.0f;
+    size_t a = pc;
+    while (a > 0 && isdigit((unsigned char)detail[a - 1])) a--;
+    if (a == pc) return -1.0f;
+    const long v = strtol(detail.substr(a, pc - a).c_str(), nullptr, 10);
+    return (float)(v > 100 ? 100 : v);
+}
+
+/* One row of the menu: an icon in a disc, the label in the title face, an
+ * optional line under it, and for a save a progress bar. The row under the
+ * pointer or the pad lights: tinted background, the bar on the left, the disc
+ * filled. `anim` eases between the two states. */
+bool menu_row(const char* id, const char* label, const char* sub, MenuIcon ic, float pct = -1.0f,
+              bool hero = false, bool quiet = false, const char* badge = nullptr, const char* right = nullptr)
 {
     const float fs = ImGui::GetFontSize();
     ImFont* tf = (ImFont*)rsx_ui_title_font();
-    const float big = fs * 1.75f * scale;
-    const float h = big * 1.25f + (sub ? fs * 1.35f : 0.0f);
+    const bool tall = hero || pct >= 0.0f;                    /* label, line, bar: content from the top */
+    const float h = hero ? fs * 5.6f : tall ? fs * 5.2f : (sub ? fs * 3.5f : fs * 2.9f);
+    const float w = ImGui::GetContentRegionAvail().x;
     const ImVec2 p = ImGui::GetCursorScreenPos();
     if (g_page_focus) { ImGui::SetKeyboardFocusHere(); g_page_focus = false; }
-    const bool pressed = ImGui::Selectable(id, false, 0, ImVec2(ImGui::GetContentRegionAvail().x, h));
+    const bool pressed = ImGui::Selectable(id, false, 0, ImVec2(w, h));
     const bool hot = ImGui::IsItemHovered() || ImGui::IsItemFocused();
+    float* anim = ImGui::GetStateStorage()->GetFloatRef(ImGui::GetItemID(), 0.0f);
+    int* seen = ImGui::GetStateStorage()->GetIntRef(ImGui::GetItemID() ^ 0x5bd1e995u, -1);
+    if (*seen != g_page_epoch) { *anim = hot ? 1.0f : 0.0f; *seen = g_page_epoch; }   /* no flash from the last visit */
+    const float dt = ImGui::GetIO().DeltaTime;
+    *anim += ((hot ? 1.0f : 0.0f) - *anim) * (dt * 14.0f > 1.0f ? 1.0f : dt * 14.0f);
+    const float k = *anim;
+    const float e = row_entry(g_row_i++);
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    if (hot) dl->AddRectFilled(p, ImVec2(p.x + fs * 0.22f, p.y + h - fs * 0.25f), k_accent);
-    dl->AddText(tf, big, ImVec2(p.x + fs * 0.85f, p.y), hot ? IM_COL32(255, 255, 255, 255)
-                                                            : IM_COL32(190, 196, 206, 210), label);
-    if (sub)
-        dl->AddText(ImVec2(p.x + fs * 0.9f, p.y + big * 1.12f), hot ? IM_COL32(150, 215, 255, 255)
-                                                                    : IM_COL32(150, 158, 170, 190), sub);
+    const float ox = (1.0f - e) * fs * 1.6f;                 /* slides in from the left */
+    const ImVec2 a(p.x + ox, p.y), b(p.x + w + ox, p.y + h - fs * 0.35f);
+    const float r = fs * 0.95f;
+
+    ImU32 base = hero ? col_a(k_accent, 0.10f + 0.10f * k) : col_a(k_accent, 0.16f * k);
+    dl->AddRectFilled(a, b, col_a(base, e), r);
+    if (hero) dl->AddRect(a, b, col_a(k_accent, (0.30f + 0.5f * k) * e), r, 0, fs * 0.07f);
+    else if (k > 0.01f) dl->AddRect(a, b, col_a(k_accent, 0.35f * k * e), r, 0, fs * 0.06f);
+    const float bar = (b.y - a.y) * (0.34f + 0.3f * k);
+    dl->AddRectFilled(ImVec2(a.x, (a.y + b.y) * 0.5f - bar * 0.5f), ImVec2(a.x + fs * 0.2f, (a.y + b.y) * 0.5f + bar * 0.5f),
+                      col_a(k_accent, (hero ? 0.9f : k) * e), fs * 0.1f);
+
+    const float cy = tall ? a.y + fs * 2.3f : (a.y + b.y) * 0.5f;
+    const ImVec2 cc(a.x + fs * 1.9f, cy);
+    dl->AddCircleFilled(cc, fs * 1.05f, col_a(col_mix(IM_COL32(255, 255, 255, 22), k_accent, hero ? 0.55f + 0.45f * k : k), e));
+    menu_icon(ic, cc, fs * 1.15f, col_a(col_mix(IM_COL32(236, 240, 248, 235), IM_COL32(6, 14, 22, 255), hero ? 0.9f : k), e));
+
+    const float tx = a.x + fs * 3.6f;
+    const ImU32 lab = quiet ? col_mix(IM_COL32(150, 156, 168, 230), IM_COL32(255, 150, 140, 255), k)
+                            : col_mix(IM_COL32(212, 217, 228, 240), IM_COL32(255, 255, 255, 255), k);
+    const float ls = hero ? fs * 1.5f : fs * 1.2f;
+    const float ty = tall ? a.y + fs * 0.95f : (sub ? cc.y - fs * 1.0f : cc.y - ls * 0.5f);
+    const float rx = b.x - fs * 1.6f;                           /* right edge of the text area */
+    float rw = 0.0f;
+    if (right) {
+        rw = ImGui::CalcTextSize(right).x;
+        dl->AddText(ImVec2(rx - rw, ty + ls * 0.22f), col_a(IM_COL32(150, 160, 176, 220), e), right);
+        rw += fs * 0.9f;
+    }
+    dl->PushClipRect(ImVec2(tx, a.y), ImVec2(rx - rw, b.y), true);
+    dl->AddText(tf, ls, ImVec2(tx + k * fs * 0.2f, ty), col_a(lab, e), label);
+    dl->PopClipRect();
+    if (sub) {
+        dl->PushClipRect(ImVec2(tx, a.y), ImVec2(rx - (badge ? ImGui::CalcTextSize(badge).x + fs * 2.2f : 0.0f), b.y), true);
+        dl->AddText(ImVec2(tx + k * fs * 0.2f, ty + ls * 1.1f), col_a(col_mix(IM_COL32(150, 160, 176, 220), IM_COL32(170, 224, 255, 255), k), e), sub);
+        dl->PopClipRect();
+    }
+    if (pct >= 0.0f) {
+        char pc[16]; snprintf(pc, sizeof pc, "%d%%", (int)(pct > 100 ? 100 : pct));
+        const float pw = ImGui::CalcTextSize(pc).x;
+        const float bx0 = tx, bx1 = rx - pw - fs * 0.7f, by = b.y - fs * 1.15f, bh = fs * 0.3f;
+        dl->AddRectFilled(ImVec2(bx0, by), ImVec2(bx1, by + bh), col_a(IM_COL32(255, 255, 255, 30), e), bh);
+        const float fx = bx0 + (bx1 - bx0) * (pct > 100 ? 1.0f : pct / 100.0f);
+        if (fx > bx0 + 1) dl->AddRectFilledMultiColor(ImVec2(bx0, by), ImVec2(fx, by + bh), col_a(k_red, e), col_a(k_accent, e), col_a(k_accent, e), col_a(k_red, e));
+        dl->AddText(ImVec2(rx - pw, by + bh * 0.5f - ImGui::GetFontSize() * 0.5f), col_a(IM_COL32(200, 208, 220, 230), e), pc);
+    }
+    if (badge) {
+        const ImVec2 ts = ImGui::CalcTextSize(badge);
+        const float px = fs * 0.55f, py = fs * 0.18f;
+        const ImVec2 bp(rx - ts.x - px * 2, ty + ls * 1.1f - py * 0.5f);
+        dl->AddRectFilled(bp, ImVec2(bp.x + ts.x + px * 2, bp.y + ts.y + py * 2), col_a(k_accent, 0.2f * e), fs);
+        dl->AddText(ImVec2(bp.x + px, bp.y + py), col_a(k_accent, e), badge);
+    }
+    if (k > 0.02f) {                                           /* the chevron of the lit row */
+        const ImVec2 q(b.x - fs * 0.8f + (1.0f - k) * fs * 0.4f, cy);
+        const ImU32 cc2 = col_a(k_accent, k * e);
+        dl->AddLine(ImVec2(q.x - fs * 0.18f, q.y - fs * 0.3f), ImVec2(q.x + fs * 0.12f, q.y), cc2, fs * 0.11f);
+        dl->AddLine(ImVec2(q.x + fs * 0.12f, q.y), ImVec2(q.x - fs * 0.18f, q.y + fs * 0.3f), cc2, fs * 0.11f);
+    }
     return pressed;
 }
 
-/* PIC1.PNG filling the window, darkened on the left where the menu is. */
+/* The disc's picture filling the window, drifting slowly, with the left side
+ * dark where the menu is and soft shadow at the top and bottom. */
 void draw_backdrop(const ImVec2& d)
 {
     ImDrawList* bg = ImGui::GetBackgroundDrawList();
@@ -1162,71 +1569,133 @@ void draw_backdrop(const ImVec2& d)
         ImVec2 uv0(0, 0), uv1(1, 1);
         if (da > ia) { const float v = ia / da; uv0.y = (1 - v) * 0.5f; uv1.y = 1 - uv0.y; }
         else         { const float u = da / ia; uv0.x = (1 - u) * 0.5f; uv1.x = 1 - uv0.x; }
+        const float z = 0.012f + 0.012f * sinf((float)ImGui::GetTime() * 0.15f);   /* slow breathing zoom */
+        const ImVec2 c((uv0.x + uv1.x) * 0.5f, (uv0.y + uv1.y) * 0.5f);
+        uv0 = ImVec2(c.x + (uv0.x - c.x) * (1 - z), c.y + (uv0.y - c.y) * (1 - z));
+        uv1 = ImVec2(c.x + (uv1.x - c.x) * (1 - z), c.y + (uv1.y - c.y) * (1 - z));
         bg->AddImage((ImTextureID)(uintptr_t)tex, ImVec2(0, 0), d, uv0, uv1);
     } else {
         bg->AddRectFilledMultiColor(ImVec2(0, 0), d, IM_COL32(14, 22, 38, 255), IM_COL32(8, 12, 22, 255),
                                     IM_COL32(2, 3, 6, 255), IM_COL32(4, 6, 12, 255));
     }
-    const ImU32 dark = IM_COL32(0, 0, 0, 225), clear = IM_COL32(0, 0, 0, 0);
-    bg->AddRectFilledMultiColor(ImVec2(0, 0), ImVec2(d.x * 0.65f, d.y), dark, clear, clear, dark);
-    bg->AddRectFilled(ImVec2(0, 0), d, IM_COL32(0, 0, 0, g_page == MENU_OPTIONS ? 120 : 40));
+    const ImU32 dark = IM_COL32(2, 3, 7, 215), clear = IM_COL32(2, 3, 7, 0);
+    bg->AddRectFilledMultiColor(ImVec2(0, 0), ImVec2(d.x * 0.62f, d.y), dark, clear, clear, dark);
+    bg->AddRectFilledMultiColor(ImVec2(0, d.y * 0.7f), d, clear, clear, IM_COL32(2, 3, 7, 190), IM_COL32(2, 3, 7, 190));
+    bg->AddRectFilledMultiColor(ImVec2(0, 0), ImVec2(d.x, d.y * 0.18f), IM_COL32(2, 3, 7, 120), IM_COL32(2, 3, 7, 120), clear, clear);
+    if (g_page == MENU_OPTIONS || g_page == MENU_MODS) bg->AddRectFilled(ImVec2(0, 0), d, IM_COL32(0, 0, 0, 110));
 }
 
-void go_page(MenuPage p) { g_page = p; g_page_focus = true; }
+void go_page(MenuPage p) { g_page = p; g_page_focus = true; g_page_t0 = ImGui::GetTime(); g_page_epoch++; }
 
-/* A sub-page's name, in the menu's type. */
+/* A sub-page's name over its rows. */
 void page_title(const char* t)
 {
     const float fs = ImGui::GetFontSize();
     const ImVec2 p = ImGui::GetCursorScreenPos();
-    ImGui::GetWindowDrawList()->AddText((ImFont*)rsx_ui_title_font(), fs * 1.3f, ImVec2(p.x + fs * 0.85f, p.y),
-                                        k_accent, t);
-    ImGui::Dummy(ImVec2(0, fs * 2.0f));
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const float e = row_entry(g_row_i++);
+    dl->AddText((ImFont*)rsx_ui_title_font(), fs * 1.45f, ImVec2(p.x + fs * 0.5f + (1.0f - e) * fs, p.y), col_a(k_accent, e), t);
+    dl->AddRectFilled(ImVec2(p.x + fs * 0.5f, p.y + fs * 2.15f), ImVec2(p.x + fs * 3.0f, p.y + fs * 2.15f + fs * 0.16f), col_a(k_red, e), fs * 0.1f);
+    ImGui::Dummy(ImVec2(0, fs * 2.7f));
+}
+
+/* A key and what it does, as a small keycap and a word. Returns its width. */
+float key_hint(ImDrawList* dl, ImVec2 p, const char* key, const char* what)
+{
+    const float fs = ImGui::GetFontSize();
+    const ImVec2 ks = ImGui::CalcTextSize(key), ws = ImGui::CalcTextSize(what);
+    const float px = fs * 0.55f, py = fs * 0.22f;
+    dl->AddRectFilled(p, ImVec2(p.x + ks.x + px * 2, p.y + ks.y + py * 2), IM_COL32(255, 255, 255, 30), fs * 0.4f);
+    dl->AddRect(p, ImVec2(p.x + ks.x + px * 2, p.y + ks.y + py * 2), IM_COL32(255, 255, 255, 55), fs * 0.4f, 0, 1.0f);
+    dl->AddText(ImVec2(p.x + px, p.y + py), IM_COL32(236, 240, 248, 235), key);
+    dl->AddText(ImVec2(p.x + ks.x + px * 2 + fs * 0.5f, p.y + py), IM_COL32(176, 184, 198, 220), what);
+    return ks.x + px * 2 + fs * 0.5f + ws.x + fs * 1.4f;
 }
 
 void draw_start()
 {
     port_settings& s = *port_settings_get();
+    uik::title_font() = (ImFont*)rsx_ui_title_font();
     ImGuiIO& io = ImGui::GetIO();
     const ImVec2 d = io.DisplaySize;
     const float fs = ImGui::GetFontSize();
-    if (!g_saves_read) { read_saves(); g_saves_read = true; }
+    if (!g_saves_read) { read_saves(); g_saves_read = true; g_page_t0 = ImGui::GetTime(); }
+    g_row_i = 0;
+    {   /* PS3_UI_FPSLOG=1: how often the start screen is drawn, every 2 s, on stderr */
+        static int on = -1; static double t0 = 0; static int n = 0;
+        if (on < 0) { const char* e = getenv("PS3_UI_FPSLOG"); on = e && e[0] == '1'; }
+        if (on) { n++; const double t = ImGui::GetTime(); if (t0 == 0) t0 = t;
+                  if (t - t0 >= 2.0) { fprintf(stderr, "[ui] start screen: %.1f draws/s\n", n / (t - t0)); t0 = t; n = 0; } }
+    }
     draw_backdrop(d);
 
-    /* the title, top left */
+    /* the title lockup, top left: a small kicker, the name, a red-to-blue rule */
     ImDrawList* bg = ImGui::GetBackgroundDrawList();
     ImFont* tf = (ImFont*)rsx_ui_title_font();
-    const ImVec2 tp(d.x * 0.07f, d.y * 0.10f);
-    const float th = fs * 3.4f;
-    bg->AddText(tf, th, tp, IM_COL32(255, 255, 255, 255), "inFAMOUS 2");
-    bg->AddRectFilled(ImVec2(tp.x + 4, tp.y + th * 1.06f), ImVec2(tp.x + 4 + fs * 5.0f, tp.y + th * 1.06f + 5), k_accent);
+    const ImVec2 tp(d.x * 0.07f, d.y * 0.085f);
+    const float th = fs * 3.0f;
+    {
+        const char* kick = "PORT NATIVO PARA PC";
+        float x = tp.x + 3;
+        for (const char* c = kick; *c; c++) {                       /* letter-spaced */
+            char one[2] = {*c, 0};
+            bg->AddText(ImVec2(x, tp.y - fs * 0.2f), col_a(k_accent, 0.9f), one);
+            x += ImGui::CalcTextSize(one).x + fs * 0.16f;
+        }
+    }
+    const ImVec2 np(tp.x, tp.y + fs * 1.1f);
+    bg->AddText(tf, th, ImVec2(np.x + 2, np.y + 3), IM_COL32(0, 0, 0, 120), "inFAMOUS 2");
+    bg->AddText(tf, th, np, IM_COL32(255, 255, 255, 255), "inFAMOUS");
+    const float w1 = (tf ? tf : ImGui::GetFont())->CalcTextSizeA(th, 1e9f, 0, "inFAMOUS ").x;
+    bg->AddText(tf, th, ImVec2(np.x + w1, np.y), k_accent, "2");
+    const float ry = np.y + th * 1.08f;
+    bg->AddRectFilledMultiColor(ImVec2(tp.x + 4, ry), ImVec2(tp.x + 4 + fs * 4.2f, ry + fs * 0.26f), k_red, k_accent, k_accent, k_red);
 
     /* Circle, Escape: back to the main page. */
     if (g_page != MENU_MAIN && !g_kbm_cap.action &&
         (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false) || ImGui::IsKeyPressed(ImGuiKey_Escape, false)))
         go_page(MENU_MAIN);
 
-    const float top = tp.y + th * 1.06f + fs * 2.4f;
+    const float top = ry + fs * 2.2f;
+    const bool widgets = g_page == MENU_OPTIONS || g_page == MENU_MODS;
     const float width = g_page == MENU_OPTIONS ? (fs * 38.0f < d.x * 0.86f ? fs * 38.0f : d.x * 0.86f)
-                                               : (fs * 34.0f < d.x * 0.62f ? fs * 34.0f : d.x * 0.62f);
-    const float height = d.y - top - fs * 3.2f;
-    ImGui::SetNextWindowPos(ImVec2(tp.x - fs * 0.9f, top), ImGuiCond_Always);
-    ImGui::SetNextWindowSize(ImVec2(width, height), ImGuiCond_Always);
-    if (g_page != MENU_OPTIONS) ImGui::SetNextWindowBgAlpha(0.0f);
+                      : g_page == MENU_MODS    ? (fs * 44.0f < d.x * 0.9f ? fs * 44.0f : d.x * 0.9f)
+                                               : (fs * 29.0f < d.x * 0.62f ? fs * 29.0f : d.x * 0.62f);
+    const float maxh = d.y - top - fs * 3.4f;
+    ImGui::SetNextWindowPos(ImVec2(tp.x - fs * 0.7f, top), ImGuiCond_Always);
+    bool glass = !widgets;
+    if (glass) {
+        ImGui::SetNextWindowSizeConstraints(ImVec2(width, 0), ImVec2(width, maxh));
+        ImGui::SetNextWindowBgAlpha(0.0f);
+    } else {
+        ImGui::SetNextWindowSize(ImVec2(width, maxh), ImGuiCond_Always);
+    }
     ImGui::PushStyleColor(ImGuiCol_Header, ImVec4(0, 0, 0, 0));
     ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ImVec4(0, 0, 0, 0));
     ImGui::PushStyleColor(ImGuiCol_HeaderActive, ImVec4(0, 0, 0, 0));
     ImGui::PushStyleColor(ImGuiCol_NavHighlight, ImVec4(0, 0, 0, 0));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(fs * 0.5f, fs * 0.3f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(fs * 0.7f, fs * 0.7f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, fs * 1.3f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, glass ? 0.0f : 1.0f);
     ImGui::Begin("##start", nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
                  ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings |
-                 ImGuiWindowFlags_NoScrollbar);
+                 ImGuiWindowFlags_NoScrollbar | (glass ? ImGuiWindowFlags_AlwaysAutoResize : 0));
+    if (widgets) { ImGui::PopStyleVar(4); ImGui::PopStyleColor(4); }   /* these pages keep the widgets' own look */
+    /* the glass panel is drawn first, behind the rows; its height is last frame's */
+    if (glass) {
+        const ImVec2 wp = ImGui::GetWindowPos();
+        ImDrawList* wd = ImGui::GetWindowDrawList();
+        const float e = row_entry(0);
+        wd->AddRectFilled(wp, ImVec2(wp.x + width, wp.y + ImGui::GetWindowHeight()), IM_COL32(6, 8, 14, (int)(150 * e)), fs * 1.3f);
+        wd->AddRect(wp, ImVec2(wp.x + width, wp.y + ImGui::GetWindowHeight()), IM_COL32(255, 255, 255, (int)(26 * e)), fs * 1.3f, 0, 1.2f);
+    }
     bool go = false;
     switch (g_page) {
     case MENU_MAIN: {
         if (!g_saves.empty()) {
             const SaveInfo& n = g_saves[0];
-            const std::string sub = n.title + "   ·   " + n.detail + "   ·   " + n.when;
-            if (menu_item("##continue", "CONTINUAR", sub.c_str())) {
+            if (menu_row("##continue", "CONTINUAR", n.title.c_str(), MI_PLAY, save_pct(n.detail), true, false, nullptr, n.when.c_str())) {
                 /* The newest save. The game would pick its autosave itself;
                  * naming it only when it is another one keeps the usual
                  * start free of a backup. */
@@ -1235,16 +1704,20 @@ void draw_start()
                 go = true;
             }
         }
-        if (menu_item("##new", "NOVO JOGO", nullptr)) {
+        if (menu_row("##new", "NOVO JOGO", nullptr, MI_NEW)) {
             if (g_saves.empty()) { g_choice = -1; go = true; }   /* the game's new-game screen comes anyway */
             else go_page(MENU_NEW);
         }
-        if (!g_saves.empty() && menu_item("##load", "CARREGAR JOGO", nullptr)) go_page(MENU_LOAD);
-#ifdef INFAMOUS_COOP
-        if (coop_mod_on() && menu_item("##online", "JOGAR ONLINE", "Hospedar ou entrar no mundo de um amigo")) g_net_open = true;
-#endif
-        if (menu_item("##options", "OPÇÕES", nullptr)) go_page(MENU_OPTIONS);
-        if (menu_item("##quit", "SAIR", nullptr)) {
+        if (!g_saves.empty() && menu_row("##load", "CARREGAR JOGO", nullptr, MI_LOAD)) go_page(MENU_LOAD);
+        if (menu_row("##mods", "MODS", "Co-op online, upscaler, remaster e mods da comunidade", MI_MODS)) go_page(MENU_MODS);
+        if (menu_row("##options", "OPÇÕES", nullptr, MI_GEAR)) go_page(MENU_OPTIONS);
+        {
+            const ImVec2 q = ImGui::GetCursorScreenPos();
+            ImGui::GetWindowDrawList()->AddLine(ImVec2(q.x + fs * 0.4f, q.y + fs * 0.1f), ImVec2(q.x + ImGui::GetContentRegionAvail().x - fs * 0.4f, q.y + fs * 0.1f),
+                                                IM_COL32(255, 255, 255, 26));
+            ImGui::Dummy(ImVec2(0, fs * 0.4f));
+        }
+        if (menu_row("##quit", "SAIR", nullptr, MI_POWER, -1.0f, false, true)) {
             port_log_drain();
             _Exit(0);
         }
@@ -1253,45 +1726,76 @@ void draw_start()
         page_title("CARREGAR JOGO");
         for (int i = 0; i < (int)g_saves.size(); i++) {
             const SaveInfo& si = g_saves[i];
-            const std::string sub = si.detail + "   ·   " + si.when;
             char id[32]; snprintf(id, sizeof id, "##save%d", i);
-            if (menu_item(id, si.title.c_str(), sub.c_str(), 0.62f)) { g_choice = i; go = true; }
+            const float pc = save_pct(si.detail);
+            const std::string sub = pc >= 0 ? si.when : si.detail + "  ·  " + si.when;
+            if (menu_row(id, si.title.c_str(), sub.c_str(), MI_LOAD, pc, false, false, i == 0 ? "MAIS RECENTE" : nullptr)) { g_choice = i; go = true; }
         }
         ImGui::Spacing();
         hint("O jogo grava o autosave por cima do atual logo depois de carregar, como no PS3. "
              "Antes, os saves são copiados para user/backups.");
+        ImGui::Spacing();
+        if (menu_row("##loadback", "VOLTAR", nullptr, MI_BACK, -1.0f, false, true)) go_page(MENU_MAIN);
         break; }
     case MENU_NEW: {
         page_title("NOVO JOGO");
         hint("Abre a tela de jogo novo do próprio inFAMOUS 2. Quando o jogo novo salvar, o autosave atual "
              "é substituído, como no PS3; antes, todos os saves são copiados para user/backups.");
         ImGui::Spacing();
-        if (menu_item("##newyes", "COMEÇAR", nullptr, 0.8f)) { g_choice = -2; go = true; }
-        if (menu_item("##newno", "VOLTAR", nullptr, 0.8f)) go_page(MENU_MAIN);
+        if (menu_row("##newyes", "COMEÇAR", nullptr, MI_PLAY)) { g_choice = -2; go = true; }
+        if (menu_row("##newno", "VOLTAR", nullptr, MI_BACK, -1.0f, false, true)) go_page(MENU_MAIN);
         break; }
     case MENU_OPTIONS: {
-        ImGui::PopStyleColor(4);   /* the options' own widgets keep their colours */
         if (ImGui::BeginTabBar("pages")) {
             if (ImGui::BeginTabItem("Vídeo")) { page_video(s); ImGui::EndTabItem(); }
             if (ImGui::BeginTabItem("Idioma")) { page_language(s); ImGui::EndTabItem(); }
             if (ImGui::BeginTabItem("Desempenho")) { page_performance(s); ImGui::EndTabItem(); }
-            if (ImGui::BeginTabItem("Mods", nullptr, mods_tab_flags())) { page_mods(s); ImGui::EndTabItem(); }
             if (ImGui::BeginTabItem("Controle e saves")) { page_controller(s); ImGui::EndTabItem(); }
             if (ImGui::BeginTabItem("Teclado e mouse")) { page_kbm(s); ImGui::EndTabItem(); }
             ImGui::EndTabBar();
         }
         const std::string note = restart_note(s);
-        ImGui::SetCursorPosY(height - fs * 3.0f);
+        ImGui::SetCursorPosY(maxh - fs * 3.0f);
         ImGui::Separator();
         if (g_page_focus) { ImGui::SetKeyboardFocusHere(); g_page_focus = false; }
         if (ImGui::Button("VOLTAR", ImVec2(fs * 8.0f, fs * 1.8f))) go_page(MENU_MAIN);
         ImGui::SameLine();
         hint(note.empty() ? "As opções ficam gravadas. F1 (ou Select+Start segurados) abre esta tela no jogo."
                           : ("Ao entrar no jogo ele reabre para aplicar: " + note + ".").c_str());
-        ImGui::PushStyleColor(ImGuiCol_Header, ImVec4(0, 0, 0, 0));   /* rebalance the pop above */
-        ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ImVec4(0, 0, 0, 0));
-        ImGui::PushStyleColor(ImGuiCol_HeaderActive, ImVec4(0, 0, 0, 0));
-        ImGui::PushStyleColor(ImGuiCol_NavHighlight, ImVec4(0, 0, 0, 0));
+        break; }
+    case MENU_MODS: {
+        page_title("MODS");
+        ImGui::SetCursorPosY(ImGui::GetCursorPosY() - fs * 0.6f);
+        if (ImGui::BeginTabBar("modtabs")) {
+            if (ImGui::BeginTabItem("Incluídos no port")) {
+                ImGui::BeginChild("##modsbody", ImVec2(0, (maxh - fs * 8.6f > fs * 6.0f ? maxh - fs * 8.6f : fs * 6.0f)), false);
+                builtin_mods(s);
+                ImGui::EndChild();
+                ImGui::EndTabItem();
+            }
+            int n_on = 0;
+            const int n = community_mods_count(s, &n_on, save);
+            char lab[64]; snprintf(lab, sizeof lab, "Da comunidade (%d)###comm", n);
+            if (ImGui::BeginTabItem(lab, nullptr, modpage_tab_flags("comm"))) {
+                ImGui::BeginChild("##modsbody", ImVec2(0, (maxh - fs * 8.6f > fs * 6.0f ? maxh - fs * 8.6f : fs * 6.0f)), false);
+                community_mods_installed_ui(s, save);
+                ImGui::EndChild();
+                ImGui::EndTabItem();
+            }
+            if (ImGui::BeginTabItem("Adicionar um mod", nullptr, modpage_tab_flags("add"))) {
+                ImGui::BeginChild("##modsbody", ImVec2(0, (maxh - fs * 8.6f > fs * 6.0f ? maxh - fs * 8.6f : fs * 6.0f)), false);
+                community_mods_add_ui(s, save);
+                ImGui::EndChild();
+                ImGui::EndTabItem();
+            }
+            ImGui::EndTabBar();
+        }
+        ImGui::SetCursorPosY(maxh - fs * 3.0f);
+        ImGui::Separator();
+        if (g_page_focus) { ImGui::SetKeyboardFocusHere(); g_page_focus = false; }
+        if (ImGui::Button("VOLTAR", ImVec2(fs * 8.0f, fs * 1.8f))) go_page(MENU_MAIN);
+        ImGui::SameLine();
+        hint("Os mods valem a partir da próxima vez que o jogo abrir, salvo onde está dito que valem na hora.");
         break; }
     }
     if (g_backup_failed) {
@@ -1300,12 +1804,23 @@ void draw_start()
                            "Veja o log.");
         ImGui::PopStyleColor();
     }
+    if (widgets) {   /* balance what was popped after Begin, so the pops below hold on every page */
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, 0));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+        for (int i = 0; i < 4; i++) ImGui::PushStyleColor(ImGuiCol_Header, ImVec4(0, 0, 0, 0));
+    }
     ImGui::End();
+    ImGui::PopStyleVar(4);
     ImGui::PopStyleColor(4);
 
-    /* the controls, bottom left */
-    const char* keys = g_page == MENU_MAIN ? "X / Enter  selecionar" : "X / Enter  selecionar      O / Esc  voltar";
-    bg->AddText(ImVec2(tp.x, d.y - fs * 2.2f), IM_COL32(200, 205, 214, 200), keys);
+    /* the controls, bottom left, as keycaps */
+    {
+        ImVec2 q(tp.x, d.y - fs * 2.6f);
+        q.x += key_hint(bg, q, "X / Enter", "selecionar");
+        if (g_page != MENU_MAIN) key_hint(bg, q, "O / Esc", "voltar");
+    }
     if (go) play();
 }
 
@@ -1635,6 +2150,8 @@ void net_overlay()
 void draw(void*)
 {
     if (!g_styled) { style(); g_styled = true; }
+    covers::build_once();   /* the Mods tab's pictures, once, after the first frame that drew it */
+    uik::title_font() = (ImFont*)rsx_ui_title_font();
     /* PS3_UI_MENU=1: the F1 menu opens by itself in game (for a screenshot of it). */
     { static int once = -1;
       if (once < 0) { const char* m = getenv("PS3_UI_MENU"); once = m && m[0] == '1'; }
@@ -1656,9 +2173,37 @@ void draw(void*)
     if (port_settings_get()->fps_counter) draw_fps();
     if (rsx_ui_menu_open()) draw_menu();
 #endif
+#ifdef INFAMOUS_MOD_SKIPCUT
+    /* The mod turns the UI pass on while a video plays; when its hint ends, back to what the rest wants. */
+    { static int hinted = 0; const int h = skipcut_mod_draw();
+      if (hinted && !h) ui_visible_refresh();
+      hinted = h; }
+#endif
 }
 
 } /* namespace */
+
+/* A PNG as RGBA8, for the Mods tab's covers (ui_covers.h). */
+static bool cover_png(const char* path, std::vector<unsigned char>& rgba, int& w, int& h)
+{
+#ifdef PORT_HAVE_PNG
+    png_image im;
+    memset(&im, 0, sizeof im);
+    im.version = PNG_IMAGE_VERSION;
+    if (!png_image_begin_read_from_file(&im, path)) return false;
+    im.format = PNG_FORMAT_RGBA;
+    if (im.width > 8192 || im.height > 8192) { png_image_free(&im); return false; }
+    rgba.resize(PNG_IMAGE_SIZE(im));
+    const bool ok = png_image_finish_read(&im, nullptr, rgba.data(), 0, nullptr) != 0;
+    w = (int)im.width; h = (int)im.height;
+    png_image_free(&im);
+    if (!ok) fprintf(stderr, "[ui] cover %s: not a readable PNG\n", path);
+    return ok;
+#else
+    (void)path; (void)rgba; (void)w; (void)h;
+    return false;
+#endif
+}
 
 /* The disc's PIC1.PNG (PS3_GAME, beside USRDIR) for the start screen. */
 static void load_backdrop(const char* eboot)
@@ -1689,6 +2234,7 @@ static void load_backdrop(const char* eboot)
 
 void port_ui_init(int argc, char** argv)
 {
+    covers::decoder() = cover_png;
     g_boot = *port_settings_get();
     g_mods_boot = mods_signature(g_boot);
     g_argc = argc; g_argv = argv;
@@ -1717,6 +2263,7 @@ void port_ui_init(int argc, char** argv)
         if (!strcmp(pg, "load")) g_page = MENU_LOAD;
         else if (!strcmp(pg, "new")) g_page = MENU_NEW;
         else if (!strcmp(pg, "options")) g_page = MENU_OPTIONS;
+        else if (!strcmp(pg, "mods")) g_page = MENU_MODS;
     }
     if (g_want_start) g_go = 0;            /* port_ui_backend_ready decides */
 }

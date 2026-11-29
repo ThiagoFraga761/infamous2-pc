@@ -281,7 +281,12 @@ EOF
         ldd "$BIN" 2>/dev/null | awk '/\/(ucrt64|mingw64|clang64)\/bin\// {print $3}' | sort -u |
             while read -r dll; do cp "$dll" "$ROOT/"; done
         cp "$ROOT/work/port/windows/play.bat" "$ROOT/Jogar.bat"
-        LAUNCH="$ROOT\\Jogar.bat" ;;
+        LAUNCH="$ROOT\\Jogar.bat"
+        # Jogar.exe starts the game with no console window (the .bat's console takes the focus off the game
+        # and raises the touch keyboard on a handheld); Jogar.bat stays as the fallback.
+        if gcc -O2 -s -static -mwindows -municode "$ROOT/work/port/windows/launcher.c" -o "$ROOT/Jogar.exe" 2>/dev/null; then
+            LAUNCH="$ROOT\\Jogar.exe"
+        fi ;;
 esac
 
 # The firmware the game reads (/dev_flash): RPCS3's.
