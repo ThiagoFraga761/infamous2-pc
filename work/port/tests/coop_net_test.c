@@ -530,6 +530,9 @@ static void test_loopback(void) {
 }
 
 int main(void) {
+#ifdef _WIN32
+    timeBeginPeriod(1);   /* as main.cpp does: else Sleep(n) runs to 15.6 ms and the rate checks miss */
+#endif
     test_serialization();
     test_order_wrap();
     test_extrap_silence();

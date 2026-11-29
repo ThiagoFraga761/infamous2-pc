@@ -4,6 +4,7 @@
  * docs/MODS.md. The list of zips in Downloads and the install-from-a-zip page
  * follow the layout of SamiEnazi/infamous2-port's F2 > Mods page (MIT,
  * Copyright (c) 2026 Sami Enazi), in this port's own ImGui. */
+#ifdef PS3RECOMP_UI   /* ImGui only; every caller in ui.cpp is under the same guard */
 #include "modfmt_ui.h"
 #include "modfmt.h"
 #include "modpatch.h"
@@ -456,3 +457,5 @@ void community_mods_ui(port_settings& s, void (*save)())
     community_mods_installed_ui(s, save);
     community_mods_add_ui(s, save);
 }
+
+#endif /* PS3RECOMP_UI */
