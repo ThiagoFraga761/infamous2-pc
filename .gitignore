@@ -13,6 +13,10 @@
 !/.github/
 !/rpi/
 !/work/
+!/tools/
+
+/tools/*
+!/tools/setup/
 
 /work/*
 !/work/play.sh
@@ -28,6 +32,11 @@
 
 /work/port/*
 !/work/port/CMakeLists.txt
+!/work/port/ui_kit.h
+!/work/port/ui_covers.h
+!/work/port/prof_main.c
+!/work/port/watch_emutls.c
+!/work/port/pgo_dump.c
 !/work/port/main.cpp
 !/work/port/stubs.cpp
 !/work/port/port_cpu_check.c
@@ -97,6 +106,8 @@
 !/work/port/tools/kgen.py
 !/work/port/tools/kwide.py
 !/work/port/tools/kabi.py
+!/work/port/tools/kwide2.py
+!/work/port/tools/mingw64.cmake
 !/work/port/tools/kw/
 
 /work/tools/*
@@ -112,6 +123,7 @@
 !/work/tests/*.sh
 !/work/tests/autoplay.py
 !/work/tests/modkit_test.py
+!/work/tests/upscale_shake.py
 !/work/tests/modfmt_tools/
 
 /work/patches/*
