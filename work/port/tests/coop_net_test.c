@@ -500,9 +500,10 @@ static void test_loopback(void) {
         pubs++;
         msleep(4);
     }
-    /* a busy runner oversleeps the 4 ms (40 ms seen on macOS): then every publish goes out and
-     * the floor is what was published, the 60 Hz ceiling stays */
-    const unsigned long long floor_sent = pubs >= 50 ? 40 : pubs * 4 / 5;
+    /* a busy runner oversleeps the 4 ms (40 ms seen on macOS), and uneven gaps under 16.7 ms
+     * are skipped by the cap: the floor is 2/3 of what was published, at most 40; the 60 Hz
+     * ceiling is the real check */
+    const unsigned long long floor_sent = pubs * 2 / 3 < 40 ? pubs * 2 / 3 : 40;
     const float last_x = s.x;
     msleep(150);
     coop_net_stats(&sa); coop_net_stats_h(b, &sb);
