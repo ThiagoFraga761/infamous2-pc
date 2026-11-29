@@ -65,6 +65,8 @@ typedef struct port_settings {
     int mod_coop_chars;     /* [mods] coop_characters: the co-op mod's skins/allies below on (0 = the game's Cole) */
     char coop_p2_skin[24];  /* P2's Cole skin: default, kessler, gold_amp, jbintro (PS3RECOMP_COOP_P2_SKIN) */
     char coop_p1_skin[24];  /* P1's, through the game's own skin change (PS3RECOMP_COOP_P1_SKIN) */
+    int coop_skins_all;     /* every skin of Cole can be worn, whatever the save has unlocked (RAM only, the save's flags are never written) */
+    int coop_skin_previews; /* the Skins page's pictures: a frame is written to user/skin_previews/ when a skin has just been put on */
     char coop_p2_char[24];  /* who P2 plays: cole, zeke, kuo, nix, ... (PS3RECOMP_COOP_P2_CHAR, coop_ally.c's table, docs/coop/ALLIES.md 11.3) */
     char coop_p2_powers[8]; /* P2's power set: auto (Kuo ice, Nix fire, else P1's), cole, ice, fire (PS3RECOMP_COOP_P2_POWERS, docs/coop/P2_POWERS.md) */
 } port_settings;

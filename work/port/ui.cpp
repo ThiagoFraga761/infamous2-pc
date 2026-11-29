@@ -703,14 +703,14 @@ void page_mods(port_settings& s)
 
 
 #ifdef INFAMOUS_COOP
-bool primary_btn_skin(bool enabled)
+bool primary_btn_skin(const char* label, bool enabled, float wfs = 11.0f)
 {
     ImGui::BeginDisabled(!enabled);
     ImGui::PushStyleColor(ImGuiCol_Button, uik::k_accent);
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, uik::mix(uik::k_accent, IM_COL32(255, 255, 255, 255), 0.2f));
     ImGui::PushStyleColor(ImGuiCol_ButtonActive, uik::mix(uik::k_accent, IM_COL32(0, 0, 0, 255), 0.2f));
     ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(4, 12, 20, 255));
-    const bool hit = ImGui::Button("USAR ESTA SKIN", ImVec2(ImGui::GetFontSize() * 11.0f, 0));
+    const bool hit = ImGui::Button(label, ImVec2(ImGui::GetFontSize() * wfs, 0));
     ImGui::PopStyleColor(4);
     ImGui::EndDisabled();
     return hit;
@@ -719,10 +719,281 @@ bool primary_btn_skin(bool enabled)
 
 void g_skins_tab_mark();
 #ifdef INFAMOUS_COOP
-/* ---- the F1 menu's Skins page: Cole's costume while the game runs ----
- * The game keeps a table of the hero's skins; the ones this save has unlocked can be worn. The change is the game's
- * own (coop_ally.h): the world reloads in place, 2-3 s of black, Cole stays where he is. Left and right pick, the
- * button wears. */
+/* ---- a toast: one line over the game, whatever tab or menu is open ---- */
+struct Toast { char text[128]; double t0; bool on; } g_toast = { "", 0.0, false };
+void toast(const char* text)
+{
+    snprintf(g_toast.text, sizeof g_toast.text, "%s", text);
+    g_toast.t0 = ImGui::GetTime();
+    g_toast.on = true;
+}
+void draw_toast()
+{
+    if (!g_toast.on) return;
+    const double age = ImGui::GetTime() - g_toast.t0;
+    if (age > 4.6) { g_toast.on = false; return; }
+    const float a = age < 0.25 ? (float)(age / 0.25) : age > 3.9 ? (float)((4.6 - age) / 0.7) : 1.0f;
+    const ImGuiIO& io = ImGui::GetIO();
+    const float fs = ImGui::GetFontSize();
+    const ImVec2 sz = ImGui::CalcTextSize(g_toast.text);
+    const ImVec2 p0(io.DisplaySize.x * 0.5f - sz.x * 0.5f - fs, io.DisplaySize.y * 0.08f + (1.0f - a) * -fs);
+    const ImVec2 p1(p0.x + sz.x + fs * 2.0f, p0.y + sz.y + fs * 1.0f);
+    ImDrawList* d = ImGui::GetForegroundDrawList();
+    d->AddRectFilled(p0, p1, IM_COL32(8, 12, 20, (int)(225 * a)), fs * 0.6f);
+    d->AddRect(p0, p1, uik::alpha(uik::k_accent, 0.8f * a), fs * 0.6f, 0, fs * 0.08f);
+    d->AddText(ImVec2(p0.x + fs, p0.y + fs * 0.5f), IM_COL32(236, 240, 248, (int)(255 * a)), g_toast.text);
+}
+
+/* ---- the Skins page's pictures (docs/coop/SKINS_ANYTIME.md) ----
+ * A picture of Cole in a skin is a frame of the game itself, taken when that skin has just been put on. The video
+ * backend writes the frame it hands the window (before the port's UI is drawn, so the menu is not in it) as a PPM
+ * for as long as a gate file exists (settings.cpp points PS3RECOMP_VK_POST_SHOT, _EVERY=1 and _GATE at
+ * user/skin_previews/.shots): the gate is made, the first PPM that appears is taken, the gate is removed, and a
+ * thread crops Cole out, scales him to 256 x 256 and writes user/skin_previews/<skin>.png. They stay on the player's
+ * disk: the game's imagery is never in the repository (user/ is not).
+ * The UI shows a picture through one of its image slots, which take one picture per slot per run: the pictures
+ * are packed into an atlas (4 x 2 cells), handed over once the page needs them (slot 1) and, if more were taken
+ * since, once more (slot 3). Pictures taken after that show the next time the game opens. */
+namespace skp {
+const int k_px = 256, k_cols = 4, k_rows = 2;
+const int k_slot[2] = { 1, 3 };
+
+std::string dir()
+{
+    const char* d = getenv("PS3_USER_DIR");
+    return std::string(d && *d ? d : "user") + "/skin_previews";
+}
+std::string png_of(const std::string& id) { return dir() + "/" + id + ".png"; }
+std::string shots() { const char* s = getenv("PS3RECOMP_VK_POST_SHOT"); return s ? s : ""; }
+bool have_png(const std::string& id) { return covers::file_exists(png_of(id)); }
+
+/* The picture-taking works when settings.cpp pointed the backend's shots at user/skin_previews/.shots. */
+bool available()
+{
+#ifdef PORT_HAVE_PNG
+    const char* g = getenv("PS3RECOMP_VK_POST_SHOT_GATE");
+    const std::string s = shots();
+    return port_settings_get()->coop_skin_previews && g && !s.empty() && s == dir() + "/.shots" && std::string(g) == s + "/gate";
+#else
+    return false;
+#endif
+}
+
+std::vector<std::string> ppms()
+{
+    std::vector<std::string> v;
+    if (DIR* d = opendir(shots().c_str())) {
+        while (const dirent* e = readdir(d)) {
+            const std::string n = e->d_name;
+            if (n.size() > 4 && n.compare(0, 5, "post_") == 0 && n.compare(n.size() - 4, 4, ".ppm") == 0) v.push_back(shots() + "/" + n);
+        }
+        closedir(d);
+    }
+    std::sort(v.begin(), v.end());
+    return v;
+}
+
+/* ---- one capture: gate, first frame, crop ---- */
+enum { C_IDLE = 0, C_GATE, C_WORK, C_RETRY };
+struct Cap {
+    int st = C_IDLE;
+    double t0 = 0, retry_at = 0, done_at = -100;
+    std::string id;
+    int tries = 0;
+    std::atomic<int> result{0};   /* 0 working, 1 written, 2 too dark, 3 failed */
+} cap;
+
+/* Cole out of a PPM of the window: a square 0.64 of the picture's height, its bottom on the bottom edge, centred where the camera keeps him (a little
+ * right of the middle, the lower half), box-filtered to k_px. Too dark (a fade, a loading black): result 2. */
+void work(std::string file, std::vector<std::string> all, std::string out)
+{
+    int res = 3;
+    do {
+        FILE* f = fopen(file.c_str(), "rb");
+        if (!f) break;
+        int w = 0, h = 0, mx = 0;
+        if (fscanf(f, "P6 %d %d %d", &w, &h, &mx) != 3 || w < 64 || h < 64 || w > 8192 || h > 8192 || mx != 255) { fclose(f); break; }
+        fgetc(f);
+        std::vector<unsigned char> px((size_t)w * h * 3);
+        const bool rd = fread(px.data(), 1, px.size(), f) == px.size();
+        fclose(f);
+        if (!rd) break;
+        const int side = (int)(h * 0.64f);
+        int x0 = (int)(w * 0.515f) - side / 2, y0 = h - side;
+        x0 = std::max(0, std::min(x0, w - side));
+        std::vector<unsigned char> rgba((size_t)k_px * k_px * 4);
+        double luma = 0.0;
+        for (int y = 0; y < k_px; y++)
+            for (int x = 0; x < k_px; x++) {
+                const int sx0 = x0 + x * side / k_px, sx1 = std::max(sx0 + 1, x0 + (x + 1) * side / k_px);
+                const int sy0 = y0 + y * side / k_px, sy1 = std::max(sy0 + 1, y0 + (y + 1) * side / k_px);
+                unsigned acc[3] = { 0, 0, 0 }, cnt = 0;
+                for (int sy = sy0; sy < sy1 && sy < h; sy++)
+                    for (int sx = sx0; sx < sx1 && sx < w; sx++) {
+                        const unsigned char* p = &px[((size_t)sy * w + sx) * 3];
+                        acc[0] += p[0]; acc[1] += p[1]; acc[2] += p[2]; cnt++;
+                    }
+                unsigned char* d = &rgba[((size_t)y * k_px + x) * 4];
+                for (int k = 0; k < 3; k++) d[k] = (unsigned char)(cnt ? acc[k] / cnt : 0);
+                d[3] = 255;
+                luma += 0.2126 * d[0] + 0.7152 * d[1] + 0.0722 * d[2];
+            }
+        luma /= (double)k_px * k_px;
+        if (luma < 14.0) { res = 2; break; }
+#ifdef PORT_HAVE_PNG
+        png_image im;
+        memset(&im, 0, sizeof im);
+        im.version = PNG_IMAGE_VERSION;
+        im.width = k_px; im.height = k_px; im.format = PNG_FORMAT_RGBA;
+        const std::string tmp = out + ".tmp";
+        if (png_image_write_to_file(&im, tmp.c_str(), 0, rgba.data(), 0, nullptr)) {
+            if (rename(tmp.c_str(), out.c_str()) == 0) res = 1;
+            else remove(tmp.c_str());
+        }
+        png_image_free(&im);
+#endif
+    } while (0);
+    for (const std::string& p : all) remove(p.c_str());
+    cap.result = res;
+}
+
+std::string gate_path() { return shots() + "/gate"; }
+
+bool cap_start(const std::string& id)
+{
+    if (!available() || cap.st != C_IDLE) return false;
+    for (const std::string& p : ppms()) remove(p.c_str());   /* what an earlier gate left */
+    FILE* g = fopen(gate_path().c_str(), "w");
+    if (!g) return false;
+    fclose(g);
+    cap.st = C_GATE; cap.t0 = ImGui::GetTime(); cap.id = id; cap.result = 0;
+    cap.tries++;
+    fprintf(stderr, "[ui] skin picture: %s (try %d)\n", id.c_str(), cap.tries);
+    return true;
+}
+
+/* Once a frame. Returns true while the capture is busy. */
+bool cap_poll()
+{
+    const double now = ImGui::GetTime();
+    if (cap.st == C_GATE) {
+        const std::vector<std::string> v = ppms();
+        if (!v.empty() && now - cap.t0 > 0.35) {   /* a few frames in: the newest is the one that is whole and settled */
+            remove(gate_path().c_str());
+            cap.st = C_WORK;
+            const std::vector<std::string> v2 = ppms();
+            std::thread(work, v2.back(), v2, png_of(cap.id)).detach();
+        } else if (now - cap.t0 > 8.0) {
+            remove(gate_path().c_str());
+            fprintf(stderr, "[ui] skin picture: the backend wrote no frame in 8 s (is the present chain on?)\n");
+            cap.st = C_IDLE; cap.result = 3; cap.done_at = now;
+        }
+    } else if (cap.st == C_WORK && cap.result.load() != 0) {
+        const int r = cap.result.load();
+        if (r == 2 && cap.tries < 3) { cap.st = C_RETRY; cap.retry_at = now + 1.5; }
+        else {
+            fprintf(stderr, "[ui] skin picture: %s %s\n", cap.id.c_str(), r == 1 ? "saved" : r == 2 ? "stayed dark" : "failed");
+            cap.st = C_IDLE; cap.done_at = now;
+            if (r != 1) cap.result = 3;
+        }
+    } else if (cap.st == C_RETRY && now >= cap.retry_at) {
+        cap.st = C_IDLE;
+        cap_start(cap.id);
+    }
+    return cap.st != C_IDLE;
+}
+
+/* ---- "tirar prévias": every skin the player can wear, one after the other, then back to the one he had ---- */
+struct Batch {
+    bool on = false;
+    std::vector<std::string> todo;
+    std::string orig, cur;
+    int stage = 0, total = 0, done = 0, gen0 = 0;
+    double t = 0, free_since = 0;
+} bt;
+
+/* One skin's turn after a change (or on the spot): wait for the world to settle and the hero to be free, then shoot. */
+struct Pend { std::string id; double t = 0, free_since = 0; bool on = false; } pend;
+
+/* ---- the atlas ---- */
+struct Atlas { std::vector<std::string> cells; std::atomic<bool> pub{false}; };
+Atlas atlases[2];
+int builds = 0;                      /* atlases handed over so far */
+std::vector<std::string> built_set;  /* the pictures the last one held */
+std::atomic<bool> building{false};
+
+void atlas_build(int g, std::vector<std::string> ids, covers::decode_fn dec)
+{
+    std::vector<std::vector<unsigned char>> px;
+    std::vector<std::string> names;
+    for (const std::string& id : ids) {
+        if ((int)names.size() >= k_cols * k_rows) break;
+        std::vector<unsigned char> p; int w = 0, h = 0;
+        if (!dec(png_of(id).c_str(), p, w, h) || w != k_px || h != k_px) continue;
+        px.push_back(std::move(p)); names.push_back(id);
+    }
+    if (!names.empty()) {
+        const int aw = k_cols * k_px, ah = k_rows * k_px;
+        std::vector<unsigned char> at((size_t)aw * ah * 4, 0);
+        for (size_t i = 0; i < names.size(); i++) {
+            const int cx = (int)(i % k_cols) * k_px, cy = (int)(i / k_cols) * k_px;
+            for (int y = 0; y < k_px; y++) memcpy(&at[((size_t)(cy + y) * aw + cx) * 4], &px[i][(size_t)y * k_px * 4], (size_t)k_px * 4);
+        }
+        rsx_ui_set_image_slot(k_slot[g], at.data(), aw, ah);
+        atlases[g].cells = names;
+        atlases[g].pub = true;
+        fprintf(stderr, "[ui] skin pictures: atlas %d, %d picture(s)\n", g, (int)names.size());
+    }
+    building = false;
+}
+
+/* The pictures on disk among `ids`, in order. */
+std::vector<std::string> on_disk(const std::vector<std::string>& ids)
+{
+    std::vector<std::string> v;
+    for (const std::string& id : ids) if (have_png(id)) v.push_back(id);
+    return v;
+}
+
+/* Hands over an atlas when there is something the last one lacks: the first as soon as the page asks, the second
+ * once nothing is being taken for a while. */
+void maybe_build(const std::vector<std::string>& ids)
+{
+    static double t_check = 0;
+    const double now = ImGui::GetTime();
+    if (building || builds >= 2 || now - t_check < 1.0 || cap.st != C_IDLE || now - cap.done_at < 6.0 || bt.on || pend.on) return;
+    t_check = now;
+    const std::vector<std::string> have = on_disk(ids);
+    if (have.empty() || have == built_set) return;
+    covers::decode_fn dec = covers::decoder();
+    if (!dec) return;
+    building = true;
+    built_set = have;
+    std::thread(atlas_build, builds, have, dec).detach();
+    builds++;
+}
+
+/* Where a skin's picture is: the newest atlas that has it. false: none yet. */
+bool uv_of(const std::string& id, ImTextureID* tex, ImVec2* a, ImVec2* b)
+{
+    for (int g = 1; g >= 0; g--) {
+        if (!atlases[g].pub.load()) continue;
+        const auto& c = atlases[g].cells;
+        for (size_t i = 0; i < c.size(); i++) {
+            if (c[i] != id) continue;
+            int aw = 0, ah = 0;
+            void* t = rsx_ui_image_slot(k_slot[g], &aw, &ah);
+            if (!t || aw <= 0 || ah <= 0) return false;
+            const float u0 = (float)((i % k_cols) * k_px) / aw, v0 = (float)((i / k_cols) * k_px) / ah;
+            *tex = (ImTextureID)t; *a = ImVec2(u0, v0); *b = ImVec2(u0 + (float)k_px / aw, v0 + (float)k_px / ah);
+            return true;
+        }
+    }
+    return false;
+}
+
+}  // namespace skp
+
 const char* skin_label(const char* id)
 {
     if (!strcmp(id, "cole_default")) return "Padrão";
@@ -737,6 +1008,106 @@ ImU32 skin_color(const char* id)
     if (!strcmp(id, "cole_jbintro")) return IM_COL32(110, 232, 190, 255);
     if (!strcmp(id, "cole_kessler")) return IM_COL32(176, 188, 208, 255);
     return uik::k_accent;
+}
+const char* skin_block_text(int b)
+{
+    switch (b) {
+    case SKIN_BLOCK_SCENE: return "o Cole está numa cena, num diálogo ou no menu do jogo";
+    case SKIN_BLOCK_DEAD: return "o Cole está morrendo";
+    case SKIN_BLOCK_LOADING: return "o mundo está carregando";
+    default: return "um instante";
+    }
+}
+
+/* Every frame, whatever page is open: results become toasts, and the picture-taking runs (a batch, or the shot that
+ * follows a change). */
+void skins_poll()
+{
+    using namespace skp;
+    const double now = ImGui::GetTime();
+    coop_skin_info sk[8];
+    const int n = coop_skins_snapshot(sk, 8);
+    std::vector<std::string> ids;
+    int cur = -1;
+    for (int i = 0; i < n; i++) { ids.push_back(sk[i].name); if (sk[i].current) cur = i; }
+    char name[24] = "";
+    int gen = 0;
+    const int res = coop_skin_result(&gen, name, sizeof name);
+    static int seen_gen = 0;
+    const bool fresh = gen != seen_gen;
+    if (fresh) {
+        seen_gen = gen;
+        if (res == SKIN_FAILED) { char b[128]; snprintf(b, sizeof b, "Não deu para pôr a skin %s", skin_label(name)); toast(b); }
+        else if (!bt.on) { char b[128]; snprintf(b, sizeof b, "Skin aplicada: %s", skin_label(name)); toast(b); }
+        if (res != SKIN_FAILED && available() && !have_png(name) && !bt.on) { pend.on = true; pend.id = name; pend.t = now; pend.free_since = 0; }
+    }
+    const bool busy_cap = cap_poll();
+
+    /* a shot after a change: the world settled, the hero free for a second */
+    if (pend.on && !bt.on) {
+        const bool free_now = coop_skin_blocker() == SKIN_BLOCK_NONE && cur >= 0 && !strcmp(sk[cur].name, pend.id.c_str());
+        if (!free_now) pend.free_since = 0; else if (pend.free_since == 0) pend.free_since = now;
+        if (now - pend.t > 60.0) pend.on = false;   /* the hero never came free, or the skin went away */
+        else if (!busy_cap && pend.free_since > 0 && now - pend.free_since > 1.2 && now - pend.t > 2.5) { cap.tries = 0; cap_start(pend.id); pend.on = false; }
+    }
+
+    /* the batch */
+    if (bt.on) {
+        char st_name[24];
+        const int st = coop_skin_state(st_name, sizeof st_name);
+        switch (bt.stage) {
+        case 0:   /* next skin, or the way back */
+            if (!bt.todo.empty()) {
+                bt.cur = bt.todo.front(); bt.todo.erase(bt.todo.begin());
+                const bool is_cur = cur >= 0 && bt.cur == sk[cur].name;
+                if (is_cur) { bt.stage = 3; bt.t = now; bt.free_since = 0; }
+                else { coop_skin_request(bt.cur.c_str()); bt.gen0 = gen; bt.stage = 2; bt.t = now; }
+            } else if (cur >= 0 && !bt.orig.empty() && bt.orig != sk[cur].name) {
+                coop_skin_request(bt.orig.c_str()); bt.gen0 = gen; bt.stage = 5; bt.t = now;
+            } else { bt.on = false; toast("Prévias prontas"); }
+            break;
+        case 2:   /* waiting for the change (the game may be waiting for a free moment) */
+            if (gen != bt.gen0) { bt.stage = res == SKIN_FAILED ? 4 : 3; bt.t = now; bt.free_since = 0; bt.done++; }
+            else if (st == SKIN_IDLE || st == SKIN_LOCKED || st == SKIN_UNKNOWN || st == SKIN_SAME) { bt.stage = 4; bt.t = now; }
+            else if (now - bt.t > 90.0) { coop_skin_cancel(); bt.stage = 4; bt.t = now; }
+            break;
+        case 3: {   /* the world settles, the hero is free for a second: shoot */
+            const bool on_it = cur >= 0 && bt.cur == sk[cur].name;
+            const bool free_now = on_it && coop_skin_blocker() == SKIN_BLOCK_NONE;
+            if (!free_now) bt.free_since = 0; else if (bt.free_since == 0) bt.free_since = now;
+            if (!busy_cap && bt.free_since > 0 && now - bt.free_since > 1.2 && now - bt.t > 2.5) {
+                cap.tries = 0;
+                if (cap_start(bt.cur)) bt.stage = 31; else bt.stage = 4;
+            } else if (now - bt.t > 40.0) bt.stage = 4;
+            break;
+        }
+        case 31:
+            if (!busy_cap) bt.stage = 4;
+            break;
+        case 4: bt.stage = 0; break;
+        case 5:   /* back on the player's own skin */
+            if (gen != bt.gen0 || st == SKIN_IDLE) { bt.on = false; toast("Prévias prontas"); }
+            else if (now - bt.t > 90.0) { coop_skin_cancel(); bt.on = false; }
+            break;
+        }
+    }
+    maybe_build(ids);
+}
+
+void skins_batch_start()
+{
+    using namespace skp;
+    coop_skin_info sk[8];
+    const int n = coop_skins_snapshot(sk, 8);
+    if (n == 0 || bt.on || !available()) return;
+    bt = Batch();
+    int cur = -1;
+    for (int i = 0; i < n; i++) if (sk[i].current) cur = i;
+    if (cur >= 0) { bt.orig = sk[cur].name; bt.todo.push_back(sk[cur].name); }
+    for (int i = 0; i < n; i++) if (sk[i].open && i != cur) bt.todo.push_back(sk[i].name);
+    bt.total = (int)bt.todo.size();
+    bt.on = true; bt.stage = 0;
+    fprintf(stderr, "[ui] skin pictures: batch of %d\n", bt.total);
 }
 
 /* A round arrow button; dir -1 left, +1 right. Not on the pad's focus path: the d-pad and the arrow keys pick. */
@@ -760,26 +1131,31 @@ bool skin_arrow(const char* id, int dir, float r, bool enabled)
     return hit && enabled;
 }
 
+/* ---- the F1 menu's Skins page: Cole's costume while the game runs ----
+ * Every skin of the table can be worn (skins_all: the unlock check is lifted in RAM, the save is not touched), at
+ * any time: the game's own change reloads the world in place (2-3 s of black, Cole stays where he is), and goes
+ * by itself as soon as the hero can be swapped out (coop_ally.h). Left and right pick, the button wears. */
 void page_skins()
 {
     g_skins_tab_mark();
+    using namespace skp;
     const float fs = ImGui::GetFontSize();
     coop_skin_info sk[8];
     const int n = coop_skins_snapshot(sk, 8);
     char asked[24] = "";
     const int st = coop_skin_state(asked, sizeof asked);
-    static double t_req = -100.0;   /* when this page asked for a change */
     int cur = -1;
     for (int i = 0; i < n; i++) if (sk[i].current) cur = i;
-    const bool busy = (st == SKIN_ASKED || st == SKIN_CHANGING) && ImGui::GetTime() - t_req < 10.0;
+    const bool changing = st == SKIN_ASKED || st == SKIN_CHANGING;
+    const bool waiting = st == SKIN_WAITING;
+    port_settings& ps = *port_settings_get();
 
     uik::title_text("SKINS DO COLE", 0.9f, uik::k_accent);
-    hint("Escolha com as setas e troque. O jogo recarrega o mundo no mesmo lugar (2 a 3 segundos de tela preta). "
-         "Só valem as skins que este save já liberou.");
+    hint("Troque quando quiser: o mundo recarrega no mesmo lugar. Numa cena, num menu do jogo ou morrendo, a troca espera e sai sozinha.");
     ImGui::Spacing();
     if (n == 0) {
         uik::card_begin("##skinwait", false);
-        ImGui::TextUnformatted(busy ? "Trocando a skin..." : "O mundo ainda está carregando, ou o jogo está fora de uma fase.");
+        ImGui::TextUnformatted(changing ? "Trocando a skin..." : "O mundo ainda está carregando, ou o jogo está fora de uma fase.");
         uik::card_end();
         return;
     }
@@ -790,7 +1166,8 @@ void page_skins()
         for (int i = 0; i < n; i++) if (!strcmp(sk[i].name, sel_name)) f = i;
         sel = f >= 0 ? f : cur >= 0 ? cur : 0;
     }
-    {   /* PS3_UI_SKIN_SEL=<id>: start on that skin; PS3_UI_SKIN_AUTO=1 also asks for it after a few seconds (tests) */
+    {   /* PS3_UI_SKIN_SEL=<id>: start on that skin; PS3_UI_SKIN_AUTO=1 also asks for it after a few seconds;
+         * PS3_UI_SKIN_BATCH=1 takes every picture after a few seconds (tests) */
         static bool seeded = false;
         const char* want = getenv("PS3_UI_SKIN_SEL");
         if (!seeded && want && want[0]) {
@@ -799,39 +1176,57 @@ void page_skins()
         }
         static double t_auto = 0.0; static bool asked_once = false;
         const char* au = getenv("PS3_UI_SKIN_AUTO");
-        if (au && au[0] == '1' && !asked_once && !busy) {
+        if (au && au[0] == '1' && !asked_once && !changing && !waiting) {
             if (t_auto == 0.0) t_auto = ImGui::GetTime();
-            if (ImGui::GetTime() - t_auto > 4.0) { asked_once = true; t_req = ImGui::GetTime(); coop_skin_request(sk[sel].name); }
+            if (ImGui::GetTime() - t_auto > 4.0) { asked_once = true; coop_skin_request(sk[sel].name); }
+        }
+        static double t_batch = 0.0; static bool batch_once = false;
+        const char* ba = getenv("PS3_UI_SKIN_BATCH");
+        if (ba && ba[0] == '1' && !batch_once) {
+            if (t_batch == 0.0) t_batch = ImGui::GetTime();
+            if (ImGui::GetTime() - t_batch > 5.0) { batch_once = true; skins_batch_start(); }
         }
     }
-    if (!busy) {
+    if (!changing && !bt.on) {
         const bool l = ImGui::IsKeyPressed(ImGuiKey_LeftArrow, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadDpadLeft, false);
         const bool r = ImGui::IsKeyPressed(ImGuiKey_RightArrow, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadDpadRight, false);
         if (l) sel = (sel + n - 1) % n;
         if (r) sel = (sel + 1) % n;
     }
 
-    const float W = ImGui::GetContentRegionAvail().x, H = fs * 12.8f;
+    const float W = ImGui::GetContentRegionAvail().x, H = fs * 11.2f;
     const ImVec2 p0 = ImGui::GetCursorScreenPos(), p1(p0.x + W, p0.y + H);
     ImDrawList* d = ImGui::GetWindowDrawList();
     const ImU32 col = skin_color(sk[sel].name);
     d->AddRectFilled(p0, p1, IM_COL32(255, 255, 255, 10), fs);
     d->AddRectFilledMultiColor(p0, ImVec2(p1.x, p0.y + H * 0.55f), uik::alpha(col, 0.20f), uik::alpha(col, 0.20f), uik::alpha(col, 0.0f), uik::alpha(col, 0.0f));
     d->AddRect(p0, p1, uik::alpha(col, 0.5f), fs, 0, fs * 0.07f);
-    const ImVec2 mid((p0.x + p1.x) * 0.5f, p0.y + H * 0.34f);
-    d->AddCircleFilled(mid, fs * 3.0f, uik::alpha(col, 0.14f));
-    d->AddCircle(mid, fs * 3.0f, uik::alpha(col, 0.7f), 0, fs * 0.1f);
-    d->AddCircleFilled(mid, fs * 1.2f, uik::alpha(col, 0.55f));
+    /* the picture: Cole in this skin, from the game's own frame; until one is taken, the skin's colour */
+    const float side = fs * 5.6f;
+    const ImVec2 mid((p0.x + p1.x) * 0.5f, p0.y + fs * 0.6f + side * 0.5f);
+    const ImVec2 q0(mid.x - side * 0.5f, mid.y - side * 0.5f), q1(mid.x + side * 0.5f, mid.y + side * 0.5f);
+    ImTextureID tex = (ImTextureID)0; ImVec2 uv0, uv1;
+    if (uv_of(sk[sel].name, &tex, &uv0, &uv1)) {
+        d->AddImageRounded(tex, q0, q1, uv0, uv1, IM_COL32_WHITE, fs * 0.8f);
+    } else {
+        d->AddRectFilled(q0, q1, uik::alpha(col, 0.16f), fs * 0.8f);
+        d->AddCircleFilled(mid, fs * 1.4f, uik::alpha(col, 0.55f));
+        const char* nt = have_png(sk[sel].name) ? "prévia no próximo início" : available() ? "sem prévia ainda" : "prévias desligadas";
+        const ImVec2 ts = ImGui::CalcTextSize(nt);
+        d->AddText(ImVec2(mid.x - ts.x * 0.5f, q1.y - fs * 1.6f), IM_COL32(170, 178, 190, 255), nt);
+    }
+    d->AddRect(q0, q1, uik::alpha(col, 0.7f), fs * 0.8f, 0, fs * 0.1f);
     ImFont* tf = (ImFont*)rsx_ui_title_font();
     const char* name = skin_label(sk[sel].name);
-    const float ns = fs * 1.9f;
+    const float ns = fs * 1.5f;
     const ImVec2 nsz = tf ? tf->CalcTextSizeA(ns, 1e9f, 0, name) : ImGui::CalcTextSize(name);
-    if (tf) d->AddText(tf, ns, ImVec2(mid.x - nsz.x * 0.5f, p0.y + H * 0.60f), IM_COL32(244, 247, 252, 255), name);
-    else d->AddText(ImVec2(mid.x - nsz.x * 0.5f, p0.y + H * 0.60f), IM_COL32(244, 247, 252, 255), name);
-    const char* tag = sk[sel].current ? "EM USO" : sk[sel].open ? "LIBERADA" : "BLOQUEADA";
+    const float ny = q1.y + fs * 0.3f;
+    if (tf) d->AddText(tf, ns, ImVec2(mid.x - nsz.x * 0.5f, ny), IM_COL32(244, 247, 252, 255), name);
+    else d->AddText(ImVec2(mid.x - nsz.x * 0.5f, ny), IM_COL32(244, 247, 252, 255), name);
+    const char* tag = sk[sel].current ? "EM USO" : sk[sel].owned ? "DESBLOQUEADA" : sk[sel].open ? "LIBERADA" : "BLOQUEADA";
     const ImU32 tag_col = sk[sel].current ? uik::k_accent : sk[sel].open ? uik::k_ok : uik::k_warn;
     const ImVec2 tsz = ImGui::CalcTextSize(tag);
-    const ImVec2 tp(mid.x - tsz.x * 0.5f - fs * 0.6f, p0.y + H * 0.60f + ns * 1.15f);
+    const ImVec2 tp(mid.x - tsz.x * 0.5f - fs * 0.6f, ny + ns * 1.1f);
     d->AddRectFilled(tp, ImVec2(tp.x + tsz.x + fs * 1.2f, tp.y + tsz.y + fs * 0.4f), uik::alpha(tag_col, 0.2f), fs);
     d->AddText(ImVec2(tp.x + fs * 0.6f, tp.y + fs * 0.2f), tag_col, tag);
     for (int i = 0; i < n; i++) {   /* where in the row */
@@ -839,20 +1234,39 @@ void page_skins()
         d->AddCircleFilled(ImVec2(x, y), i == sel ? fs * 0.28f : fs * 0.2f, i == sel ? col : IM_COL32(255, 255, 255, 60));
     }
     const float ar = fs * 1.4f;
-    ImGui::SetCursorScreenPos(ImVec2(p0.x + fs * 1.0f, p0.y + H * 0.34f - ar));
-    if (skin_arrow("##skinprev", -1, ar, !busy && n > 1)) sel = (sel + n - 1) % n;
-    ImGui::SetCursorScreenPos(ImVec2(p1.x - fs * 1.0f - ar * 2, p0.y + H * 0.34f - ar));
-    if (skin_arrow("##skinnext", 1, ar, !busy && n > 1)) sel = (sel + 1) % n;
+    ImGui::SetCursorScreenPos(ImVec2(p0.x + fs * 1.0f, mid.y - ar));
+    if (skin_arrow("##skinprev", -1, ar, !changing && !bt.on && n > 1)) sel = (sel + n - 1) % n;
+    ImGui::SetCursorScreenPos(ImVec2(p1.x - fs * 1.0f - ar * 2, mid.y - ar));
+    if (skin_arrow("##skinnext", 1, ar, !changing && !bt.on && n > 1)) sel = (sel + 1) % n;
     ImGui::SetCursorScreenPos(ImVec2(p0.x, p1.y + fs * 0.8f));
 
-    const bool can = !busy && !sk[sel].current && sk[sel].open;
+    const bool can = !changing && !bt.on && !sk[sel].current && sk[sel].open;
     snprintf(sel_name, sizeof sel_name, "%s", sk[sel].name);
-    if (primary_btn_skin(can)) { t_req = ImGui::GetTime(); coop_skin_request(sk[sel].name); }
-    ImGui::SameLine();
-    if (busy) ImGui::TextUnformatted("Trocando a skin: o mundo recarrega...");
-    else if (st == SKIN_LOCKED) ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.35f, 1.0f), "O jogo não liberou essa skin neste save.");
-    else if (!sk[sel].open) ImGui::TextDisabled("Bloqueada neste save: libere no jogo para poder usar.");
+    if (primary_btn_skin("USAR ESTA SKIN", can)) coop_skin_request(sk[sel].name);
+    if (changing) ImGui::TextUnformatted("Trocando a skin: o mundo recarrega...");
+    else if (waiting) {
+        ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.35f, 1.0f), "Na fila: troca sozinha assim que der (%s).", skin_block_text(coop_skin_blocker()));
+        if (ImGui::Button("Cancelar a troca")) coop_skin_cancel();
+    }
+    else if (st == SKIN_LOCKED || !sk[sel].open) ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.35f, 1.0f), "O save não liberou essa skin: ligue \"Liberar todas as skins\" abaixo.");
     else if (sk[sel].current) ImGui::TextDisabled("O Cole já está com essa skin.");
+    else ImGui::TextDisabled("Setas esquerda e direita escolhem; o botão veste.");
+    ImGui::Spacing();
+
+    bool all = coop_skins_all() != 0;
+    if (ImGui::Checkbox("Liberar todas as skins (vale na hora, não mexe no save)", &all)) {
+        coop_skins_set_all(all); ps.coop_skins_all = all ? 1 : 0; save();
+    }
+    if (!available()) {
+        ImGui::TextDisabled("Prévias desligadas ([coop] skin_previews = 0, ou outro programa já usa a captura de quadros do vídeo).");
+    } else if (bt.on) {
+        ImGui::Text("Tirando as prévias: %d de %d...", std::min(bt.total, bt.total - (int)bt.todo.size()), bt.total);
+        if (ImGui::Button("Parar")) { bt.on = false; coop_skin_cancel(); }
+    } else {
+        if (ImGui::Button("Tirar as prévias de todas as skins")) skins_batch_start();
+        ImGui::SameLine();
+        ImGui::TextDisabled("veste cada uma, fotografa e volta para a atual");
+    }
 }
 #endif
 
@@ -1199,7 +1613,7 @@ void draw_menu()
     if (skins_view) ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.03f, io.DisplaySize.y * 0.5f), ImGuiCond_Always, ImVec2(0.0f, 0.5f));
     else ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
     ImGui::SetNextWindowSize(ImVec2(fs * 38.0f < io.DisplaySize.x * 0.92f ? fs * 38.0f : io.DisplaySize.x * 0.92f,
-                                    fs * 28.0f < io.DisplaySize.y * 0.9f ? fs * 28.0f : io.DisplaySize.y * 0.9f),
+                                    (skins_view ? fs * 30.0f : fs * 28.0f) < io.DisplaySize.y * 0.9f ? (skins_view ? fs * 30.0f : fs * 28.0f) : io.DisplaySize.y * 0.9f),
                              ImGuiCond_Always);
     ImGui::Begin("inFAMOUS 2  ·  Opções", nullptr,
                  ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse |
@@ -2165,8 +2579,10 @@ void draw(void*)
     }
 #ifdef INFAMOUS_COOP
     if (g_start) { draw_start(); net_overlay(); return; }
+    skins_poll();
     if (port_settings_get()->fps_counter) draw_fps();
     if (rsx_ui_menu_open() && !g_net_menu) draw_menu();
+    draw_toast();
     net_overlay();
 #else
     if (g_start) { draw_start(); return; }

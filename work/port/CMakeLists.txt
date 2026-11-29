@@ -258,7 +258,7 @@ add_executable(${PROJECT_NAME}
 # minutes of rebuild for a switch they never read). docs/coop/MOD_BUILD.md.
 option(INFAMOUS_COOP "Build the co-op / split-screen mod (port/coop*.c)" OFF)
 set(COOP_SOURCES "")
-set(COOP_HOOKED_SOURCES main.cpp ui.cpp)
+set(COOP_HOOKED_SOURCES main.cpp ui.cpp settings.cpp)
 if(INFAMOUS_COOP)
     foreach(src IN ITEMS coop.c coop_net.c coop_follow.c coop_netplay.c coop_video.c coop_session.c
                          coop_audio.c coop_auth.c coop_netui.cpp coop_join.cpp coop_ally.c)

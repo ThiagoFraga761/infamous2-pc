@@ -8,6 +8,7 @@
 #include <string.h>
 #include <strings.h>
 #include <time.h>
+#include <unistd.h>
 #include <math.h>
 
 #include "ppu_context.h"
@@ -284,6 +285,54 @@ static int skin_ready(ppu_context* c, uint32_t hero)
     return 1;
 }
 
+/* ---- skins_all: every hero skin can be worn, and the save is never asked to say so ----
+ * The unlock of a skin is the 4th word of its table entry (siteData+0x98, 16 B each): -1 = always, else an id for
+ * func_00422AA0(0xABB170, id), a byte of the save's flags. The game checks it when the skin is picked (the menu's
+ * AVAILABLE_SKINS), when the choice is made (func_00158A3C's callers) and again when a world builds the site
+ * (func_00158B18: a skin that is not open falls back to the first one that is). All three read the table entry, so
+ * the entry is what is changed here: -1 in RAM, the real value kept aside. The flags themselves (what the save
+ * writes) are never touched. Off ([coop] skins_all = 0), the real values go back. */
+static uint32_t skin_table(uint32_t site, uint32_t* count);
+static int g_sk_all = -1;                       /* PS3RECOMP_COOP_SKINS_ALL (default 1); coop_skins_set_all */
+static uint32_t g_sk_ptbl, g_sk_real[32];       /* the table last seen and the unlock words it came with */
+static uint32_t g_sk_real_n;
+
+static int sk_all(void)
+{
+    if (g_sk_all < 0) {
+        const char* v = getenv("PS3RECOMP_COOP_SKINS_ALL");
+        const char* f = getenv("PS3RECOMP_COOP_P1_SKIN_FORCE");   /* the old test switch: the same thing, without the flag write */
+        g_sk_all = (f && f[0] == '1') || !v || !v[0] || v[0] != '0';
+    }
+    return g_sk_all;
+}
+/* 1 when the save itself has the skin (or it is always there): what the game would say without skins_all. */
+static int sk_real_open(ppu_context* c, uint32_t i)
+{
+    const uint32_t u = i < g_sk_real_n ? g_sk_real[i] : 0xFFFFFFFFu;
+    return u == 0xFFFFFFFFu || (call(c, 0x00422AA0u, 0xABB170u, u, 0) & 0xFF) != 0;
+}
+/* Idempotent, once a frame: a table seen for the first time is read, then the entries are set to what skins_all
+ * says. A world that builds its own table starts with the real values; the tick of its first frame puts -1 back. */
+static void skins_patch(uint32_t site)
+{
+    uint32_t n = 0;
+    const uint32_t tbl = skin_table(site, &n);
+    if (!tbl) return;
+    if (tbl != g_sk_ptbl || n != g_sk_real_n) {
+        const int moved = g_sk_ptbl && tbl != g_sk_ptbl;
+        for (uint32_t i = 0; i < n && i < 32; i++) g_sk_real[i] = rd32(tbl + 16 * i + 0xC);
+        g_sk_ptbl = tbl; g_sk_real_n = n;
+        fprintf(stderr, "[coop skin] unlock table %s at 0x%08X:", moved ? "is a new one" : "seen", tbl);
+        for (uint32_t i = 0; i < n && i < 32; i++) fprintf(stderr, " %d", (int)g_sk_real[i]);
+        fprintf(stderr, " (skins_all %d)\n", sk_all());
+    }
+    for (uint32_t i = 0; i < n && i < 32; i++) {
+        const uint32_t want = sk_all() ? 0xFFFFFFFFu : g_sk_real[i];
+        if (rd32(tbl + 16 * i + 0xC) != want) wr32(tbl + 16 * i + 0xC, want);
+    }
+}
+
 /* P1: the game's own SET_CURRENT_SKIN_AND_RELOAD (func_00158A3C(site, file id)): saves the
  * choice in the game state and reloads the world, once. 0 = a reload is on its way. */
 static int p1_skin(ppu_context* c, uint32_t hero)
@@ -297,10 +346,12 @@ static int p1_skin(ppu_context* c, uint32_t hero)
     if (i < 0 || !skin_entry(site, (uint32_t)i, nm, sizeof nm, &fid)) { skin_list(site); fprintf(stderr, "[coop skin] P1 skin \"%s\" not in the table\n", g_k1_name); return 1; }
     if ((uint32_t)i == rd32(site + 0xA8)) { fprintf(stderr, "[coop skin] P1 already wears %s\n", nm); return 1; }
     /* AVAILABLE_SKINS (0x158CBC) lists a skin only when its unlock (entry +0xC, -1 = always) passes
-     * func_00422AA0(0xABB170, id); a locked one would cost a world reload and come back as default */
+     * func_00422AA0(0xABB170, id); a locked one would cost a world reload and come back as default.
+     * With skins_all the entry says -1 (skins_patch). */
+    skins_patch(site);
     { const uint32_t unlock = rd32(rd32(rd32(site + 0x14) + 0x98) + 16 * (uint32_t)i + 0xC);
       if (unlock != 0xFFFFFFFFu && (call(c, 0x00422AA0u, 0xABB170u, unlock, 0) & 0xFF) == 0) {
-          fprintf(stderr, "[coop skin] P1 skin %s is locked in this save (unlock %d): not applied\n", nm, (int)unlock); return 1; } }
+          fprintf(stderr, "[coop skin] P1 skin %s is locked in this save (unlock %d): not applied (skins_all = 0)\n", nm, (int)unlock); return 1; } }
     fprintf(stderr, "[coop skin] P1 -> %s (file 0x%X): the game's skin change, the world reloads\n", nm, fid);
     call(c, 0x00158A3Cu, site, fid, 0);
     return 0;
@@ -315,7 +366,7 @@ static uint32_t unlock_flag_addr(ppu_context* c, uint32_t id)
     const uint32_t p = rd32(toc - 0x79E4u);
     if (p < 0x10000u + 0x8000u || !ok(p - 0x8000u, 4)) return 0;
     const uint32_t base = rd32(p - 0x8000u);
-    return base >= 0x10000u && base + id > base ? base + id : 0;
+    return base >= 0x10000u && base + id >= base ? base + id : 0;
 }
 
 
@@ -332,12 +383,17 @@ static uint32_t skin_table(uint32_t site, uint32_t* count)
 
 /* ---- the Skins page (coop_ally.h) ---- */
 #include <pthread.h>
+#define HERO_PAD0   0x00A058D0u   /* the pad the hero reads while the player has him (CLONE_MOTION.md 1.3); a menu, a cutscene or a script takes the focus: the null pad 0xA065F0 */
+#define SKIN_SAVE_S 0x009F7620u   /* CGameState: the skin choice and the save's flags */
+enum { SKB_NONE = 0, SKB_LOADING, SKB_SCENE, SKB_DEAD, SKB_SETTLE };
 static pthread_mutex_t g_sk_m = PTHREAD_MUTEX_INITIALIZER;
 static coop_skin_info g_sk_list[8];
 static int g_sk_n;
 static char g_sk_req[24], g_sk_state_name[24];
-static int g_sk_state;
-static uint32_t g_sk_t_snap;
+static int g_sk_state, g_sk_block, g_sk_retried;
+static uint32_t g_sk_t_snap, g_sk_apply_ms, g_sk_free_ms, g_sk_ok_ms, g_sk_save_ms;
+static int g_sk_gen, g_sk_res;
+static char g_sk_res_name[24];
 
 int coop_skins_snapshot(coop_skin_info* out, int cap)
 {
@@ -355,6 +411,16 @@ void coop_skin_request(const char* name)
     snprintf(g_sk_req, sizeof g_sk_req, "%s", name);
     snprintf(g_sk_state_name, sizeof g_sk_state_name, "%s", name);
     g_sk_state = SKIN_ASKED;
+    g_sk_block = SKB_NONE;
+    g_sk_retried = 0;
+    pthread_mutex_unlock(&g_sk_m);
+}
+
+void coop_skin_cancel(void)
+{
+    pthread_mutex_lock(&g_sk_m);
+    g_sk_req[0] = 0;
+    if (g_sk_state == SKIN_ASKED || g_sk_state == SKIN_WAITING) g_sk_state = SKIN_IDLE;
     pthread_mutex_unlock(&g_sk_m);
 }
 
@@ -367,43 +433,159 @@ int coop_skin_state(char* name, size_t cap)
     return st;
 }
 
-void coop_skins_tick(ppu_context* c, uint32_t hero)
+int coop_skin_blocker(void)
+{
+    pthread_mutex_lock(&g_sk_m);
+    const int b = g_sk_block;
+    pthread_mutex_unlock(&g_sk_m);
+    return b;
+}
+
+int coop_skin_result(int* gen, char* name, size_t cap)
+{
+    pthread_mutex_lock(&g_sk_m);
+    const int r = g_sk_res;
+    if (gen) *gen = g_sk_gen;
+    if (name && cap) snprintf(name, cap, "%s", g_sk_res_name);
+    pthread_mutex_unlock(&g_sk_m);
+    return r;
+}
+
+int  coop_skins_all(void) { return sk_all(); }
+void coop_skins_set_all(int on) { g_sk_all = on ? 1 : 0; }
+
+/* The hero can be swapped out of the world right now: the player holds him (his pad is the real one: a pause, a
+ * dialogue, a cutscene or a script that took the focus swaps it for the null pad), and he is not dying. */
+static int skin_blocker(uint32_t hero)
+{
+    if (!ok(hero, 0x7E0)) return SKB_LOADING;
+    { static int pad_check = -1;
+      if (pad_check < 0) { const char* v = getenv("PS3RECOMP_COOP_SKIN_PAD_CHECK"); pad_check = !(v && v[0] == '0'); }
+      if (pad_check && rd32(hero + 0x2B4) != HERO_PAD0) return SKB_SCENE; }
+    if (rdf(hero + 0x7C0) <= rdf(hero + 0x7D0)) return SKB_DEAD;
+    return SKB_NONE;
+}
+
+/* PS3RECOMP_COOP_SKIN_TEST_SAVE=1: once a change went through, one autosave is asked (the way the game asks it after
+ * its own skin change) and the save's unlock flags are logged before it: the save must hold what it held. */
+static void skin_flags_log(ppu_context* c, const char* when)
+{
+    const uint32_t base = unlock_flag_addr(c, 0);
+    if (!base || !ok(base, 64)) { fprintf(stderr, "[coop skin] flags %s: no table\n", when); return; }
+    fprintf(stderr, "[coop skin] flags %s (0x%08X):", when, base);
+    for (uint32_t i = 0; i < 16; i++) fprintf(stderr, " %u", vm_base[base + i]);
+    fprintf(stderr, "\n");
+}
+
+void coop_skins_tick(ppu_context* c, uint32_t hero, uint32_t age_ms)
 {
     const uint32_t site = hero ? hero_site(hero) : 0;
     uint32_t tbl_n = 0;
     const uint32_t tbl = site ? skin_table(site, &tbl_n) : 0;
-    char req[24] = "";
+    const uint32_t now = ms_now_a() | 1u;
     pthread_mutex_lock(&g_sk_m);
-    if (!site || !tbl) { g_sk_n = 0; pthread_mutex_unlock(&g_sk_m); return; }
-    if (g_sk_req[0]) { memcpy(req, g_sk_req, sizeof req); g_sk_req[0] = 0; }
+    if (!site || !tbl) { g_sk_n = 0; g_sk_block = SKB_LOADING; pthread_mutex_unlock(&g_sk_m); return; }
+    int st = g_sk_state;
+    char want[24];
+    memcpy(want, g_sk_state_name, sizeof want);
+    pthread_mutex_unlock(&g_sk_m);
+    skins_patch(site);
+    pthread_mutex_lock(&g_sk_m);
+    if (g_sk_state != SKIN_WAITING) g_sk_block = skin_blocker(hero);   /* live, for the page's picture-taking; a waiting request sets its own */
     pthread_mutex_unlock(&g_sk_m);
 
-    if (req[0]) {
-        const char* force = getenv("PS3RECOMP_COOP_P1_SKIN_FORCE");
-        int st = SKIN_UNKNOWN;
-        const int i = skin_find(site, req);
-        char nm[24]; uint32_t fid;
-        if (i >= 0 && skin_entry(site, (uint32_t)i, nm, sizeof nm, &fid)) {
-            const uint32_t unlock = (uint32_t)i < tbl_n ? rd32(tbl + 16 * (uint32_t)i + 0xC) : 0xFFFFFFFFu;
-            const int open = unlock == 0xFFFFFFFFu || (call(c, 0x00422AA0u, 0xABB170u, unlock, 0) & 0xFF) != 0;
-            if ((uint32_t)i == rd32(site + 0xA8)) st = SKIN_SAME;
-            else if (!open && !(force && force[0] == '1')) st = SKIN_LOCKED;
-            else {
-                if (!open) { const uint32_t at = unlock_flag_addr(c, unlock); if (at && ok(at, 1)) vm_base[at] = 1; }
-                fprintf(stderr, "[coop skin] menu: P1 -> %s (file 0x%X): the game's skin change, the world reloads\n", nm, fid);
-                call(c, 0x00158A3Cu, site, fid, 0);
-                st = SKIN_CHANGING;
-            }
+    { /* PS3RECOMP_COOP_SKIN_TEST_REQ=<skin>[@<ms>]: the request the page would make, at <ms> (default 9000) of the hero's age (tests) */
+      static int fired; const char* tr = getenv("PS3RECOMP_COOP_SKIN_TEST_REQ");
+      if (tr && tr[0] && !fired) {
+          char nm[24]; snprintf(nm, sizeof nm, "%s", tr); char* at = strchr(nm, '@');
+          const uint32_t ms = at ? (uint32_t)atoi(at + 1) : 9000u; if (at) *at = 0;
+          const char* tf = getenv("PS3RECOMP_COOP_SKIN_TEST_REQ_FILE");   /* set: the request waits for that file to exist */
+          if (tf && tf[0] ? access(tf, F_OK) == 0 : age_ms >= ms) { fired = 1; fprintf(stderr, "[coop skin] test: asking for %s\n", nm); coop_skin_request(nm); }
+      } }
+
+    /* a change is in flight: the first tick of a world built after it says how it went */
+    if (st == SKIN_CHANGING && age_ms + 300u < now - g_sk_apply_ms) {
+        const int i = skin_find(site, want);
+        const int worn = i >= 0 && (uint32_t)i == rd32(site + 0xA8);
+        if (worn) {
+            fprintf(stderr, "[coop skin] menu: P1 wears %s (the world took %u ms to come back)\n", want, now - g_sk_apply_ms - age_ms);
+            g_sk_ok_ms = now;
+        } else if (!g_sk_retried) {   /* the new world built its table before the unlock was set: once more, now that it is */
+            fprintf(stderr, "[coop skin] menu: the new world wears skin %u, not %s: asking again\n", rd32(site + 0xA8), want);
+            pthread_mutex_lock(&g_sk_m);
+            snprintf(g_sk_req, sizeof g_sk_req, "%s", want);
+            g_sk_state = st = SKIN_ASKED; g_sk_retried = 1;
+            pthread_mutex_unlock(&g_sk_m);
         } else {
-            fprintf(stderr, "[coop skin] menu: \"%s\" is not in the skin table\n", req);
+            fprintf(stderr, "[coop skin] menu: the world came back with skin %u, not %s\n", rd32(site + 0xA8), want);
         }
-        pthread_mutex_lock(&g_sk_m);
-        g_sk_state = st;
-        pthread_mutex_unlock(&g_sk_m);
-        if (st == SKIN_CHANGING) return;   /* the hero is going away: no snapshot from a dying site */
+        if (st == SKIN_CHANGING) {
+            pthread_mutex_lock(&g_sk_m);
+            g_sk_state = st = SKIN_IDLE;
+            g_sk_res = worn ? SKIN_IDLE : SKIN_FAILED; g_sk_gen++;
+            snprintf(g_sk_res_name, sizeof g_sk_res_name, "%s", want);
+            pthread_mutex_unlock(&g_sk_m);
+        }
     }
 
-    const uint32_t now = ms_now_a();
+    /* a request waits for a moment the hero can be swapped out: held by the player, alive, for 400 ms running */
+    char req[24] = "";
+    pthread_mutex_lock(&g_sk_m);
+    if (st != SKIN_CHANGING) memcpy(req, g_sk_req, sizeof req);
+    pthread_mutex_unlock(&g_sk_m);
+    if (req[0]) {
+        int blk = skin_blocker(hero);
+        if (blk) g_sk_free_ms = 0;
+        else if (!g_sk_free_ms) g_sk_free_ms = now;
+        if (!blk && now - g_sk_free_ms < 400u) blk = SKB_SETTLE;
+        if (blk) {
+            static int last_blk;
+            if (blk != last_blk) { last_blk = blk; fprintf(stderr, "[coop skin] menu: \"%s\" waits (%s; pad 0x%08X)\n", req,
+                                    blk == SKB_SCENE ? "the player does not hold the hero: a menu, a dialogue or a cutscene" : blk == SKB_DEAD ? "the hero is dying" : blk == SKB_LOADING ? "no hero yet" : "settling", ok(hero, 0x2B8) ? rd32(hero + 0x2B4) : 0); }
+            pthread_mutex_lock(&g_sk_m);
+            if (g_sk_req[0]) { g_sk_state = SKIN_WAITING; g_sk_block = blk; }
+            pthread_mutex_unlock(&g_sk_m);
+        } else {
+            int res = SKIN_UNKNOWN;
+            const int i = skin_find(site, req);
+            char nm[24]; uint32_t fid;
+            if (i >= 0 && skin_entry(site, (uint32_t)i, nm, sizeof nm, &fid)) {
+                const uint32_t unlock = (uint32_t)i < tbl_n ? rd32(tbl + 16 * (uint32_t)i + 0xC) : 0xFFFFFFFFu;
+                const int open = unlock == 0xFFFFFFFFu || (call(c, 0x00422AA0u, 0xABB170u, unlock, 0) & 0xFF) != 0;
+                if ((uint32_t)i == rd32(site + 0xA8)) res = SKIN_SAME;
+                else if (!open) res = SKIN_LOCKED;   /* skins_all off and the save does not have it */
+                else {
+                    fprintf(stderr, "[coop skin] menu: P1 -> %s (file 0x%X, unlock %d, skins_all %d): the game's skin change, the world reloads\n", nm, fid, (int)unlock, sk_all());
+                    if (getenv("PS3RECOMP_COOP_SKIN_TEST_SAVE")) skin_flags_log(c, "before the change");
+                    g_sk_apply_ms = now;
+                    call(c, 0x00158A3Cu, site, fid, 0);
+                    res = SKIN_CHANGING;
+                }
+            } else {
+                fprintf(stderr, "[coop skin] menu: \"%s\" is not in the skin table\n", req);
+            }
+            pthread_mutex_lock(&g_sk_m);
+            g_sk_req[0] = 0;
+            g_sk_state = res;
+            pthread_mutex_unlock(&g_sk_m);
+            g_sk_free_ms = 0;
+            if (res == SKIN_CHANGING) return;   /* the hero is going away: no snapshot from a dying site */
+        }
+    }
+
+    /* the save test: one autosave after a change, flags in the log on both sides of it */
+    if (g_sk_ok_ms && now - g_sk_ok_ms > 2500u) {
+        g_sk_ok_ms = 0;
+        if (getenv("PS3RECOMP_COOP_SKIN_TEST_SAVE")) {
+            skin_flags_log(c, "after the change");
+            const uint32_t may = call(c, 0x00125804u, SKIN_SAVE_S, 0, 0);
+            call(c, 0x00127EDCu, SKIN_SAVE_S, 1, 0);
+            g_sk_save_ms = now;
+            fprintf(stderr, "[coop skin] test: autosave asked (func_00127EDC(S, 1), may save now %u)\n", may & 0xFF);
+        }
+    }
+    if (g_sk_save_ms && now - g_sk_save_ms > 8000u) { g_sk_save_ms = 0; skin_flags_log(c, "8 s after the autosave"); }
+
     if (now - g_sk_t_snap < 500u && g_sk_n) return;
     g_sk_t_snap = now;
     coop_skin_info tmp[8];
@@ -412,18 +594,15 @@ void coop_skins_tick(ppu_context* c, uint32_t hero)
     for (uint32_t i = 0; i < cnt && n < 8; i++) {
         char nm[24]; uint32_t fid;
         if (!skin_entry(site, i, nm, sizeof nm, &fid)) continue;
-        const uint32_t unlock = rd32(tbl + 16 * i + 0xC);
         memcpy(tmp[n].name, nm, sizeof tmp[n].name);
-        tmp[n].open = unlock == 0xFFFFFFFFu || (call(c, 0x00422AA0u, 0xABB170u, unlock, 0) & 0xFF) != 0;
+        tmp[n].owned = sk_real_open(c, i);
+        tmp[n].open = sk_all() || tmp[n].owned;
         tmp[n].current = i == cur;
         n++;
     }
     pthread_mutex_lock(&g_sk_m);
     for (int i = 0; i < n; i++) g_sk_list[i] = tmp[i];
     g_sk_n = n;
-    if (g_sk_state == SKIN_CHANGING)
-        for (int i = 0; i < n; i++)
-            if (tmp[i].current && strstr(tmp[i].name, g_sk_state_name)) g_sk_state = SKIN_IDLE;   /* the new world wears it */
     pthread_mutex_unlock(&g_sk_m);
 }
 
@@ -438,30 +617,15 @@ int coop_ally_solo_skin(ppu_context* c, uint32_t hero)
         uint32_t n = 0;
         const uint32_t tbl = skin_table(site, &n);
         if (!tbl) return 1;
+        skins_patch(site);
         skin_list(site);
-        /* one line per skin: unlocked in this save or not */
+        /* one line per skin: in this save or not (the save's own answer, whatever skins_all says) */
         for (uint32_t i = 0; i < n; i++) {
             char nm[24]; uint32_t fid;
             if (!skin_entry(site, i, nm, sizeof nm, &fid)) continue;
-            const uint32_t unlock = rd32(tbl + 16 * i + 0xC);
-            const int open = unlock == 0xFFFFFFFFu || (call(c, 0x00422AA0u, 0xABB170u, unlock, 0) & 0xFF) != 0;
-            fprintf(stderr, "[skin status] %s %s\n", nm, open ? "open" : "locked");
+            fprintf(stderr, "[skin status] %s %s\n", nm, sk_real_open(c, i) ? "open" : "locked");
         }
         listed = 1;
-    }
-    /* PS3RECOMP_COOP_P1_SKIN_FORCE=1 (the preview job, on a copy of the saves): set the unlock flag of the asked skin so
-     * the game's own change goes through and the skin can be photographed. */
-    const char* force = getenv("PS3RECOMP_COOP_P1_SKIN_FORCE");
-    if (force && force[0] == '1') {
-        const uint32_t site = hero_site(hero);
-        uint32_t fn = 0;
-        const uint32_t ftbl = site ? skin_table(site, &fn) : 0;
-        const int i = ftbl ? skin_find(site, g_k1_name) : -1;
-        if (i >= 0 && (uint32_t)i < fn) {
-            const uint32_t unlock = rd32(ftbl + 16 * (uint32_t)i + 0xC);
-            const uint32_t at = unlock == 0xFFFFFFFFu ? 0 : unlock_flag_addr(c, unlock);
-            if (at && ok(at, 1)) { vm_base[at] = 1; fprintf(stderr, "[skin status] forced %s open for the preview (flag %u)\n", g_k1_name, unlock); }
-        }
     }
     return p1_skin(c, hero);
 }

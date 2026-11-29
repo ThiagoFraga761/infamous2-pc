@@ -387,10 +387,11 @@ static void ups_wvp_note(const rsx_ups_draw* d)
     /* Moved on its own? Its reprojection against last frame's camera; only
      * those get their vertices sampled (32 through the vertex program). */
     if (!s_obj_mv || !s_have_last_cam || !d->sample_clip) return;
-    /* Mode 2: the vertices themselves, past the camera's first draws (the world, which does not
-     * move): 32 for a known mover, 12 for the rotating look at the rest. */
-    if (s_obj_mv >= 2 && s_frame_draw > 48u && d->key2) {
+    /* Mode 2: the vertices themselves: 32 every frame for a known mover, 12 for the rotating look at
+     * the rest (each draw two frames in a row every 122). */
+    if (s_obj_mv >= 2 && d->key2) {
         const int mover = ups_mover_k2(d->key2) >= 0;
+        if (!mover && ((d->key2 >> 7) % 61u) != ((s_frame_no >> 1) % 61u)) return;
         w->ns = d->sample_clip(w->clip, mover ? 32u : 12u);
         w->vsamp = w->ns >= 3;
         s_vs_draws++;
@@ -486,6 +487,12 @@ static void ups_vertex_object(const ups_wvp* w, const ups_wvp* p, const float ca
     }
     if (n < 6) return;
     res /= 2.0 * n;
+    if (getenv("PS3RECOMP_TU_DEBUG_VS") && (s_frame_no % 120u) == 0u) {
+        double x0 = 9, x1 = -9, y0 = 9, y1 = -9;
+        for (uint32_t k = 0; k < n; k++) { x0 = fmin(x0, cx[k]); x1 = fmax(x1, cx[k]); y0 = fmin(y0, cy[k]); y1 = fmax(y1, cy[k]); }
+        fprintf(stderr, "[upscale] vs frame %u draw %016llx n %u res %.4f rect (%.2f %.2f)-(%.2f %.2f) same buffer %d\n", s_frame_no,
+                (unsigned long long)w->key2, n, res, x0, y0, x1, y1, p->key == w->key);
+    }
     /* Under 0.002: the camera explains it. Over 0.25: two different draws matched. */
     if (res < 0.002 || res > 0.25) return;
     /* Least squares prev = A * now + t, for x and y on their own (normal equations, 3x3). */
@@ -547,7 +554,14 @@ static void ups_wvp_objects(const float cam[16], ups_frame* f)
     for (uint32_t i = 0; i < s_nwvp[cur] && f->n_obj < UPS_MAX_OBJ; i++) {
         const ups_wvp* w = &s_wvp[cur][i];
         if (w->ns < 3) continue;
-        if (w->vsamp) { ups_vertex_object(w, ups_wvp_prev(w, prev), cam, f); continue; }
+        if (w->vsamp) {
+            /* Not instances of one mesh (lamp posts, trees): told apart only by their order in the
+             * frame, which the vertices show is not stable -- matched wrong they look like motion. */
+            uint32_t same = 0;
+            for (uint32_t j = 0; j < s_nwvp[cur] && same < 2u; j++) same += s_wvp[cur][j].base == w->base;
+            if (same < 2u) ups_vertex_object(w, ups_wvp_prev(w, prev), cam, f);
+            continue;
+        }
         for (uint32_t once = 0; once < 1u; once++) {
             const ups_wvp* p = ups_wvp_prev(w, prev);
             if (!p) break;

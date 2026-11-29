@@ -132,6 +132,8 @@ void port_settings_defaults(port_settings* s)
     s->coop_mute = 0;
     s->coop_mouse = 1;
     s->coop_mouse_sens = 100;
+    s->coop_skins_all = 1;
+    s->coop_skin_previews = 1;
     snprintf(s->coop_p2_char, sizeof s->coop_p2_char, "cole");
     snprintf(s->coop_p2_powers, sizeof s->coop_p2_powers, "auto");
 }
@@ -299,6 +301,8 @@ int port_settings_load(port_settings* s, const char* path)
             else if (k == "mute") set_int(&s->coop_mute, v, 0, 1);
             else if (k == "mouse") set_int(&s->coop_mouse, v, 0, 1);
             else if (k == "mouse_sensitivity") set_hundredths(&s->coop_mouse_sens, v, 10, 500);
+            else if (k == "skins_all") set_int(&s->coop_skins_all, v, 0, 1);
+            else if (k == "skin_previews") set_int(&s->coop_skin_previews, v, 0, 1);
             else if (k == "p2_skin" || k == "p1_skin") {
                 char* dst = k == "p2_skin" ? s->coop_p2_skin : s->coop_p1_skin;
                 bool ok = v.size() < sizeof s->coop_p2_skin;
@@ -416,6 +420,8 @@ int port_settings_save(const port_settings* in, const char* path)
             "mute = %d\n"
             "mouse = %d         ; friend: the mouse turns the camera in the co-op window\n"
             "mouse_sensitivity = %.2f\n"
+            "skins_all = %d    ; every skin of Cole can be worn (Skins tab), whatever the save has unlocked; RAM only, the save is not touched\n"
+            "skin_previews = %d ; the Skins tab's pictures: a frame of Cole is kept in user/skin_previews/ when a skin is put on\n"
             "p2_skin = %s      ; P2's Cole skin: default, kessler, gold_amp, jbintro (empty: P1's)\n"
             "p1_skin = %s      ; P1's skin, through the game's own change (saved, reloads the world)\n"
             "p2_char = %s      ; who P2 plays: cole, zeke, kuo, nix (zeke_classic, kuo_fbi, kuo_prisoner, nix_militia, police, militia, john, ... docs/coop/ALLIES.md 11.3)\n"
@@ -428,7 +434,7 @@ int port_settings_save(const port_settings* in, const char* path)
             s->kbm, s->kbm_sens / 100.0, s->kbm_invert_y, s->kbm_deadzone / 100.0, s->kbm_map,
             k_prompt_names[s->kbm_prompts >= 0 && s->kbm_prompts <= 2 ? s->kbm_prompts : 0],
             s->coop_port, s->coop_peer, s->coop_quality, s->coop_split, s->coop_icon, s->coop_overlay_video,
-            s->coop_code, s->coop_peer_code, s->coop_volume, s->coop_mute, s->coop_mouse, s->coop_mouse_sens / 100.0, s->coop_p2_skin, s->coop_p1_skin, s->coop_p2_char, s->coop_p2_powers);
+            s->coop_code, s->coop_peer_code, s->coop_volume, s->coop_mute, s->coop_mouse, s->coop_mouse_sens / 100.0, s->coop_skins_all, s->coop_skin_previews, s->coop_p2_skin, s->coop_p1_skin, s->coop_p2_char, s->coop_p2_powers);
     /* The mods' keys (s_mod_extra): the [mods] switches again under their
      * own header, then each [mod.<name>]. */
     for (const auto& sec : s_mod_extra) {
@@ -603,6 +609,25 @@ void port_settings_export(const port_settings* s)
     snprintf(b, sizeof b, "%.2f", s->kbm_deadzone / 100.0); put("PS3RECOMP_KBM_DEADZONE", b);
     if (s->kbm_map[0]) put("PS3RECOMP_KBM_MAP", s->kbm_map);
     put("PS3RECOMP_KBM_PROMPTS", k_prompt_names[s->kbm_prompts >= 0 && s->kbm_prompts <= 2 ? s->kbm_prompts : 0]);
+    /* The Skins tab (co-op build): every skin, and its pictures. The pictures are frames the video backend keeps while
+     * a gate file exists (PS3RECOMP_VK_POST_SHOT_GATE): nothing is written without it, and a shot someone else asked
+     * for (the variable already set) is left alone: the tab then has no picture-taking. */
+#ifdef INFAMOUS_COOP
+    put("PS3RECOMP_COOP_SKINS_ALL", s->coop_skins_all ? "1" : "0");
+    if (s->coop_skin_previews && !getenv("PS3RECOMP_VK_POST_SHOT")) {
+        const char* ud = getenv("PS3_USER_DIR");
+        const std::string dir = std::string(ud && *ud ? ud : "user") + "/skin_previews/.shots";
+        const std::string up = std::string(ud && *ud ? ud : "user") + "/skin_previews";
+#ifdef _WIN32
+        _mkdir(std::string(ud && *ud ? ud : "user").c_str()); _mkdir(up.c_str()); _mkdir(dir.c_str());
+#else
+        mkdir(std::string(ud && *ud ? ud : "user").c_str(), 0755); mkdir(up.c_str(), 0755); mkdir(dir.c_str(), 0755);
+#endif
+        put("PS3RECOMP_VK_POST_SHOT", dir.c_str());
+        put("PS3RECOMP_VK_POST_SHOT_EVERY", "1");
+        put("PS3RECOMP_VK_POST_SHOT_GATE", (dir + "/gate").c_str());
+    }
+#endif
     if (s->mod_coop_chars) {   /* docs/MODS.md: off = the game's own Cole for both players */
         if (s->coop_p2_char[0] && strcmp(s->coop_p2_char, "cole")) put("PS3RECOMP_COOP_P2_CHAR", s->coop_p2_char);
         if (s->coop_p2_skin[0]) put("PS3RECOMP_COOP_P2_SKIN", s->coop_p2_skin);

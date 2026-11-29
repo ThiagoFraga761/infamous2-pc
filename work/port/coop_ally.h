@@ -53,15 +53,29 @@ int coop_ally_ready(struct ppu_context* c, uint32_t hero);
 int coop_ally_solo_skin(struct ppu_context* c, uint32_t hero);
 
 /* ---- the F1 menu's Skins page: P1's skin while the game runs ----
- * The game thread keeps a snapshot of the hero site's skin table (name, unlocked in this save, worn now) and takes
- * requests from the UI thread: the game's own change, which reloads the world in place (2-3 s of black, Cole stays
- * where he is). A locked skin is refused, as the game does, unless PS3RECOMP_COOP_P1_SKIN_FORCE=1 (tests). */
-typedef struct coop_skin_info { char name[24]; int open; int current; } coop_skin_info;
-enum { SKIN_IDLE = 0, SKIN_ASKED, SKIN_CHANGING, SKIN_LOCKED, SKIN_UNKNOWN, SKIN_SAME };
+ * The game thread keeps a snapshot of the hero site's skin table (name, in this save or not, usable, worn now) and
+ * takes requests from the UI thread: the game's own change, which reloads the world in place (2-3 s of black, Cole
+ * stays where he is). The change waits for a moment the hero can be swapped out (the player holds him, he is
+ * alive: SKIN_WAITING says why) and then goes by itself.
+ * skins_all (default on, [coop] skins_all, PS3RECOMP_COOP_SKINS_ALL=0 turns it off): every skin can be worn. The
+ * game's unlock check reads the skin table's own entry, which is set to "always" in RAM; the save's unlock flags are
+ * never written, so what the save holds is what it held (docs/coop/SKINS_ANYTIME.md). Off, a skin the save does
+ * not have is refused as the game does. */
+typedef struct coop_skin_info { char name[24]; int open; int owned; int current; } coop_skin_info;   /* open: can be worn now; owned: the save has it */
+enum { SKIN_IDLE = 0, SKIN_ASKED, SKIN_CHANGING, SKIN_LOCKED, SKIN_UNKNOWN, SKIN_SAME, SKIN_WAITING, SKIN_FAILED };
+/* what a waiting request waits for */
+enum { SKIN_BLOCK_NONE = 0, SKIN_BLOCK_LOADING, SKIN_BLOCK_SCENE, SKIN_BLOCK_DEAD, SKIN_BLOCK_SETTLE };
 int  coop_skins_snapshot(coop_skin_info* out, int cap);     /* count; 0 = no hero yet (loading) */
 void coop_skin_request(const char* name);                   /* UI thread */
+void coop_skin_cancel(void);                                /* UI thread: drops a request that waits */
 int  coop_skin_state(char* name, size_t cap);               /* SKIN_*, and the skin it is about */
-void coop_skins_tick(struct ppu_context* c, uint32_t hero); /* game thread, once a frame */
+int  coop_skin_blocker(void);                               /* SKIN_BLOCK_*: why the hero cannot be swapped now (NONE = he can); with a waiting request, what it waits for */
+/* The last change that ended: SKIN_IDLE (worn) or SKIN_FAILED, the skin, and a counter that grows with every one. */
+int  coop_skin_result(int* gen, char* name, size_t cap);
+int  coop_skins_all(void);
+void coop_skins_set_all(int on);                            /* UI thread: [coop] skins_all, live */
+/* Game thread, once a frame. age_ms: how long this hero has been in the world. */
+void coop_skins_tick(struct ppu_context* c, uint32_t hero, uint32_t age_ms);
 
 /* Around make_site_clone's func_00158998: point the hero file's entry 0 at the ally copy
  * of the hero record, then put it back. swap_in returns 1 when it swapped. */
