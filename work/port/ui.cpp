@@ -1194,7 +1194,7 @@ void page_skins()
         if (r) sel = (sel + 1) % n;
     }
 
-    const float W = ImGui::GetContentRegionAvail().x, H = fs * 11.2f;
+    const float W = ImGui::GetContentRegionAvail().x, H = fs * 9.4f;
     const ImVec2 p0 = ImGui::GetCursorScreenPos(), p1(p0.x + W, p0.y + H);
     ImDrawList* d = ImGui::GetWindowDrawList();
     const ImU32 col = skin_color(sk[sel].name);
@@ -1202,8 +1202,8 @@ void page_skins()
     d->AddRectFilledMultiColor(p0, ImVec2(p1.x, p0.y + H * 0.55f), uik::alpha(col, 0.20f), uik::alpha(col, 0.20f), uik::alpha(col, 0.0f), uik::alpha(col, 0.0f));
     d->AddRect(p0, p1, uik::alpha(col, 0.5f), fs, 0, fs * 0.07f);
     /* the picture: Cole in this skin, from the game's own frame; until one is taken, the skin's colour */
-    const float side = fs * 5.6f;
-    const ImVec2 mid((p0.x + p1.x) * 0.5f, p0.y + fs * 0.6f + side * 0.5f);
+    const float side = fs * 4.6f;
+    const ImVec2 mid((p0.x + p1.x) * 0.5f, p0.y + fs * 0.5f + side * 0.5f);
     const ImVec2 q0(mid.x - side * 0.5f, mid.y - side * 0.5f), q1(mid.x + side * 0.5f, mid.y + side * 0.5f);
     ImTextureID tex = (ImTextureID)0; ImVec2 uv0, uv1;
     if (uv_of(sk[sel].name, &tex, &uv0, &uv1)) {
@@ -1243,15 +1243,16 @@ void page_skins()
     const bool can = !changing && !bt.on && !sk[sel].current && sk[sel].open;
     snprintf(sel_name, sizeof sel_name, "%s", sk[sel].name);
     if (primary_btn_skin("USAR ESTA SKIN", can)) coop_skin_request(sk[sel].name);
+    ImGui::SameLine();
     if (changing) ImGui::TextUnformatted("Trocando a skin: o mundo recarrega...");
     else if (waiting) {
-        ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.35f, 1.0f), "Na fila: troca sozinha assim que der (%s).", skin_block_text(coop_skin_blocker()));
+        ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.35f, 1.0f), "Na fila (%s).", skin_block_text(coop_skin_blocker()));
+        ImGui::SameLine();
         if (ImGui::Button("Cancelar a troca")) coop_skin_cancel();
     }
-    else if (st == SKIN_LOCKED || !sk[sel].open) ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.35f, 1.0f), "O save não liberou essa skin: ligue \"Liberar todas as skins\" abaixo.");
+    else if (st == SKIN_LOCKED || !sk[sel].open) ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.35f, 1.0f), "O save não liberou essa skin: ligue a opção abaixo.");
     else if (sk[sel].current) ImGui::TextDisabled("O Cole já está com essa skin.");
-    else ImGui::TextDisabled("Setas esquerda e direita escolhem; o botão veste.");
-    ImGui::Spacing();
+    else ImGui::TextDisabled("Setas escolhem; o botão veste.");
 
     bool all = coop_skins_all() != 0;
     if (ImGui::Checkbox("Liberar todas as skins (vale na hora, não mexe no save)", &all)) {
@@ -1264,8 +1265,7 @@ void page_skins()
         if (ImGui::Button("Parar")) { bt.on = false; coop_skin_cancel(); }
     } else {
         if (ImGui::Button("Tirar as prévias de todas as skins")) skins_batch_start();
-        ImGui::SameLine();
-        ImGui::TextDisabled("veste cada uma, fotografa e volta para a atual");
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Veste cada skin, fotografa o Cole e volta para a atual.");
     }
 }
 #endif
