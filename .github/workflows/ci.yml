@@ -42,7 +42,7 @@ jobs:
     name: Repository hygiene
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Tracked files pass check_clean
         run: scripts/check_clean.sh --tracked
       - name: Shell scripts parse
@@ -72,7 +72,7 @@ jobs:
     env:
       VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.json
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install dependencies
         run: |
           sudo apt-get update
@@ -127,7 +127,7 @@ jobs:
             ! grep -q "VUID" run.log || { echo "::error::validation message in ${m:-default}"; fail=1; }
           done
           exit $fail
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: build-linux-x86_64
@@ -149,7 +149,7 @@ jobs:
       run:
         shell: msys2 {0}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: msys2/setup-msys2@v2
         with:
           msystem: UCRT64
@@ -188,7 +188,7 @@ jobs:
             cmake --build "liftless-$m"
             ctest --test-dir "liftless-$m" --output-on-failure
           done
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: build-windows-x86_64-mingw
@@ -203,7 +203,7 @@ jobs:
     name: macOS arm64 (toolkit runtime library)
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install dependencies
         run: brew install ninja sdl2 glslang spirv-cross
       - name: Toolkit with the patch applied
@@ -230,7 +230,7 @@ jobs:
             cmake --build "liftless-$m"
             ctest --test-dir "liftless-$m" --output-on-failure
           done
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: build-macos-arm64-metal
@@ -255,7 +255,7 @@ jobs:
       matrix:
         platform: [ linux, windows, macos ]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 0          # git describe names the kit
       - name: Toolkit with the patch applied
@@ -267,7 +267,7 @@ jobs:
             ps3recomp-kit/libs/thirdparty/imgui
       - name: Pack
         run: scripts/kit/make_kit.sh ${{ matrix.platform }} "$RUNNER_TEMP/kit" --toolkit ps3recomp-kit
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: infamous2-kit-${{ matrix.platform }}
           if-no-files-found: error
@@ -298,7 +298,7 @@ jobs:
     env:
       FFMPEG_VERSION: 7.1.1
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 0          # git describe names the package, the commit the build id
       - uses: msys2/setup-msys2@v2
@@ -363,7 +363,7 @@ jobs:
           export LD_LIBRARY_PATH="$PWD/ffprefix/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           export FFMPEG_PREFIX="$PWD/ffprefix"
           scripts/kit/make_join.sh ${{ matrix.platform }} build-join "$RUNNER_TEMP/join" --ffmpeg-src "ffmpeg-$FFMPEG_VERSION"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: infamous2-join-${{ matrix.platform }}
           if-no-files-found: error
@@ -381,8 +381,8 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v7
         with:
           pattern: infamous2-*
           path: kits
@@ -411,7 +411,7 @@ jobs:
     runs-on: [ self-hosted, ps3-lift ]
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: The lift is on this machine
         run: test -f work/src/recomp/ppu_recomp.h && test -d work/port/spu
       - name: Build (both backends)
