@@ -171,8 +171,10 @@ the RAM; translates the code of your `EBOOT.elf`; compiles; and leaves
 co-op mod), `--check` (only checks), `--lift-only`, `--jobs <n>`. It needs the
 internet once (ps3recomp's Python packages).
 
-> Windows and macOS: the kit builds, but the game has **never been run** on
-> those systems (see [Known problems](#known-problems)). On Apple Silicon Macs
+> Windows: the game runs (built with `scripts/build-windows.sh`, played on a
+> ROG Xbox Ally X); the kit's own Windows build (MSYS2) has not been run end to
+> end yet. macOS: the kit builds, but the game has **never been run** there
+> (see [Known problems](#known-problems)). On Apple Silicon Macs
 > the backend is Metal and the hand-written (x86) SPU jobs are left out: the
 > translated SPU code runs in their place.
 
@@ -578,7 +580,8 @@ adapted from [SamiEnazi/infamous2-port](https://github.com/SamiEnazi/infamous2-p
 | Freezes | 🔧 Rare deadlock, cause not found; the black box records the state when it happens |
 | Image | 🔧 Mostly correct; a few glitches remain |
 | Linux | ✅ Tested on Fedora 44 |
-| Windows and macOS | ❌ Game not supported: the toolkit builds and links (CI), but the game was never run there |
+| Windows | ✅ Tested on Windows 11 (ROG Xbox Ally X), built with `scripts/build-windows.sh` |
+| macOS | ❌ Game not supported: the toolkit builds and links (CI), but the game was never run there |
 
 ### Performance
 

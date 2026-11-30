@@ -171,8 +171,10 @@ traduz o código do seu `EBOOT.elf`; compila; e deixa o `Jogar.sh` /
 `--check` (só confere), `--lift-only`, `--jobs <n>`. Precisa de internet uma
 vez (os pacotes Python do ps3recomp).
 
-> Windows e macOS: o kit compila, mas o jogo **nunca foi rodado** nesses
-> sistemas (veja [Problemas conhecidos](#problemas-conhecidos)). No Mac com
+> Windows: o jogo roda (compilado com `scripts/build-windows.sh`, jogado num
+> ROG Xbox Ally X); o build do próprio kit no Windows (MSYS2) ainda não foi
+> rodado de ponta a ponta. macOS: o kit compila, mas o jogo **nunca foi
+> rodado** lá (veja [Problemas conhecidos](#problemas-conhecidos)). No Mac com
 > Apple Silicon o backend é Metal e os jobs SPU escritos à mão (x86) ficam de
 > fora: o código SPU traduzido roda no lugar.
 
@@ -581,7 +583,8 @@ veja os Créditos e [docs/MODS.md](docs/MODS.md).
 | Travamentos | 🔧 Deadlock raro, sem causa achada; a caixa-preta grava o estado quando acontece |
 | Imagem | 🔧 Correta na maior parte; falhas pontuais ainda aparecem |
 | Linux | ✅ Testado no Fedora 44 |
-| Windows e macOS | ❌ Jogo não suportado: o toolkit compila e linka (CI), mas o jogo nunca foi rodado lá |
+| Windows | ✅ Testado no Windows 11 (ROG Xbox Ally X), compilado com `scripts/build-windows.sh` |
+| macOS | ❌ Jogo não suportado: o toolkit compila e linka (CI), mas o jogo nunca foi rodado lá |
 
 ### Desempenho
 
